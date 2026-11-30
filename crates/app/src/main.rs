@@ -10,6 +10,8 @@
 // ui_kit's controls ("Inputs guide" in ui_kit.rs).
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+mod account;
+mod account_ui;
 mod app_icons;
 mod archive;
 mod autostart;
@@ -686,6 +688,10 @@ struct App {
     link_jobs: Vec<links::Job>,
     link_checks: Vec<links::Check>,
     pub(crate) link_dialog: Option<links::Dialog>,
+    /// The HasteClip account this computer's signed in to, if any, and the
+    /// Plans dialog (see `account.rs`, `account_ui.rs`).
+    pub(crate) account: account::Account,
+    pub(crate) plans_dialog: Option<account_ui::PlansDialog>,
     next_render_id: u64,
     /// Open "Rename clip" dialog.
     pub(crate) rename: Option<library::Rename>,
@@ -959,6 +965,8 @@ impl App {
             link_jobs: Vec::new(),
             link_checks: Vec::new(),
             link_dialog: None,
+            account: account::Account::load(),
+            plans_dialog: None,
             next_render_id: 0,
             rename: None,
             selection: library::Selection::default(),
@@ -1676,6 +1684,7 @@ impl eframe::App for App {
         self.free_up_dialog(&ctx);
         self.import_dialog(&ctx);
         self.link_dialog(&ctx);
+        self.plans_dialog(&ctx);
         self.close_dialog(&ctx);
         self.keys_dialog(&ctx);
         self.go_live_dialog(&ctx);
@@ -2041,6 +2050,7 @@ impl App {
         self.import_dropped(ctx);
         self.pump_transfer();
         self.pump_links();
+        self.pump_account(ctx);
         // Every frame, not just while the Sources page draws: leaving the page must
         // stop the meters' capture, or macOS keeps showing its recording indicator.
         self.ensure_level_monitor();

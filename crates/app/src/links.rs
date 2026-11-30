@@ -44,7 +44,7 @@ use crate::ui_kit::{self, Btn, Dismissed as _, Kind};
 
 /// The server. `HASTECLIP_API` points the app at another one (a local one
 /// while working on it).
-fn api() -> String {
+pub(crate) fn api() -> String {
     std::env::var("HASTECLIP_API").unwrap_or_else(|_| "https://api.hasteclip.com".into())
 }
 
@@ -67,6 +67,25 @@ pub struct Link {
     /// [`default_output`] makes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<media::Output>,
+    /// The account it belongs to (its email), when it was shared signed in
+    /// (or before, from this computer, which brought it along on signing
+    /// in). Only an app signed in to that account can change it: signed
+    /// out, it's shown and copied, never taken for gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
+impl Link {
+    /// Why this app can't change the link now, if it can't: it's an
+    /// account's, and the app isn't signed in to it.
+    pub(crate) fn locked(&self) -> Option<String> {
+        let owner = self.account.as_ref()?;
+        match crate::account::email() {
+            Some(me) if &me == owner => None,
+            Some(_) => Some(format!("Shared from {owner}'s account. Sign in to it to change or stop sharing this link.")),
+            None => Some(format!("Shared from your account ({owner}). Sign in to change or stop sharing this link.")),
+        }
+    }
 }
 
 /// What a shared clip's page calls it.
@@ -225,6 +244,27 @@ impl Links {
         }
     }
 
+    /// Signed in to `email`: the links this computer shared before went
+    /// along to the account (with its old token), so they're the account's.
+    pub fn claim(&mut self, email: &str) {
+        let mut changed = false;
+        for link in self.clips.values_mut().chain(self.deleted.iter_mut().map(|d| &mut d.link)) {
+            if link.account.is_none() {
+                link.account = Some(email.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            self.looked = None;
+            self.save();
+        }
+    }
+
+    /// Signed in again: links waiting on it are brought up to date now.
+    pub fn look_now(&mut self) {
+        self.looked = None;
+    }
+
     /// A clip was renamed or moved: its link goes with it (and is renamed
     /// on the server soon after).
     pub fn follow(&mut self, from: &Path, to: &Path) {
@@ -341,7 +381,7 @@ pub fn share(clip: &Path, named: &Named, output: &media::Output, progress: &Prog
     // the link is brought up to date after.
     let version = Version::of(clip);
     let done = upload(clip, named, output, progress, None)?;
-    Ok(Link { id: done.id, url: done.url, shared: now(), named: Some(named.clone()), version, output: Some(*output) })
+    Ok(Link { id: done.id, url: done.url, shared: now(), named: Some(named.clone()), version, output: Some(*output), account: crate::account::email() })
 }
 
 /// Upload a new version of a shared clip under its link, which plays the
@@ -459,14 +499,18 @@ fn upload(clip: &Path, named: &Named, output: &media::Output, progress: &Progres
 
 /// Delete the clip from the server: the link stops working.
 pub fn unshare(link: &Link) -> Result<(), String> {
+    if let Some(why) = link.locked() {
+        return Err(why);
+    }
     delete(&Server::new(), &link.id)
 }
 
 /// What the server says of a shared clip.
 #[derive(Debug, PartialEq)]
 pub enum Status {
-    /// Still shared: how many times its page was opened.
-    Shared { views: i64 },
+    /// Still shared: how many times its page was opened, and when it stops
+    /// working unless someone watches it (`None`: never, with a plan).
+    Shared { views: i64, stops: Option<std::time::SystemTime> },
     /// Gone: the server takes down clips nobody has watched in a long while,
     /// and ones that break its rules.
     Gone,
@@ -475,7 +519,12 @@ pub enum Status {
 /// Ask the server about the clip. `None` when it can't be asked.
 pub fn status(link: &Link) -> Option<Status> {
     let server = Server::new();
-    let token = server.saved_token()?;
+    // An account's link, signed out (or in to another): it can't be
+    // asked about from here, and isn't gone.
+    if link.locked().is_some() {
+        return None;
+    }
+    let token = server.current_token()?;
     let mut res = server.agent.get(format!("{}/v1/clips", api())).header("Authorization", format!("Bearer {token}")).call().ok()?;
     if !res.status().is_success() {
         return None;
@@ -485,13 +534,16 @@ pub fn status(link: &Link) -> Option<Status> {
         id: String,
         state: String,
         views: i64,
+        #[serde(default)]
+        stops_at: Option<String>,
     }
     let clips: Vec<Listed> = res.body_mut().read_json().ok()?;
-    Some(clips.iter().find(|c| c.id == link.id && c.state == "ready").map_or(Status::Gone, |c| Status::Shared { views: c.views }))
+    let found = clips.iter().find(|c| c.id == link.id && c.state == "ready");
+    Some(found.map_or(Status::Gone, |c| Status::Shared { views: c.views, stops: c.stops_at.as_deref().and_then(crate::account::time_of) }))
 }
 
 fn delete(server: &Server, id: &str) -> Result<(), String> {
-    let Some(token) = server.saved_token() else {
+    let Some(token) = server.current_token() else {
         return Err("it was shared from another install of HasteClip".into());
     };
     let res = server.agent.delete(format!("{}/v1/clips/{id}", api())).header("Authorization", format!("Bearer {token}")).call();
@@ -772,9 +824,10 @@ impl Server {
         Self { agent: ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).build().into() }
     }
 
-    /// This app's token, signing up for one the first time.
+    /// The token to share with: the account's while signed in, else this
+    /// app's own, signing up for one the first time.
     fn token(&self) -> Result<String, String> {
-        if let Some(t) = self.saved_token() {
+        if let Some(t) = self.current_token() {
             return Ok(t);
         }
         let mut res = self.agent.post(format!("{}/v1/uploaders", api())).send_empty().map_err(offline)?;
@@ -792,6 +845,12 @@ impl Server {
         }
         std::fs::write(&path, serde_json::json!({ "token": token }).to_string()).map_err(|e| e.to_string())?;
         Ok(token)
+    }
+
+    /// The token requests go with: the account's while signed in, else
+    /// this app's own (if it has one yet).
+    fn current_token(&self) -> Option<String> {
+        crate::account::token().or_else(|| self.saved_token())
     }
 
     fn saved_token(&self) -> Option<String> {
@@ -819,7 +878,12 @@ impl Server {
             let token = self.token()?;
             let mut res = send(self, &token).map_err(offline)?;
             if res.status() == 401 && !retry {
-                if let Some(p) = token_path() {
+                // The account's token no good anymore (signed out from the
+                // account page, say): signed out here too, and it goes on as
+                // an app that isn't signed in. Our own: a new one.
+                if crate::account::token().as_deref() == Some(token.as_str()) {
+                    crate::account::lost(&token);
+                } else if let Some(p) = token_path() {
                     let _ = std::fs::remove_file(p);
                 }
                 continue;
@@ -833,6 +897,18 @@ impl Server {
             return Ok(res);
         }
         Err("the server didn't take this app's token".into())
+    }
+}
+
+/// The token this app shared clips with before it signed in, if any.
+pub(crate) fn anonymous_token() -> Option<String> {
+    Server::new().saved_token()
+}
+
+/// Signed in: the old token came along to the account, and is no use now.
+pub(crate) fn forget_anonymous_token() {
+    if let Some(p) = token_path() {
+        let _ = std::fs::remove_file(p);
     }
 }
 
@@ -994,8 +1070,10 @@ pub struct Dialog {
     error: Option<String>,
     /// Its old link had stopped working.
     note: Option<String>,
-    /// How many times its page was opened, once the server says.
+    /// How many times its page was opened, once the server says, and when
+    /// it stops working unless it's watched.
     views: Option<i64>,
+    stops: Option<std::time::SystemTime>,
     /// When its link was copied, to say so on the button for a moment.
     copied: Option<Instant>,
     /// How it goes up, before it's shared. `None` when the clip can't be
@@ -1084,6 +1162,9 @@ enum Pick {
     /// Bring its link up to date now.
     TryNow,
     Close,
+    /// The plans (links that never stop working).
+    Plans,
+    SignIn,
 }
 
 const GONE: &str = "Its link had stopped working: nobody watched it for 90 days, or it was taken down";
@@ -1094,7 +1175,7 @@ impl App {
         self.check_link(&clip);
         // Not shared yet: how it would go up (reading its file is quick).
         let form = if self.links.get(&clip).is_none() { UploadForm::of(&clip) } else { None };
-        self.link_dialog = Some(Dialog { clip, error: None, note: None, views: None, copied: None, form });
+        self.link_dialog = Some(Dialog { clip, error: None, note: None, views: None, stops: None, copied: None, form });
     }
 
     /// Copy the link of a clip that's shared.
@@ -1202,7 +1283,8 @@ impl App {
         let due: Vec<Deleted> = self.links.deleted.iter().filter(|d| now_secs_since(d.at) >= UNDO_FOR).cloned().collect();
         for d in due {
             let clip = self.links.lib.join(&d.key);
-            if busy(self, &clip, &d.link.id) {
+            // An account's, signed out: it stops once signed in again.
+            if busy(self, &clip, &d.link.id) || d.link.locked().is_some() {
                 continue;
             }
             let id = Some(d.link.id.clone());
@@ -1213,6 +1295,10 @@ impl App {
             // Gone from here some other way (renamed outside HasteClip, say):
             // its link stays as it is. Being saved: once it's done.
             if !self.clips.iter().any(|c| c.path == clip) || self.renders.iter().any(|j| !j.as_new && j.source == clip) {
+                continue;
+            }
+            // An account's, signed out: brought up to date once signed in.
+            if link.locked().is_some() {
                 continue;
             }
             let named = self.named(&clip);
@@ -1340,9 +1426,10 @@ impl App {
     fn link_checked(&mut self, clip: &Path, status: Option<Status>) {
         let dialog = self.link_dialog.as_mut().filter(|d| d.clip == clip);
         match status {
-            Some(Status::Shared { views }) => {
+            Some(Status::Shared { views, stops }) => {
                 if let Some(d) = dialog {
                     d.views = Some(views);
+                    d.stops = stops;
                 }
             }
             Some(Status::Gone) => {
@@ -1376,7 +1463,21 @@ impl App {
         let link = self.links.get(&clip).cloned();
         let behind = updating.is_none() && self.links.behind(&clip);
         let Some(d) = &self.link_dialog else { return };
-        let (error, note, views) = (d.error.clone(), d.note.clone(), d.views);
+        let (error, note, views, stops) = (d.error.clone(), d.note.clone(), d.views, d.stops);
+        // An account's link this app can't change now (signed out), and
+        // whether links last for good here (a plan, and it's the account's).
+        let locked = link.as_ref().and_then(Link::locked);
+        let plan = self.account.plan().map(|p| p.name.clone());
+        let forever = plan.is_some() && link.as_ref().is_none_or(|l| l.account.as_deref() == self.account.email());
+        let watch_for = match (forever, stops.and_then(|t| t.duration_since(std::time::SystemTime::now()).ok())) {
+            (true, _) => format!("With {}, it never stops working.", plan.as_deref().unwrap_or("your plan")),
+            (false, Some(left)) if left < Duration::from_secs(14 * 24 * 60 * 60) => match left.as_secs() / (24 * 60 * 60) {
+                0 => "It stops working today unless someone watches it.".to_owned(),
+                1 => "It stops working tomorrow unless someone watches it.".to_owned(),
+                n => format!("It stops working in {n} days unless someone watches it."),
+            },
+            (false, _) => "A link nobody watches for 90 days stops working.".to_owned(),
+        };
         let copied = d.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         if copied {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1406,7 +1507,16 @@ impl App {
                     Some(n) => format!("Watched {n} times. "),
                     None => String::new(),
                 };
-                ui_kit::dialog_text(ui, &format!("{watched}Anyone with the link can watch it, in a browser or right in a chat. A link nobody watches for 90 days stops working."));
+                ui_kit::dialog_text(ui, &format!("{watched}Anyone with the link can watch it, in a browser or right in a chat. {watch_for}"));
+                if let Some(why) = &locked {
+                    ui.add_space(6.0);
+                    ui_kit::dialog_text(ui, why);
+                } else if plan.is_none() {
+                    ui.add_space(2.0);
+                    if Btn::ghost("Keep links working for good with a plan").small().show(ui).clicked() {
+                        pick = Some(Pick::Plans);
+                    }
+                }
                 // It follows the clip: a new version on its way, or waiting
                 // to be.
                 if let Some((sent, total, making, f, left)) = updating {
@@ -1443,6 +1553,10 @@ impl App {
                     ui_kit::dialog_text(ui, n);
                 }
                 ui_kit::dialog_text(ui, "Uploads the clip to HasteClip for a link that plays it in any browser, and right in chats. Anyone with the link can watch it, until you stop sharing.");
+                if let Some(plan) = &plan {
+                    ui.add_space(2.0);
+                    ui_kit::dialog_text(ui, &format!("With {plan}, its link never stops working."));
+                }
                 if let Some(f) = &mut form {
                     upload_form(ui, f);
                 }
@@ -1463,10 +1577,14 @@ impl App {
                     if ui.add(ui_kit::button("Done", false)).clicked() {
                         pick = Some(Pick::Close);
                     }
-                    if behind && ui.add(ui_kit::button("Try now", false).ghost()).clicked() {
+                    if behind && locked.is_none() && ui.add(ui_kit::button("Try now", false).ghost()).clicked() {
                         pick = Some(Pick::TryNow);
                     }
-                    if Btn::new(Kind::DangerText, "Stop sharing").tip("Deletes it from HasteClip: the link stops working for everyone").show(ui).clicked() {
+                    if locked.is_some() && !self.account.signed_in() && ui.add(ui_kit::button("Sign in", false).ghost()).clicked() {
+                        pick = Some(Pick::SignIn);
+                    }
+                    let stop = Btn::new(Kind::DangerText, "Stop sharing").tip("Deletes it from HasteClip: the link stops working for everyone").locked(locked.clone());
+                    if stop.show(ui).clicked() {
                         pick = Some(Pick::Stop);
                     }
                 } else if uploading.is_some() {
@@ -1515,6 +1633,8 @@ impl App {
                 }
             }
             Some(Pick::TryNow) => self.links.try_now(&clip),
+            Some(Pick::Plans) => self.open_plans(ctx),
+            Some(Pick::SignIn) => self.account.sign_in(ctx),
             Some(Pick::Copy) => {
                 if let Some(link) = &link {
                     ctx.copy_text(link.url.clone());
@@ -1763,7 +1883,7 @@ mod tests {
     fn links_follow_their_clip_and_are_saved() {
         let lib = std::env::temp_dir().join(format!("hc-links-{}", std::process::id()));
         std::fs::create_dir_all(&lib).unwrap();
-        let link = Link { id: "aB3xY9k2Qp".into(), url: "https://clips.hasteclip.com/aB3xY9k2Qp".into(), shared: 1, named: None, version: None, output: None };
+        let link = Link { id: "aB3xY9k2Qp".into(), url: "https://clips.hasteclip.com/aB3xY9k2Qp".into(), shared: 1, named: None, version: None, output: None, account: None };
         let mut links = Links::load(&lib);
         links.set(&lib.join("Game").join("Ace.mp4"), link.clone());
         links.follow(&lib.join("Game").join("Ace.mp4"), &lib.join("Ace!.mp4"));
@@ -1782,7 +1902,7 @@ mod tests {
     fn deleted_links_wait_for_undo() {
         let lib = std::env::temp_dir().join(format!("hc-links-gone-{}", std::process::id()));
         std::fs::create_dir_all(&lib).unwrap();
-        let link = Link { id: "aB3xY9k2Qp".into(), url: "u".into(), shared: 1, named: None, version: None, output: None };
+        let link = Link { id: "aB3xY9k2Qp".into(), url: "u".into(), shared: 1, named: None, version: None, output: None, account: None };
         let clip = lib.join("Game").join("Ace.mp4");
         let mut links = Links::load(&lib);
         links.set(&clip, link.clone());
@@ -2132,7 +2252,7 @@ mod tests {
         assert!(link.url.ends_with(&link.id), "{link:?}");
         assert_eq!((link.named.as_ref(), link.version), (Some(&named), Version::of(&clip)));
         assert_eq!(progress.sent.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
-        assert_eq!(status(&link), Some(Status::Shared { views: 0 }));
+        assert!(matches!(status(&link), Some(Status::Shared { views: 0, .. })));
 
         // The video comes from the bucket, by way of the link.
         let mut res = ureq::get(format!("{}.mp4", link.url)).header("Range", "bytes=0-11").call().unwrap();

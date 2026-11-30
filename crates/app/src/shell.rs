@@ -401,6 +401,7 @@ impl App {
         if let Some(choice) = feedback.and_then(|r| crate::feedback::item(ui, r)) {
             self.feedback(ui.ctx(), choice);
         }
+
         // Dragging the empty rail moves the window (it has no title bar).
         let rest = Rect::from_min_max(Pos2::new(rect.left(), rect.top()), Pos2::new(rect.right(), top - 4.0));
         drag_window_area(ui, rest, "rail_top");
