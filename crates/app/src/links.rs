@@ -381,11 +381,11 @@ impl Progress {
 
 /// Upload `clip` as `output` makes it, and get its link; `named` is what
 /// its page calls it.
-pub fn share(clip: &Path, named: &Named, output: &media::Output, progress: &Progress) -> Result<Link, String> {
+pub fn share(clip: &Path, named: &Named, output: &media::Output, progress: &Progress, revive: Option<&str>) -> Result<Link, String> {
     // Which file, as it was before it was read: if it changes meanwhile,
     // the link is brought up to date after.
     let version = Version::of(clip);
-    let done = upload(clip, named, output, progress, None)?;
+    let done = upload(clip, named, output, progress, None, revive)?;
     Ok(Link { id: done.id, url: done.url, shared: now(), named: Some(named.clone()), version, output: Some(*output), account: crate::account::email(), cloud: None })
 }
 
@@ -393,7 +393,7 @@ pub fn share(clip: &Path, named: &Named, output: &media::Output, progress: &Prog
 /// old one until this one's all there. It goes up as the clip did.
 pub fn replace(clip: &Path, link: &Link, named: &Named, progress: &Progress) -> Result<Link, String> {
     let version = Version::of(clip);
-    upload(clip, named, &link.output.unwrap_or_else(default_output), progress, Some(&link.id))?;
+    upload(clip, named, &link.output.unwrap_or_else(default_output), progress, Some(&link.id), None)?;
     Ok(Link { named: Some(named.clone()), version, ..link.clone() })
 }
 
@@ -447,7 +447,7 @@ const LEAST_VIDEO_KBPS: f64 = 330.0;
 
 /// Upload `clip` as a new shared clip, or as the new version of shared clip
 /// `replacing`, made as `output` asks ([`made_to_upload`]).
-fn upload(clip: &Path, named: &Named, output: &media::Output, progress: &Progress, replacing: Option<&str>) -> Result<Shared, String> {
+fn upload(clip: &Path, named: &Named, output: &media::Output, progress: &Progress, replacing: Option<&str>, revive: Option<&str>) -> Result<Shared, String> {
     let work = Scratch::new()?;
     let video = work.0.join("video.mp4");
     let source = made_to_upload(clip, &work.0, output, progress)?;
@@ -475,6 +475,7 @@ fn upload(clip: &Path, named: &Named, output: &media::Output, progress: &Progres
             "title": named.title,
             "game": named.game,
             "thumb_size": thumb_bytes.as_ref().map(Vec::len),
+            "revive": revive,
         }))
     })?;
     progress.total.store(size + thumb_bytes.as_ref().map_or(0, |b| b.len() as u64), Ordering::Relaxed);
@@ -517,8 +518,9 @@ pub enum Status {
     /// working unless someone watches it (`None`: never, with a plan).
     Shared { views: i64, stops: Option<std::time::SystemTime> },
     /// Gone: the server takes down clips nobody has watched in a long while,
-    /// and ones that break its rules.
-    Gone,
+    /// and ones that break its rules. Why, when the server says
+    /// (`unwatched`, `taken_down`, `unshared`).
+    Gone(Option<String>),
 }
 
 /// Ask the server about the clip. `None` when it can't be asked.
@@ -544,7 +546,15 @@ pub fn status(link: &Link) -> Option<Status> {
     }
     let clips: Vec<Listed> = res.body_mut().read_json().ok()?;
     let found = clips.iter().find(|c| c.id == link.id && c.state == "ready");
-    Some(found.map_or(Status::Gone, |c| Status::Shared { views: c.views, stops: c.stops_at.as_deref().and_then(crate::account::time_of) }))
+    match found {
+        Some(c) => Some(Status::Shared { views: c.views, stops: c.stops_at.as_deref().and_then(crate::account::time_of) }),
+        // Gone: the server says why, if it knows.
+        None => {
+            let why = server.agent.get(format!("{}/v1/clips/{}", api(), link.id)).header("Authorization", format!("Bearer {token}")).call().ok();
+            let reason = why.and_then(|mut r| r.body_mut().read_json::<serde_json::Value>().ok()).and_then(|v| v["reason"].as_str().map(str::to_owned));
+            Some(Status::Gone(reason))
+        }
+    }
 }
 
 fn delete(server: &Server, id: &str) -> Result<(), String> {
@@ -959,7 +969,7 @@ fn now() -> u64 {
 /// forgotten over that.
 fn confirm_gone<T>(link: &Link, result: Result<T, String>) -> Result<T, String> {
     match result {
-        Err(e) if e == NOT_THERE && status(link) != Some(Status::Gone) => Err("the server couldn't take it".into()),
+        Err(e) if e == NOT_THERE && !matches!(status(link), Some(Status::Gone(_))) => Err("the server couldn't take it".into()),
         r => r,
     }
 }
@@ -1078,6 +1088,9 @@ pub struct Dialog {
     /// How many times its page was opened, once the server says, and when
     /// it stops working unless it's watched.
     views: Option<i64>,
+    /// Its old link, which stopped because nobody watched it: shared again,
+    /// it gets that address back.
+    revive: Option<String>,
     stops: Option<std::time::SystemTime>,
     /// When its link was copied, to say so on the button for a moment.
     copied: Option<Instant>,
@@ -1174,13 +1187,23 @@ enum Pick {
 
 const GONE: &str = "Its link had stopped working: nobody watched it for 90 days, or it was taken down";
 
+/// Why a link stopped, in words for its owner.
+fn gone_words(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("unwatched") => "Its link stopped working: nobody watched it for 90 days. Share it again to get the same link back, working wherever you posted it.",
+        Some("taken_down") => "Its link was taken down: someone reported it, and it broke HasteClip's rules.",
+        Some("unshared") => "Its link was stopped from another computer. Share it again for a new link.",
+        _ => "Its link had stopped working: nobody watched it for 90 days, or it was taken down. Share it again for a new link.",
+    }
+}
+
 impl App {
     /// Open the Share with a link dialog for `clip`.
     pub(crate) fn open_link_dialog(&mut self, clip: PathBuf) {
         self.check_link(&clip);
         // Not shared yet: how it would go up (reading its file is quick).
         let form = if self.links.get(&clip).is_none() { UploadForm::of(&clip) } else { None };
-        self.link_dialog = Some(Dialog { clip, error: None, note: None, views: None, stops: None, copied: None, form });
+        self.link_dialog = Some(Dialog { clip, error: None, note: None, views: None, stops: None, revive: None, copied: None, form });
     }
 
     /// Copy the link of a clip that's shared.
@@ -1241,7 +1264,7 @@ impl App {
 
     /// Upload the clip for a link, made as `output` asks. One in cloud
     /// storage has its link at once: nothing to upload.
-    fn start_share(&mut self, clip: PathBuf, output: media::Output) {
+    fn start_share(&mut self, clip: PathBuf, output: media::Output, revive: Option<String>) {
         if self.link_jobs.iter().any(|j| j.clip == clip) {
             return;
         }
@@ -1257,7 +1280,7 @@ impl App {
             return;
         }
         let file = clip.clone();
-        self.start_link_job(clip, Doing::Sharing, None, false, move |progress| share(&file, &named, &output, progress).map(Done::Shared));
+        self.start_link_job(clip, Doing::Sharing, None, false, move |progress| share(&file, &named, &output, progress, revive.as_deref()).map(Done::Shared));
     }
 
     /// Delete the clip from the server; its link stops working.
@@ -1460,11 +1483,16 @@ impl App {
                     d.stops = stops;
                 }
             }
-            Some(Status::Gone) => {
+            Some(Status::Gone(reason)) => {
+                let old = self.links.get(clip).map(|l| l.id.clone());
                 self.links.remove(clip);
+                let why = gone_words(reason.as_deref());
                 match dialog {
-                    Some(d) => d.note = Some(format!("{GONE}. Upload it again for a new link.")),
-                    None => self.toast_error(format!("{GONE}. Share it again for a new one")),
+                    Some(d) => {
+                        d.note = Some(why.to_owned());
+                        d.revive = old.filter(|_| reason.as_deref() == Some("unwatched"));
+                    }
+                    None => self.toast_error(why.trim_end_matches('.').to_owned()),
                 }
             }
             // The server can't be asked: the link stays as it is.
@@ -1651,7 +1679,8 @@ impl App {
                     d.error = None;
                     d.note = None;
                 }
-                self.start_share(clip, output);
+                let revive = self.link_dialog.as_ref().and_then(|d| d.revive.clone());
+                self.start_share(clip, output, revive);
             }
             Some(Pick::CancelUpload) => {
                 // Let go of it now; it stops (and its half on the server goes)
@@ -2276,7 +2305,7 @@ mod tests {
         assert!(made.success());
         let progress = Progress::default();
         let named = Named { title: "End to end".into(), game: Some("Test Game".into()) };
-        let link = share(&clip, &named, &default_output(), &progress).unwrap();
+        let link = share(&clip, &named, &default_output(), &progress, None).unwrap();
         assert!(link.url.ends_with(&link.id), "{link:?}");
         assert_eq!((link.named.as_ref(), link.version), (Some(&named), Version::of(&clip)));
         assert_eq!(progress.sent.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
@@ -2330,7 +2359,7 @@ mod tests {
         assert!(page.contains(".mp4?v=2"), "the page links the new version");
 
         unshare(&link).unwrap();
-        assert_eq!(status(&link), Some(Status::Gone));
+        assert!(matches!(status(&link), Some(Status::Gone(_))));
         assert_eq!(ureq::get(&link.url).config().http_status_as_error(false).build().call().unwrap().status(), 404);
         let _ = std::fs::remove_dir_all(&dir);
     }
