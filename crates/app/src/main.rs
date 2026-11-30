@@ -2642,6 +2642,8 @@ impl App {
         };
         let from = v.at();
         let outcome = v.ui(ui, &nav);
+        // A marker added or taken away: the clip's cloud copy has it too.
+        let marked = v.take_marked().then(|| v.clip().to_path_buf());
         if let Some((volume, muted)) = viewer::volume(ui.ctx()) {
             (self.settings.player_volume, self.settings.player_muted) = (volume, muted);
         }
@@ -2730,6 +2732,9 @@ impl App {
                 let preview = self.clips.iter().find(|c| c.path == clip).and_then(thumbs::cached_jpeg);
                 self.drag_out(ui.ctx(), frame, vec![clip], preview);
             }
+        }
+        if let Some(clip) = marked {
+            self.push_details(&clip);
         }
     }
 

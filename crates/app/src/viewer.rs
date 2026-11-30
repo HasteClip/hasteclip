@@ -215,6 +215,9 @@ struct Ready {
     show_frames: bool,
     /// The big play / pause sign after a click on the picture: which, and when.
     flash_play: Option<(bool, Instant)>,
+    /// A marker was added or taken away since the app last asked (it goes
+    /// to the clip's cloud copy too).
+    marked: bool,
     /// The clip's kills and your markers (see `moments.rs`), and where this
     /// file sits in the recording they're kept for.
     moments: crate::moments::Moments,
@@ -289,6 +292,14 @@ impl Viewer {
     /// Only in the cloud: its id there.
     pub fn cloud_id(&self) -> Option<&str> {
         self.cloud.as_deref()
+    }
+
+    /// Whether a marker was added or taken away since this was last asked.
+    pub fn take_marked(&mut self) -> bool {
+        match &mut self.state {
+            State::Ready(r) => std::mem::take(&mut r.marked),
+            _ => false,
+        }
     }
 
     /// Playing from the cloud, and its copy's here now: on from the copy,
@@ -712,6 +723,7 @@ impl Ready {
             drag_out: false,
             show_frames: false,
             flash_play: None,
+            marked: false,
             moments: crate::moments::of(clip),
             span: l.span,
             clip: clip.to_path_buf(),
@@ -754,6 +766,7 @@ impl Ready {
             crate::moments::add_marker(&self.clip, at);
         }
         self.moments = crate::moments::of(&self.clip);
+        self.marked = true;
     }
 
     /// One step faster (`up`) or slower through [`SPEEDS`].
@@ -1088,6 +1101,7 @@ impl Ready {
             Some(crate::transport::Pinned::Remove(t)) => {
                 crate::moments::remove_marker(&self.clip, media::source_time(&self.span.parts, t));
                 self.moments = crate::moments::of(&self.clip);
+                self.marked = true;
             }
             None => {}
         }

@@ -564,7 +564,38 @@ impl App {
             self.collections.remove(id, paths);
             self.toast_icon(egui_phosphor::regular::MINUS_CIRCLE, if paths.len() == 1 { format!("Removed from {name}") } else { format!("Removed {} clips from {name}", paths.len()) });
         }
+        // Their copies in the cloud are in it (or out of it) too.
+        for path in paths {
+            self.push_details(path);
+        }
         self.selection.clear();
+    }
+
+    /// The clips in collection `id`, where they are.
+    fn collection_clips(&self, id: &str) -> Vec<PathBuf> {
+        let lib = self.collections.library();
+        self.collections.get(id).map(|c| c.clips.iter().map(|k| lib.join(k)).collect()).unwrap_or_default()
+    }
+
+    /// Delete collection `id`. Its clips stay in the library, and their
+    /// copies in the cloud aren't in it anymore either.
+    pub(crate) fn commit_collection_delete(&mut self, id: &str) {
+        let clips = self.collection_clips(id);
+        self.collections.delete(id);
+        self.library_filter.retain(&self.clips, &self.collections, &self.links);
+        for path in &clips {
+            self.push_details(path);
+        }
+    }
+
+    /// Rename collection `id` to `name` (checked by
+    /// [`crate::collections::check_name`]). Its clips' copies in the cloud are
+    /// in it by its new name.
+    pub(crate) fn commit_collection_rename(&mut self, id: &str, name: &str) {
+        self.collections.rename(id, name);
+        for path in &self.collection_clips(id) {
+            self.push_details(path);
+        }
     }
 
     pub(crate) fn rename_collection(&mut self, id: String) {
@@ -626,14 +657,13 @@ impl App {
             match &d.kind {
                 CollectionDialogKind::Delete(id) => {
                     let id = id.clone();
-                    self.collections.delete(&id);
-                    self.library_filter.retain(&self.clips, &self.collections, &self.links);
+                    self.commit_collection_delete(&id);
                     close = true;
                 }
                 CollectionDialogKind::Rename(id) => match crate::collections::check_name(&self.collections, &d.name, Some(id)) {
                     Ok(name) => {
                         let id = id.clone();
-                        self.collections.rename(&id, &name);
+                        self.commit_collection_rename(&id, &name);
                         close = true;
                     }
                     Err(e) => d.error = Some(e),
@@ -726,7 +756,7 @@ impl App {
         self.follow_rename(ctx, from, to);
         self.refresh_clips();
         if tell {
-            self.push_details(ctx, to);
+            self.push_details(to);
         }
         Ok(())
     }
@@ -798,7 +828,7 @@ impl App {
         self.refresh_clips();
         // Their copies in the cloud are in the renamed folder too.
         for path in moved {
-            self.push_details(ctx, &path);
+            self.push_details(&path);
         }
         Ok(())
     }

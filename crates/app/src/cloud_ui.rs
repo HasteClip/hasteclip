@@ -41,12 +41,40 @@ pub(crate) const CLOUD_WORDS: &[&str] = &[
     "recently deleted", "originals", "web", "browser", "plan",
 ];
 
-/// Keep on this computer's choices: every clip, or the ones opened (or
-/// saved) in the last so many days.
-pub(crate) const KEEP_DAYS: [Option<u32>; 4] = [None, Some(7), Some(30), Some(90)];
+/// Keep on this computer's choices: every clip, the ones opened (or saved)
+/// in the last so many days, or none (each once it's up, see
+/// [`KEPT_OPEN_FOR`]).
+pub(crate) const KEEP_DAYS: [Option<u32>; 6] = [None, Some(90), Some(30), Some(7), Some(1), Some(0)];
+const KEEP_LABELS: [&str; 6] = ["All clips", "Last 90 days", "Last 30 days", "Last 7 days", "Last 24 hours", "None"];
 
 /// How often Keep on this computer looks for clips to free.
 const FREE_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// A clip's changed details wait this long for more before going up, and
+/// this long again when the server can't be reached. A few clips' go at a
+/// time (renaming a collection changes all of its clips').
+const DETAILS_WAIT: Duration = Duration::from_millis(1500);
+const DETAILS_RETRY: Duration = Duration::from_secs(30);
+const DETAILS_AT_ONCE: usize = 4;
+/// Details only go up with the list this new at most (and newer than a
+/// send that didn't get there): what another computer changed meanwhile is
+/// merged in first, not overwritten.
+const DETAILS_FRESH: Duration = Duration::from_secs(30);
+
+/// With Keep on this computer at None, a clip opened (or downloaded) stays
+/// this long after.
+const KEPT_OPEN_FOR: u64 = 60 * 60;
+
+/// What a clip's details are to send, now.
+enum Outgoing {
+    Send(Box<Details>),
+    /// Not yet: its new version's on its way down, or the cloud has changes
+    /// to them that aren't here yet (they're merged first, see
+    /// `sync_details`).
+    Wait,
+    /// Nothing to send: the cloud has them as they are, or the clip's gone.
+    Done,
+}
 
 /// How much the cache of clips played from the cloud keeps.
 const CACHE_KEEPS: u64 = 3 << 30;
@@ -110,6 +138,19 @@ pub(crate) struct CloudState {
     /// Deletes the server didn't take (unreachable), by id: tried again
     /// after a while.
     delete_failed: HashMap<String, Instant>,
+    /// Details to go up (the index's pending ones), by id: not before this
+    /// (a change waits a moment for more, one the server didn't take a
+    /// while). One with no time here goes now.
+    details_due: HashMap<String, Instant>,
+    /// Details on their way up, by id: what the cloud has once they're in.
+    details_sent: HashMap<String, Details>,
+    /// Details that got to the cloud, by id, and when: a list asked for
+    /// before then has them as they were before, and gets these instead.
+    details_landed: HashMap<String, (Instant, Details)>,
+    /// When the look that brought the list in started, and when details
+    /// last didn't get to the cloud.
+    listed: Option<Instant>,
+    details_failed: Option<Instant>,
 }
 
 impl CloudState {
@@ -136,6 +177,11 @@ impl CloudState {
             paused: false,
             freed: None,
             delete_failed: HashMap::new(),
+            details_due: HashMap::new(),
+            details_sent: HashMap::new(),
+            details_landed: HashMap::new(),
+            listed: None,
+            details_failed: None,
         }
     }
 
@@ -164,6 +210,33 @@ impl CloudState {
         self.side.iter().any(|(w, _)| *w == what)
     }
 
+    /// Whether clip `id`'s details changed here and aren't in the cloud
+    /// yet: waiting to go, or on their way.
+    pub fn details_waiting(&self, id: &str) -> bool {
+        self.index.is_pending(id) || self.pushing(id)
+    }
+
+    /// Whether the list is new enough for details to go up (see
+    /// [`DETAILS_FRESH`]).
+    fn list_fresh(&self) -> bool {
+        self.listed.is_some_and(|t| t.elapsed() < DETAILS_FRESH && self.details_failed.is_none_or(|f| t > f))
+    }
+
+    /// The list from a look that started at `started`, with the details
+    /// that got to the cloud since (it has them as they were before).
+    fn with_landed(&mut self, mut list: Vec<Remote>, started: Instant) -> Vec<Remote> {
+        for c in &mut list {
+            if let Some((at, d)) = self.details_landed.get(&c.id)
+                && *at > started
+            {
+                c.meta = Some(d.clone());
+            }
+        }
+        // Those that got there before it started are in it.
+        self.details_landed.retain(|_, (at, _)| *at > started);
+        list
+    }
+
     /// Whether something's going up or coming down now.
     pub fn busy(&self) -> bool {
         self.up.is_some() || self.down.is_some()
@@ -186,6 +259,7 @@ impl App {
         }
         self.look(ctx);
         self.side_requests();
+        self.send_details(ctx);
         self.due_deletes(ctx);
         self.jobs_done(ctx);
         self.made_smaller();
@@ -223,14 +297,22 @@ impl App {
         let fresh = self.cloud.removing.as_ref().is_some_and(|r| started >= r.asked);
         match list {
             Ok(l) => {
+                let l = self.cloud.with_landed(l, started);
                 // Clips edited on another computer: their new versions.
                 self.cloud.index.follow_versions(&l);
                 let changed = self.cloud.remote.as_ref() != Some(&l);
                 self.cloud.remote = Some(l);
+                self.cloud.listed = Some(started);
                 if changed {
                     self.refresh_clips();
-                    self.sync_details(ctx);
+                }
+                self.sync_details(ctx);
+                if changed {
                     self.queue_newer();
+                    // Keep on this computer at None: the clips just up go.
+                    if self.settings.keep_local_days == Some(0) {
+                        self.cloud.freed = None;
+                    }
                 }
                 if fresh && let Some(r) = self.cloud.removing.take() {
                     self.finish_removing(&r.paths);
@@ -268,9 +350,27 @@ impl App {
                                 self.cloud.delete_failed.insert(id, Instant::now());
                             }
                         }
-                    } else if let Err(e) = r
-                        && !what.starts_with("details:")
-                    {
+                    } else if let Some(id) = what.strip_prefix("details:").map(str::to_owned) {
+                        let sent = self.cloud.details_sent.remove(&id);
+                        match r {
+                            // The list has them now (see `details_landed`):
+                            // nothing to look at.
+                            Ok(()) => {
+                                if let Some(d) = sent {
+                                    self.details_landed(&id, d);
+                                }
+                                continue;
+                            }
+                            // Deleted, or replaced by a new version, meanwhile.
+                            Err(e) if e == cloud::NOT_THERE => self.cloud.index.set_pending(&id, false),
+                            // Not reachable: again in a while (a newer change
+                            // goes when it's due), with a new list.
+                            Err(_) => {
+                                self.cloud.details_failed = Some(Instant::now());
+                                self.cloud.details_due.entry(id).or_insert_with(|| Instant::now() + DETAILS_RETRY);
+                            }
+                        }
+                    } else if let Err(e) = r {
                         self.toast_error(e);
                     }
                     self.cloud.look_soon();
@@ -446,9 +546,16 @@ impl App {
     fn up_done(&mut self, doing: Option<Doing>, result: Result<Done, String>) {
         match result {
             Ok(Done::BackedUp { path, id, version, details }) => {
-                // When it was last used stays (backing it up isn't using it).
-                let used = self.cloud.index.get(&path).and_then(|e| e.used);
-                self.cloud.index.set(&path, Entry { id, version, synced: Some(details), used, behind: false });
+                // When it was last used stays (backing it up isn't using
+                // it), or it's now if it's open.
+                let used = if self.busy_with(&path) { Some(cloud_now()) } else { self.cloud.index.get(&path).and_then(|e| e.used) };
+                // Changed while it went up (put in a collection, say): those
+                // go up now.
+                let changed = self.clips.iter().find(|c| c.path == path && !c.cloud_only()).is_some_and(|c| !crate::cloud_sync::same_details(&self.cloud_details(c), &details));
+                self.cloud.index.set(&path, Entry { id: id.clone(), version, synced: Some(details), used, behind: false });
+                if changed {
+                    self.details_due(&id, Duration::ZERO);
+                }
                 self.cloud.look_soon();
             }
             Ok(_) => {}
@@ -476,8 +583,13 @@ impl App {
             Ok(Done::Downloaded { id, path, details, why }) => {
                 // What it was opened for, kept: Keep on this computer counts
                 // from now.
-                let used = if why == Why::Newer { self.cloud.index.get(&path).and_then(|e| e.used) } else { Some(cloud_now()) };
-                self.cloud.index.set(&path, Entry { id, version: Version::of(&path), synced: Some(details.clone()), used, behind: false });
+                let before = self.cloud.index.get(&path).cloned();
+                let used = if why == Why::Newer { before.as_ref().and_then(|e| e.used) } else { Some(cloud_now()) };
+                // A newer version in place of the one here: its details are
+                // still agreed on as they were, so what changed here since
+                // is merged into its (just below).
+                let synced = if why == Why::Newer { before.and_then(|e| e.synced).unwrap_or_else(|| details.clone()) } else { details.clone() };
+                self.cloud.index.set(&path, Entry { id, version: Version::of(&path), synced: Some(synced), used, behind: false });
                 if why != Why::Newer {
                     crate::moments::put(&path, details.moments.clone());
                     self.put_in_named_collections(&path, &details.collections);
@@ -497,7 +609,7 @@ impl App {
                             self.toast_action(icon::CLOUD_CHECK, format!("{} is on this computer, ready to edit", details.title), "Play", crate::shell::ToastAction::Show(path));
                         }
                     }
-                    Why::Newer => {}
+                    Why::Newer => self.sync_details(ctx),
                 }
             }
             Ok(Done::Cached { id, path }) => {
@@ -832,33 +944,136 @@ impl App {
     }
 
     /// A clip's details changed here (its name, folder, collections or
-    /// markers): the cloud's copy has them too.
-    pub(crate) fn push_details(&mut self, ctx: &egui::Context, path: &Path) {
-        let Some(clip) = self.clips.iter().find(|c| c.path == path).cloned() else { return };
-        let now = self.cloud_details(&clip);
-        let (id, details) = match &clip.cloud {
+    /// markers): the cloud's copy gets them too, in a moment (more changes
+    /// meanwhile go with them).
+    pub(crate) fn push_details(&mut self, path: &Path) {
+        let Some(clip) = self.clips.iter().find(|c| c.path == path) else { return };
+        let id = match clip.cloud.clone() {
             Some(id) => {
-                // Only in the cloud: its details there, with what changed here.
-                let mut d = self.cloud.remote_of(id).and_then(|r| r.meta.clone()).unwrap_or_default();
-                d.title = now.title;
-                d.file = now.file;
-                d.game = now.folder.clone();
-                d.folder = now.folder;
-                d.moments = now.moments;
-                d.collections = now.collections;
-                // Its card stays where it is now.
-                self.cloud.index.set_home(id, path, cloud::place_of(&d));
-                (id.clone(), d)
+                // Only in the cloud: its card stays where it is now.
+                let place = place_in_library(&self.settings.output_dir, path);
+                self.cloud.index.set_home(&id, path, place);
+                id
             }
-            None => {
-                let Some(e) = self.cloud.index.get(path) else { return };
-                let id = e.id.clone();
-                self.cloud.index.update(path, |e| e.synced = Some(now.clone()));
-                (id, now)
-            }
+            None => match self.cloud.index.get(path) {
+                Some(e) => e.id.clone(),
+                // Not up yet: its details go up with it.
+                None => return,
+            },
         };
-        let i = id.clone();
-        self.cloud_request(ctx, format!("details:{id}"), move || cloud::rename(&i, &details));
+        self.details_due(&id, DETAILS_WAIT);
+    }
+
+    /// Clip `id`'s details are to go up, `wait` from now.
+    pub(crate) fn details_due(&mut self, id: &str, wait: Duration) {
+        self.cloud.index.set_pending(id, true);
+        self.cloud.details_due.insert(id.to_owned(), Instant::now() + wait);
+    }
+
+    /// Details that are due go up: each clip's as they are now, a few clips
+    /// at a time, and one request at a time for a clip (they land in the
+    /// order they were made).
+    fn send_details(&mut self, ctx: &egui::Context) {
+        // Not before the list's in: the details of a clip only in the cloud
+        // are the list's, with what changed here.
+        if self.cloud.remote.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let mut going = self.cloud.side.iter().filter(|(w, _)| w.starts_with("details:")).count();
+        let due: Vec<String> =
+            self.cloud.index.pending().filter(|id| !self.cloud.pushing(id) && self.cloud.details_due.get(*id).is_none_or(|t| *t <= now)).map(str::to_owned).collect();
+        // A new list first (merged as it comes in): then they go.
+        if !due.is_empty() && !self.cloud.list_fresh() {
+            if self.cloud.looking.is_none() && self.cloud.looked.is_none_or(|t| t.elapsed() >= DETAILS_RETRY) {
+                self.cloud.look_soon();
+                ctx.request_repaint();
+            }
+            ctx.request_repaint_after(DETAILS_RETRY);
+            return;
+        }
+        for id in due {
+            if going >= DETAILS_AT_ONCE {
+                // The rest when one's done (that wakes the app).
+                return;
+            }
+            self.cloud.details_due.remove(&id);
+            match self.outgoing(&id) {
+                Outgoing::Send(details) => {
+                    let details = *details;
+                    self.cloud.details_sent.insert(id.clone(), details.clone());
+                    let i = id.clone();
+                    self.cloud_request(ctx, format!("details:{id}"), move || cloud::rename(&i, &details));
+                    going += 1;
+                }
+                Outgoing::Wait => {
+                    self.cloud.details_due.insert(id, now + DETAILS_RETRY);
+                }
+                Outgoing::Done => self.cloud.index.set_pending(&id, false),
+            }
+        }
+        // Woken for the next one that's waiting.
+        let next = self.cloud.index.pending().filter(|id| !self.cloud.pushing(id)).filter_map(|id| self.cloud.details_due.get(id)).min().copied();
+        if let Some(at) = next {
+            ctx.request_repaint_after(at.saturating_duration_since(now));
+        }
+    }
+
+    /// What clip `id`'s details are to send now: the clip's as they are
+    /// here, or for one only in the cloud, the cloud's with what changed
+    /// here.
+    fn outgoing(&self, id: &str) -> Outgoing {
+        if let Some(clip) = self.clips.iter().find(|c| c.cloud.as_deref() == Some(id)) {
+            let Some(r) = self.cloud.remote_of(id).filter(|r| r.live()) else { return Outgoing::Done };
+            let theirs = r.meta.clone().unwrap_or_default();
+            let known = r.meta.is_some();
+            // Changed in the cloud too since it was agreed on: both, once
+            // that's merged into the card (sending this would undo it).
+            if known && self.cloud.index.home_synced(id).is_some_and(|s| !crate::cloud_sync::same_details(s, &theirs)) {
+                return Outgoing::Wait;
+            }
+            let ours = self.card_details(clip, &theirs);
+            return if known && crate::cloud_sync::same_details(&theirs, &ours) { Outgoing::Done } else { Outgoing::Send(Box::new(ours)) };
+        }
+        let Some((path, entry)) = self.cloud.index.find(id) else { return Outgoing::Done };
+        // Its new version's on its way down: what changed here is merged
+        // into it once it's here (see `sync_details`).
+        if entry.behind {
+            return Outgoing::Wait;
+        }
+        let Some(clip) = self.clips.iter().find(|c| c.path == path && !c.cloud_only()) else { return Outgoing::Done };
+        // Not in the list yet (just up) is fine; in Recently deleted, it's not.
+        let remote = self.cloud.remote_of(id);
+        if remote.is_some_and(|r| !r.live()) {
+            return Outgoing::Done;
+        }
+        let theirs = remote.and_then(|r| r.meta.as_ref());
+        // Changed on another computer too, since they were last agreed on:
+        // both, once that's merged here (sending these would undo it).
+        if let (Some(theirs), Some(synced)) = (theirs, entry.synced.as_ref())
+            && !crate::cloud_sync::same_details(theirs, synced)
+        {
+            return Outgoing::Wait;
+        }
+        let here = self.cloud_details(clip);
+        if theirs.is_some_and(|t| crate::cloud_sync::same_details(t, &here)) { Outgoing::Done } else { Outgoing::Send(Box::new(here)) }
+    }
+
+    /// Clip `id`'s details got to the cloud: agreed on (what the next merge
+    /// starts from), and done, unless they changed again meanwhile.
+    fn details_landed(&mut self, id: &str, sent: Details) {
+        self.cloud.details_landed.insert(id.to_owned(), (Instant::now(), sent.clone()));
+        match self.cloud.index.find(id).map(|(p, _)| p) {
+            Some(path) => self.cloud.index.update(&path, |e| e.synced = Some(sent.clone())),
+            // A card of a clip only in the cloud.
+            None => self.cloud.index.set_home_synced(id, sent.clone()),
+        }
+        if let Some(r) = self.cloud.remote.as_mut().and_then(|l| l.iter_mut().find(|c| c.id == id)) {
+            r.meta = Some(sent);
+        }
+        if matches!(self.outgoing(id), Outgoing::Done) {
+            self.cloud.index.set_pending(id, false);
+        }
     }
 
     /// Restore a clip from Recently deleted: back in the library at once.
@@ -877,24 +1092,30 @@ impl App {
     }
 
     /// Keep on this computer: clips here not opened (nor saved) in as many
-    /// days as it says go to the cloud only, every so often.
+    /// days as it says go to the cloud only, every so often. At None, each
+    /// once it's up, unless it was opened in the last hour. Never one that's
+    /// open.
     fn keep_on_this_computer(&mut self) {
         let Some(days) = self.settings.keep_local_days else { return };
         if !self.can_back_up() || self.cloud.removing.is_some() || self.playing() || !cloud::due(self.cloud.freed, FREE_EVERY) {
             return;
         }
         self.cloud.freed = Some(Instant::now());
-        let before = cloud_now().saturating_sub(u64::from(days) * 24 * 60 * 60);
+        let now = cloud_now();
+        let before = now.saturating_sub(u64::from(days) * 24 * 60 * 60);
         let old: Vec<PathBuf> = self
             .clips
             .iter()
             .filter(|c| !c.cloud_only() && !c.is_image())
             .filter(|c| {
-                let made = c.modified.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let used = self.cloud.index.get(&c.path).and_then(|e| e.used).unwrap_or(0);
+                if days == 0 {
+                    return used + KEPT_OPEN_FOR < now;
+                }
+                let made = c.modified.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 made.max(used) < before
             })
-            .filter(|c| self.in_cloud(&c.path) && !self.in_use(&Doing::Download { id: String::new(), to: c.path.clone(), why: Why::Newer }))
+            .filter(|c| self.in_cloud(&c.path) && !self.busy_with(&c.path) && !self.in_use(&Doing::Download { id: String::new(), to: c.path.clone(), why: Why::Newer }))
             .map(|c| c.path.clone())
             .collect();
         if !old.is_empty() {
@@ -979,10 +1200,12 @@ impl App {
                 );
                 let keep_note = match self.settings.keep_local_days {
                     None => "Every clip stays here too.".to_owned(),
+                    Some(0) => "Each clip is only in the cloud once it's backed up, and plays from there. One you open or download stays an hour.".to_owned(),
+                    Some(1) => "Clips not opened in 24 hours are only in the cloud, and play from there.".to_owned(),
                     Some(d) => format!("Clips not opened in {d} days are only in the cloud, and play from there."),
                 };
                 l.row(Row::new("Keep on this computer").note(keep_note), |ui| {
-                    let choices = vec![ui_kit::Choice::new("All clips"), ui_kit::Choice::new("Last 7 days"), ui_kit::Choice::new("Last 30 days"), ui_kit::Choice::new("Last 90 days")];
+                    let choices = KEEP_LABELS.iter().map(|l| ui_kit::Choice::new(*l)).collect();
                     let now = KEEP_DAYS.iter().position(|d| *d == self.settings.keep_local_days);
                     let field = ui_kit::ChoiceField { id: "keep_local", choices, custom: None, width: 140.0 };
                     if let Some(ui_kit::Chosen::Choice(i)) = field.show(ui, now, 0) {

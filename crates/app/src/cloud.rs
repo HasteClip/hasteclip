@@ -770,6 +770,10 @@ struct Gone {
 pub(crate) struct Home {
     pub at: String,
     pub from: String,
+    /// Its details as last agreed with the cloud (what a merge starts from,
+    /// as a clip's [`Entry::synced`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced: Option<Details>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -779,6 +783,8 @@ struct IndexFile {
     deleted: Vec<Gone>,
     #[serde(default)]
     homes: HashMap<String, Home>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<String>,
 }
 
 /// The library's clips in the cloud.
@@ -790,6 +796,10 @@ pub(crate) struct Index {
     /// Where clips only in the cloud sit in the library, by id: their cards
     /// stay put, in their collections, with their markers.
     homes: HashMap<String, Home>,
+    /// Clips whose details changed here and are still to go up, by id
+    /// (kept, so a change made just before the app quits, or while the
+    /// server can't be reached, still goes).
+    pending: HashSet<String>,
     pub changes: u64,
 }
 
@@ -798,7 +808,7 @@ const UNDO_FOR: Duration = Duration::from_secs(20);
 impl Index {
     pub fn load(lib: &Path) -> Self {
         let file: IndexFile = std::fs::read(index_path(lib)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { lib: lib.to_path_buf(), clips: file.clips, deleted: file.deleted, homes: file.homes, changes: 0 }
+        Self { lib: lib.to_path_buf(), clips: file.clips, deleted: file.deleted, homes: file.homes, pending: file.pending.into_iter().collect(), changes: 0 }
     }
 
     pub fn library(&self) -> &Path {
@@ -824,6 +834,28 @@ impl Index {
         self.clips.iter().map(|(k, e)| (self.lib.join(k), e))
     }
 
+    /// The clip here that's cloud clip `id`, and its entry.
+    pub fn find(&self, id: &str) -> Option<(PathBuf, &Entry)> {
+        self.clips.iter().find(|(_, e)| e.id == id).map(|(k, e)| (self.lib.join(k), e))
+    }
+
+    /// Clips whose details are still to go up.
+    pub fn pending(&self) -> impl Iterator<Item = &str> {
+        self.pending.iter().map(String::as_str)
+    }
+
+    pub fn is_pending(&self, id: &str) -> bool {
+        self.pending.contains(id)
+    }
+
+    /// Clip `id`'s details are to go up, or are up.
+    pub fn set_pending(&mut self, id: &str, pending: bool) {
+        let changed = if pending { self.pending.insert(id.to_owned()) } else { self.pending.remove(id) };
+        if changed {
+            self.save();
+        }
+    }
+
     /// Where cloud clip `id`, only in the cloud, sits in the library.
     pub fn home_of(&self, id: &str) -> Option<PathBuf> {
         self.homes.get(id).map(|h| self.lib.join(&h.at))
@@ -838,9 +870,26 @@ impl Index {
     /// saying `from` (see [`place_of`]).
     pub fn set_home(&mut self, id: &str, clip: &Path, from: String) {
         let Some(at) = self.key(clip) else { return };
-        let home = Home { at, from };
+        let synced = self.homes.get(id).and_then(|h| h.synced.clone());
+        let home = Home { at, from, synced };
         if self.homes.get(id) != Some(&home) {
             self.homes.insert(id.to_owned(), home);
+            self.changes += 1;
+            self.save();
+        }
+    }
+
+    /// Cloud clip `id`'s details, only in the cloud, as last agreed on.
+    pub fn home_synced(&self, id: &str) -> Option<&Details> {
+        self.homes.get(id)?.synced.as_ref()
+    }
+
+    /// Cloud clip `id`, only in the cloud, is agreed on as `details` now.
+    pub fn set_home_synced(&mut self, id: &str, details: Details) {
+        if let Some(h) = self.homes.get_mut(id)
+            && h.synced.as_ref() != Some(&details)
+        {
+            h.synced = Some(details);
             self.changes += 1;
             self.save();
         }
@@ -851,7 +900,7 @@ impl Index {
     pub fn moved_to_cloud(&mut self, clip: &Path, from: String) {
         let Some(k) = self.key(clip) else { return };
         if let Some(e) = self.clips.remove(&k) {
-            self.homes.insert(e.id, Home { at: k, from });
+            self.homes.insert(e.id, Home { at: k, from, synced: e.synced });
             self.changes += 1;
             self.save();
         }
@@ -913,12 +962,14 @@ impl Index {
             return;
         }
         let mut changed = false;
+        // Ids that follow their new versions: details still to go up do too.
+        let mut followed: Vec<String> = Vec::new();
         for (k, e) in &mut self.clips {
             if let Some(new) = new_of.get(e.id.as_str())
                 && e.version.is_some()
                 && Version::of(&self.lib.join(k)) == e.version
             {
-                e.id = (*new).to_owned();
+                followed.push(std::mem::replace(&mut e.id, (*new).to_owned()));
                 e.behind = true;
                 changed = true;
             }
@@ -932,7 +983,13 @@ impl Index {
         for id in self.homes.keys().filter(|id| new_of.contains_key(id.as_str())).cloned().collect::<Vec<_>>() {
             if let Some(home) = self.homes.remove(&id) {
                 self.homes.insert(new_of[id.as_str()].to_owned(), home);
+                followed.push(id);
                 changed = true;
+            }
+        }
+        for old in followed {
+            if self.pending.remove(&old) {
+                self.pending.insert(new_of[old.as_str()].to_owned());
             }
         }
         if changed {
@@ -1026,7 +1083,9 @@ impl Index {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let file = IndexFile { clips: self.clips.clone(), deleted: self.deleted.clone(), homes: self.homes.clone() };
+        let mut pending: Vec<String> = self.pending.iter().cloned().collect();
+        pending.sort();
+        let file = IndexFile { clips: self.clips.clone(), deleted: self.deleted.clone(), homes: self.homes.clone(), pending };
         if let Ok(json) = serde_json::to_vec_pretty(&file) {
             let tmp = path.with_extension("json.tmp");
             if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
@@ -1373,6 +1432,57 @@ mod tests {
         let c = index.get(&lib.join("c.mp4")).unwrap();
         assert_eq!((c.id.as_str(), c.behind), ("w1", false), "both edited: neither is lost");
         assert_eq!(Index::load(&lib).get(&lib.join("a.mp4")).unwrap().id, "v3", "kept");
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn details_still_to_go_up_are_kept_and_follow_new_versions() {
+        let lib = std::env::temp_dir().join(format!("hasteclip-cloud-pending-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&lib).unwrap();
+        let mut index = Index::load(&lib);
+        for f in ["a.mp4", "b.mp4"] {
+            std::fs::write(lib.join(f), f).unwrap();
+        }
+        index.set(&lib.join("a.mp4"), Entry::new("v1".into(), Version::of(&lib.join("a.mp4"))));
+        // Edited here too: it stays the version it was made from, and so
+        // do its details still to go up.
+        index.set(&lib.join("b.mp4"), Entry::new("w1".into(), Version::of(&lib.join("b.mp4"))));
+        std::fs::write(lib.join("b.mp4"), "b.mp4, edited here").unwrap();
+        // Only in the cloud, its card here.
+        index.set_home("k1", &lib.join("CS2").join("k.mp4"), "CS2/k.mp4".into());
+        for id in ["v1", "w1", "k1"] {
+            index.set_pending(id, true);
+        }
+        // Kept, for after the app starts again.
+        let mut got: Vec<String> = Index::load(&lib).pending().map(str::to_owned).collect();
+        got.sort();
+        assert_eq!(got, ["k1", "v1", "w1"]);
+        // Edited on another computer: what's still to go up goes to the
+        // new versions.
+        let remote = |id: &str, replaced: &[&str]| Remote {
+            id: id.into(),
+            state: "ready".into(),
+            title: String::new(),
+            game: None,
+            recorded_at: None,
+            duration_ms: 1,
+            size: 1,
+            deleted_at: None,
+            link: None,
+            replaced: replaced.iter().map(|s| (*s).to_owned()).collect(),
+            original_size: 0,
+            width: 1920,
+            height: 1080,
+            meta: None,
+        };
+        index.follow_versions(&[remote("v2", &["v1"]), remote("w2", &["w1"]), remote("k2", &["k1"])]);
+        let mut got: Vec<String> = Index::load(&lib).pending().map(str::to_owned).collect();
+        got.sort();
+        assert_eq!(got, ["k2", "v2", "w1"]);
+        // Up: done.
+        index.set_pending("v2", false);
+        assert!(!Index::load(&lib).is_pending("v2"));
+        assert_eq!(index.find("v2").map(|(p, _)| p), Some(lib.join("a.mp4")));
         let _ = std::fs::remove_dir_all(&lib);
     }
 
