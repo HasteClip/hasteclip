@@ -175,9 +175,16 @@ fn main() -> eframe::Result<()> {
     logfile::log_cursor();
     // The installer's hooks (install, update, uninstall) run the app with special
     // arguments and exit here; a downloaded update left uninstalled is put in
-    // place now. Does nothing in a development build.
+    // place now. Does nothing in a development build. Uninstalled, it no
+    // longer starts with Windows (nothing would be there to start).
     #[cfg(windows)]
-    velopack::VelopackApp::build().run();
+    velopack::VelopackApp::build()
+        .on_before_uninstall_fast_callback(|_| {
+            if let Err(e) = autostart::set(false) {
+                eprintln!("couldn't take HasteClip off the startup list: {e}");
+            }
+        })
+        .run();
     #[cfg(target_os = "linux")]
     if update_linux::apply_pending_at_launch() {
         return Ok(());
@@ -207,8 +214,11 @@ fn main() -> eframe::Result<()> {
     if !test_instance {
         proxy::forget_kept();
     }
-    // Started with the computer: straight to the tray.
-    let background = std::env::args().any(|a| a == autostart::BACKGROUND) && tray::available();
+    // Started with the computer: straight to the tray, unless it's set to
+    // open its window then (Settings' Start in the tray), so the settings
+    // are read before the window opens.
+    let settings = RecordSettings::load();
+    let background = std::env::args().any(|a| a == autostart::BACKGROUND) && settings.start_in_tray && tray::available();
     // Before anything talks to the desktop portal (screen capture, shortcuts),
     // which wants to know who we are, and needs our `.desktop` file for that.
     #[cfg(target_os = "linux")]
@@ -281,7 +291,7 @@ fn main() -> eframe::Result<()> {
             #[cfg(target_os = "macos")]
             shell::centre_window_buttons(cc);
             ui_kit::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new(cc.egui_ctx.clone(), instance, background)))
+            Ok(Box::new(App::new(cc.egui_ctx.clone(), instance, background, settings)))
         }),
     );
     // The window couldn't open because a system library is missing: say
@@ -798,10 +808,10 @@ struct App {
 }
 
 impl App {
-    /// `background`: started with the computer, for the tray.
-    fn new(ctx: egui::Context, instance: Option<std::net::TcpListener>, background: bool) -> Self {
+    /// `background`: started with the computer, for the tray. `settings`:
+    /// as saved (`RecordSettings::load`).
+    fn new(ctx: egui::Context, instance: Option<std::net::TcpListener>, background: bool, settings: RecordSettings) -> Self {
         add_symbol_font(&ctx);
-        let settings = RecordSettings::load();
         let screen_placement = std::sync::Arc::new(std::sync::Mutex::new(settings.screen_placement()));
         // egui keeps the window's frame in step (on Wayland, drawn by winit).
         ctx.set_theme(settings.theme.preference());
@@ -1007,6 +1017,14 @@ impl App {
             sessions: Default::default(),
             presence_since: None,
         };
+        // A new install starts with the computer from its first launch (see
+        // `autostart::new_install`). Saved at once, so the next launch knows
+        // it's no new install, or that the installed app still has to do it.
+        if app.settings.autostart_pending && app.persist_settings {
+            app.settings.autostart_pending = !autostart::new_install();
+            app.saved_settings = app.settings.to_json();
+            RecordSettings::save_json(&app.saved_settings);
+        }
         // Dev aid: `HASTECLIP_OPEN_EDITOR=<clip>` opens the editor at launch, so the
         // editor can be checked without clicking through the library.
         if let Some(clip) = std::env::var_os("HASTECLIP_OPEN_EDITOR") {
