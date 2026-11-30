@@ -743,6 +743,17 @@ impl App {
         }
     }
 
+    /// Clips dragged out that are only in the cloud: there's no file here to
+    /// hand over yet. Download, on the toast, brings them here.
+    pub(crate) fn only_in_cloud_toast(&mut self, clips: Vec<PathBuf>) {
+        let words = match clips.len() {
+            0 => return,
+            1 => "It's only in the cloud. Download it to drag it out".to_owned(),
+            n => format!("{n} clips are only in the cloud. Download them to drag them out"),
+        };
+        self.toast_action(icon::CLOUD_ARROW_DOWN, words, "Download", crate::shell::ToastAction::Download(clips));
+    }
+
     /// Edit a clip that's only in the cloud: it plays from there at once,
     /// and the editor opens once it's here.
     pub(crate) fn edit_cloud_clip(&mut self, path: PathBuf) {

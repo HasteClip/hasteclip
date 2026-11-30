@@ -2704,7 +2704,8 @@ impl App {
             }
             viewer::ViewerOutcome::Keys => self.show_keys = Some(shell::Keys::Player),
             viewer::ViewerOutcome::DragOut if v.cloud_id().is_some() => {
-                self.toast_icon(egui_phosphor::regular::CLOUD_ARROW_DOWN, "It's in the cloud: download it to drag it out");
+                let clip = v.clip().to_path_buf();
+                self.only_in_cloud_toast(vec![clip]);
             }
             viewer::ViewerOutcome::DragOut => {
                 let clip = v.clip().to_path_buf();

@@ -1454,14 +1454,13 @@ impl App {
             }
             Action::Share(p, choice) => self.share(frame, p, choice),
             // Only what's here goes out: a clip only in the cloud is a
-            // Download away.
+            // Download away (the button's on the toast).
             Action::DragOut(files, preview) => {
-                let here: Vec<PathBuf> = files.into_iter().filter(|p| !self.clips.iter().any(|c| &c.path == p && c.cloud_only())).collect();
-                if here.is_empty() {
-                    self.toast_icon(icon::CLOUD_ARROW_DOWN, "It's in the cloud: download it to drag it out");
-                } else {
+                let (there, here): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| self.clips.iter().any(|c| &c.path == p && c.cloud_only()));
+                if !here.is_empty() {
                     self.drag_out(ctx, frame, here, preview);
                 }
+                self.only_in_cloud_toast(there);
             }
             Action::StartDrag(files, clip) => {
                 theme::unborn(ctx, egui::Id::new("drag_ghost"));

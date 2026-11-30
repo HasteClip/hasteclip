@@ -342,6 +342,8 @@ pub enum ToastAction {
     UndoSources,
     /// Stop the import from other apps that's running.
     CancelTransfer,
+    /// Bring these clips, only in the cloud, to this computer.
+    Download(Vec<std::path::PathBuf>),
 }
 
 #[derive(Clone)]
@@ -903,6 +905,7 @@ impl App {
                 ToastAction::CopyLink(clip) => self.copy_link(&clip),
                 ToastAction::UndoSources => self.undo_arrangement(),
                 ToastAction::CancelTransfer => self.cancel_transfer(),
+                ToastAction::Download(clips) => self.download_clips(&clips),
             }
         }
     }
