@@ -19,6 +19,8 @@ mod away;
 mod canvas_ui;
 mod clipboard_ui;
 mod clips;
+mod cloud;
+mod cloud_ui;
 mod collections;
 mod control;
 mod crop_ui;
@@ -692,6 +694,8 @@ struct App {
     /// Plans dialog (see `account.rs`, `account_ui.rs`).
     pub(crate) account: account::Account,
     pub(crate) plans_dialog: Option<account_ui::PlansDialog>,
+    /// Cloud storage: what's up, what's going up (see `cloud_ui.rs`).
+    pub(crate) cloud: cloud_ui::CloudState,
     next_render_id: u64,
     /// Open "Rename clip" dialog.
     pub(crate) rename: Option<library::Rename>,
@@ -838,6 +842,7 @@ impl App {
         let mut collections = collections::Collections::load(&settings.output_dir);
         let folded = library::FoldedDays::load(&settings.output_dir);
         let links = links::Links::load(&settings.output_dir);
+        let cloud = cloud_ui::CloudState::load(&settings.output_dir);
         collections.reconnect(&clips);
         // Assets of clips deleted in Finder go to the Bin.
         store::sweep_orphans(&settings.output_dir, &clips);
@@ -967,6 +972,7 @@ impl App {
             link_dialog: None,
             account: account::Account::load(),
             plans_dialog: None,
+            cloud,
             next_render_id: 0,
             rename: None,
             selection: library::Selection::default(),
@@ -2051,6 +2057,7 @@ impl App {
         self.pump_transfer();
         self.pump_links();
         self.pump_account(ctx);
+        self.pump_cloud(ctx);
         // Every frame, not just while the Sources page draws: leaving the page must
         // stop the meters' capture, or macOS keeps showing its recording indicator.
         self.ensure_level_monitor();

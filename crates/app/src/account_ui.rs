@@ -117,6 +117,7 @@ impl App {
                     self.open_plans(&ctx);
                 }
             });
+            self.cloud_rows(l);
             if let Some(me) = self.account.me.clone() {
                 let lasting = if me.links.never_expire { "They never stop working." } else { "Each stops working after 90 days without a view." };
                 let note = match me.links.used {
@@ -126,7 +127,7 @@ impl App {
                 l.row(Row::new("Shared links").note(note), |_| {});
                 l.row(Row::new("Account page").note("Your computers, ways to sign in, and deleting your account"), |ui| {
                     if Btn::ghost("Open").small().show(ui).clicked() {
-                        account::open(ui.ctx(), format!("{}/", me.account_url));
+                        account::open(ui.ctx(), format!("{}/account", me.account_url));
                     }
                 });
             }

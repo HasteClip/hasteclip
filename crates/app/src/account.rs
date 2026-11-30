@@ -59,6 +59,12 @@ pub(crate) fn email() -> Option<String> {
     EMAIL.read().ok()?.clone()
 }
 
+/// Tests that talk to a server: signed in with this token.
+#[cfg(test)]
+pub(crate) fn sign_in_for_tests(token: &str, email: &str) {
+    publish(Some(&Session { token: token.into(), email: email.into() }));
+}
+
 /// The token didn't work: stop using it now (the share links go on as an
 /// app that isn't signed in), and sign out at the next frame.
 pub(crate) fn lost(token: &str) {

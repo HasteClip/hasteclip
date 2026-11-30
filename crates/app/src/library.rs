@@ -52,6 +52,8 @@ pub(crate) enum Filter {
     Collection(String),
     /// The clips shared with a link: what anyone with their links can watch.
     Shared,
+    /// Cloud storage: its own page, of every clip in the cloud.
+    Cloud,
 }
 
 /// Whether the library shows clips, screenshots or both: picked on the
@@ -82,6 +84,7 @@ impl Filter {
             Filter::Loose => clip.folder.is_none(),
             Filter::Collection(id) => cols.contains(id, &clip.path),
             Filter::Shared => links.get(&clip.path).is_some(),
+            Filter::Cloud => false,
         }
     }
 
@@ -231,6 +234,10 @@ impl Selection {
 }
 
 pub(crate) enum Action {
+    /// Back these clips up to cloud storage now.
+    BackUp(Vec<PathBuf>),
+    /// Take these clips off this computer: they stay in cloud storage.
+    RemoveHere(Vec<PathBuf>),
     /// Drag the file out of the window (to another app / the desktop).
     DragOut(Vec<PathBuf>, Option<PathBuf>),
     /// Start dragging clips inside the window (from this clip's card).
@@ -300,6 +307,7 @@ impl App {
         };
         let what = if paths.len() == 1 { "it" } else { "them" };
         let shared = paths.iter().filter(|p| self.links.get(p).is_some()).count();
+        let in_cloud = paths.iter().filter(|p| self.in_cloud(p)).count();
         let title = match (permanently, paths.len()) {
             (true, 1) => "Delete for good?".to_owned(),
             (true, n) => format!("Delete {n} clips for good?"),
@@ -322,6 +330,12 @@ impl App {
                 (1, _) => ui_kit::dialog_text(ui, "One of them is shared with a link: that link stops working too."),
                 (n, _) => ui_kit::dialog_text(ui, &format!("{n} of them are shared with a link: those links stop working too.")),
             }
+            // Its cloud copy is the same clip: it goes too (for 30 days).
+            match (in_cloud, paths.len()) {
+                (0, _) => {}
+                (_, 1) => ui_kit::dialog_text(ui, "It's in your cloud storage too: it goes to Recently deleted there, for 30 days. To keep it there, choose Remove from this computer instead."),
+                (n, _) => ui_kit::dialog_text(ui, &format!("{n} of them are in your cloud storage too: they go to Recently deleted there, for 30 days.")),
+            }
             ui_kit::dialog_buttons(ui, |ui| {
                 let label = if permanently { "Delete".to_owned() } else { format!("Move to {bin}") };
                 yes = ui.add(ui_kit::danger_button(label)).clicked();
@@ -340,7 +354,7 @@ impl App {
 
     /// Delete clips now. The player moves on to the next clip if it was
     /// showing one of them.
-    fn delete_now(&mut self, paths: &[PathBuf]) {
+    pub(crate) fn delete_now(&mut self, paths: &[PathBuf]) {
         let permanently = self.settings.delete_permanently;
         // Where the player goes if its clip goes: the next clip in what's
         // shown, else the one before.
@@ -394,6 +408,8 @@ impl App {
         let shared = moved.iter().filter(|p| self.links.get(p).is_some()).count();
         for p in &moved {
             self.links.deleted(p);
+            // Its cloud copy too (it's the same clip), once Undo's had its moment.
+            self.cloud.index.deleted(p);
         }
         let bin = store::bin_name();
         let what = match moved.as_slice() {
@@ -437,8 +453,10 @@ impl App {
                     for id in collections {
                         self.collections.add(&id, std::slice::from_ref(&path));
                     }
-                    // Its link too, if it hasn't stopped yet.
+                    // Its link too, if it hasn't stopped yet, and its place
+                    // in the cloud.
                     self.links.undeleted(&path);
+                    self.cloud_undeleted(&path);
                 }
                 self.refresh_clips();
             }
@@ -629,6 +647,7 @@ impl App {
         self.collections.follow(from, to);
         crate::moments::follow(from, to);
         self.follow_links(from, to);
+        self.follow_cloud(ctx, from, to);
         if let Some((p, _)) = &mut self.last_saved
             && p == from
         {

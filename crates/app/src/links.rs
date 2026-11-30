@@ -73,6 +73,11 @@ pub struct Link {
     /// out, it's shown and copied, never taken for gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// A cloud clip's link (its id there): it plays the clip's copy in cloud
+    /// storage, so a new version reaches it by backing the clip up again,
+    /// not by uploading for the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<String>,
 }
 
 impl Link {
@@ -369,7 +374,7 @@ impl Progress {
         (now.duration_since(since.0) >= Duration::from_secs(2) && s.rate > 0.0 && total > sent).then(|| Duration::from_secs_f64((total - sent) as f64 / s.rate))
     }
 
-    fn cancelled(&self) -> Result<(), String> {
+    pub(crate) fn cancelled(&self) -> Result<(), String> {
         if self.cancel.load(Ordering::Relaxed) { Err("cancelled".into()) } else { Ok(()) }
     }
 }
@@ -381,7 +386,7 @@ pub fn share(clip: &Path, named: &Named, output: &media::Output, progress: &Prog
     // the link is brought up to date after.
     let version = Version::of(clip);
     let done = upload(clip, named, output, progress, None)?;
-    Ok(Link { id: done.id, url: done.url, shared: now(), named: Some(named.clone()), version, output: Some(*output), account: crate::account::email() })
+    Ok(Link { id: done.id, url: done.url, shared: now(), named: Some(named.clone()), version, output: Some(*output), account: crate::account::email(), cloud: None })
 }
 
 /// Upload a new version of a shared clip under its link, which plays the
@@ -601,7 +606,7 @@ fn web_copy(clip: &Path, out: &Path) -> Result<(), String> {
 /// [`LINK_MAX_MB`]): the clip itself when nothing changes its picture and
 /// it fits the size, else a copy made as Save smaller makes one, with the
 /// mix. One too long to fit at all isn't made.
-fn made_to_upload(clip: &Path, work: &Path, output: &media::Output, progress: &Progress) -> Result<PathBuf, String> {
+pub(crate) fn made_to_upload(clip: &Path, work: &Path, output: &media::Output, progress: &Progress) -> Result<PathBuf, String> {
     let output = capped(output);
     let mb = output.max_mb.unwrap_or(LINK_MAX_MB);
     let info = media::probe(clip).map_err(|e| e.to_string())?;
@@ -672,7 +677,7 @@ const SMALLER: [u32; 5] = [1080, 720, 540, 480, 360];
 
 /// The picture a link's preview shows: a frame a second in (or from the
 /// middle of a shorter clip), at most 1280 wide. `false` if there isn't one.
-fn picture(video: &Path, duration: f64, out: &Path) -> bool {
+pub(crate) fn picture(video: &Path, duration: f64, out: &Path) -> bool {
     let at = (duration / 2.0).min(1.0);
     media::ffmpeg()
         .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{at:.3}"), "-i"])
@@ -711,7 +716,7 @@ const PARALLEL: usize = 3;
 /// waited for), as long as each gets further than the last: a line that's
 /// gone for good doesn't keep it going. What a try counted is taken back
 /// when it doesn't go.
-fn put(lane: &crate::upload_watch::Lane, link: &str, bytes: &[u8], content_type: Option<&str>, progress: &Progress) -> Result<String, String> {
+pub(crate) fn put(lane: &crate::upload_watch::Lane, link: &str, bytes: &[u8], content_type: Option<&str>, progress: &Progress) -> Result<String, String> {
     let len = bytes.len() as u64;
     let (mut patience, mut best, mut other_errors) = (1u32, 0u64, 0);
     loop {
@@ -1234,12 +1239,23 @@ impl App {
         Named { title: found.map(page_title).unwrap_or_default(), game: found.and_then(|c| c.folder.clone()) }
     }
 
-    /// Upload the clip for a link, made as `output` asks.
+    /// Upload the clip for a link, made as `output` asks. One in cloud
+    /// storage has its link at once: nothing to upload.
     fn start_share(&mut self, clip: PathBuf, output: media::Output) {
         if self.link_jobs.iter().any(|j| j.clip == clip) {
             return;
         }
         let named = self.named(&clip);
+        if let Some(entry) = self.cloud.index.get(&clip).cloned()
+            && crate::account::token().is_some()
+        {
+            let version = Version::of(&clip);
+            self.start_link_job(clip, Doing::Sharing, None, false, move |_| {
+                let (id, url) = crate::cloud::link(&entry.id)?;
+                Ok(Done::Shared(Link { id, url, shared: now(), named: Some(named), version, output: None, account: crate::account::email(), cloud: Some(entry.id) }))
+            });
+            return;
+        }
         let file = clip.clone();
         self.start_link_job(clip, Doing::Sharing, None, false, move |progress| share(&file, &named, &output, progress).map(Done::Shared));
     }
@@ -1310,6 +1326,18 @@ impl App {
             };
             let new_file = Some(had_version) != version;
             if !new_file && *had_named == named {
+                continue;
+            }
+            // A cloud clip's link: its new version comes with the clip's
+            // next backup (which moves the link to it). Once that's up, the
+            // link shows it.
+            if new_file && link.cloud.is_some() {
+                if self.cloud.index.get(&clip).is_some_and(|e| e.version == version && e.id != *link.cloud.as_ref().unwrap_or(&String::new())) {
+                    let id = self.cloud.index.get(&clip).map(|e| e.id.clone());
+                    self.links.set(&clip, Link { version, cloud: id, ..link });
+                } else if let Some(key) = self.links.key(&clip) {
+                    behind.insert(key);
+                }
                 continue;
             }
             if let Some(key) = self.links.key(&clip) {
@@ -1883,7 +1911,7 @@ mod tests {
     fn links_follow_their_clip_and_are_saved() {
         let lib = std::env::temp_dir().join(format!("hc-links-{}", std::process::id()));
         std::fs::create_dir_all(&lib).unwrap();
-        let link = Link { id: "aB3xY9k2Qp".into(), url: "https://clips.hasteclip.com/aB3xY9k2Qp".into(), shared: 1, named: None, version: None, output: None, account: None };
+        let link = Link { id: "aB3xY9k2Qp".into(), url: "https://clips.hasteclip.com/aB3xY9k2Qp".into(), shared: 1, named: None, version: None, output: None, account: None, cloud: None };
         let mut links = Links::load(&lib);
         links.set(&lib.join("Game").join("Ace.mp4"), link.clone());
         links.follow(&lib.join("Game").join("Ace.mp4"), &lib.join("Ace!.mp4"));
@@ -1902,7 +1930,7 @@ mod tests {
     fn deleted_links_wait_for_undo() {
         let lib = std::env::temp_dir().join(format!("hc-links-gone-{}", std::process::id()));
         std::fs::create_dir_all(&lib).unwrap();
-        let link = Link { id: "aB3xY9k2Qp".into(), url: "u".into(), shared: 1, named: None, version: None, output: None, account: None };
+        let link = Link { id: "aB3xY9k2Qp".into(), url: "u".into(), shared: 1, named: None, version: None, output: None, account: None, cloud: None };
         let clip = lib.join("Game").join("Ace.mp4");
         let mut links = Links::load(&lib);
         links.set(&clip, link.clone());
