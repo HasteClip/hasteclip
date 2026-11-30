@@ -239,9 +239,9 @@ impl Selection {
 pub(crate) enum Action {
     /// Back these clips up to cloud storage now.
     BackUp(Vec<PathBuf>),
-    /// Free the room these clips take here: they stay in the library, in
-    /// the cloud, and play from there.
-    RemoveDownload(Vec<PathBuf>),
+    /// Keep these clips only in the cloud, freeing their room here: they
+    /// stay in the library, and play from there.
+    KeepOnlyInCloud(Vec<PathBuf>),
     /// Bring these clips that are only in the cloud to this computer.
     Download(Vec<PathBuf>),
     /// Drag the file out of the window (to another app / the desktop).

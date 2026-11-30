@@ -10,7 +10,7 @@
 //!   once from the cloud while a copy comes down to a cache, which the
 //!   player moves onto (scrubbing is then as quick as for any clip).
 //!   Download brings one here to stay; Edit does, and opens the editor.
-//! - **Remove download** frees a clip's room here for good, once the server
+//! - **Keep only in the cloud** frees a clip's room here for good, once the server
 //!   says, just then, that it has it as it is here. Its card stays where it
 //!   is. Keep on this computer does it by itself for clips not opened in a
 //!   while.
@@ -85,9 +85,9 @@ pub(crate) struct CloudState {
     looking: Option<(Instant, Receiver<Looked>)>,
     /// When the library was last looked through for clips to back up.
     scanned: Option<Instant>,
-    /// Clips that didn't go up this time (not tried again until the app
-    /// starts again, or Back up is chosen).
-    failed: HashSet<PathBuf>,
+    /// Clips that didn't go up this time, and why (not tried again until the
+    /// app starts again, or Back up is chosen).
+    failed: HashMap<PathBuf, String>,
     /// Recently deleted's pictures.
     pictures: HashMap<String, Picture>,
     /// Cloud-only cards' pictures on their way, by id, and the ids whose
@@ -122,7 +122,7 @@ impl CloudState {
             looked: None,
             looking: None,
             scanned: None,
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             pictures: HashMap::new(),
             thumbs: HashMap::new(),
             pictured: HashSet::new(),
@@ -314,7 +314,7 @@ impl App {
         let mut clips: Vec<&Clip> = self.clips.iter().filter(|c| !c.is_image() && !c.cloud_only()).collect();
         clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
         for c in clips {
-            if self.cloud.queue.contains(&c.path) || self.cloud.failed.contains(&c.path) || self.cloud.keep_cloud_copy.contains(&c.path) || busy == Some(Doing::BackUp(c.path.clone())) {
+            if self.cloud.queue.contains(&c.path) || self.cloud.failed.contains_key(&c.path) || self.cloud.keep_cloud_copy.contains(&c.path) || busy == Some(Doing::BackUp(c.path.clone())) {
                 continue;
             }
             // Being saved (an edit): once it's done.
@@ -432,7 +432,7 @@ impl App {
             Err(e) => {
                 let Some(Doing::BackUp(path)) = doing else { return };
                 let title = self.clips.iter().find(|c| c.path == path).map(Clip::title).unwrap_or_default();
-                self.cloud.failed.insert(path);
+                self.cloud.failed.insert(path, e.clone());
                 if e.contains("full") {
                     if !self.cloud.full {
                         self.toast_error("Your cloud storage is full. Clips stay on this computer until there's room");
@@ -577,21 +577,38 @@ impl App {
         out
     }
 
-    /// The badge on a clip's card: going up or coming down, and how far; or
-    /// only in the cloud. Nothing on one that's here (and up: they all are).
-    pub(crate) fn cloud_badge(&self, clip: &Clip) -> Option<(String, &'static str)> {
+    /// The mark on a clip's card, with cloud storage: where it is. Here and
+    /// in the cloud; only in the cloud; going up or coming down (how far);
+    /// waiting to go up; or not backed up, and why. No mark: only on this
+    /// computer.
+    /// (Its text, what it means, and whether it's the filled cloud: only in
+    /// the cloud, told apart at a glance from the outlined ones.)
+    pub(crate) fn cloud_badge(&self, clip: &Clip) -> Option<(String, String, bool)> {
         let pct = |f: f32| ((f * 100.0) as u32).min(99);
         if let Some(job) = &self.cloud.up
             && job.doing == Doing::BackUp(clip.path.clone())
         {
-            return Some((format!("{} {}%", icon::CLOUD_ARROW_UP, pct(job.progress.fraction())), "Backing up to your cloud storage"));
+            return Some((format!("{} {}%", icon::CLOUD_ARROW_UP, pct(job.progress.fraction())), "Backing up to the cloud".into(), false));
         }
         if let Some(job) = &self.cloud.down
             && matches!(&job.doing, Doing::Download { to, why, .. } if *to == clip.path && *why != Why::Newer)
         {
-            return Some((format!("{} {}%", icon::CLOUD_ARROW_DOWN, pct(job.progress.fraction())), "Downloading to this computer"));
+            return Some((format!("{} {}%", icon::CLOUD_ARROW_DOWN, pct(job.progress.fraction())), "Downloading to this computer".into(), false));
         }
-        clip.cloud_only().then(|| (icon::CLOUD.to_owned(), "In the cloud: it plays from there, and Download keeps it on this computer"))
+        if clip.cloud_only() {
+            return Some((egui_phosphor::fill::CLOUD.to_owned(), "Only in the cloud: it plays from there. Download keeps it on this computer".into(), true));
+        }
+        if self.cloud.queue.contains(&clip.path) {
+            let when = if self.playing() { "Backs up when you're done playing" } else { "Backs up in a moment" };
+            return Some((icon::CLOUD_ARROW_UP.to_owned(), when.into(), false));
+        }
+        if let Some(why) = self.cloud.failed.get(&clip.path) {
+            return Some((icon::CLOUD_WARNING.to_owned(), format!("Didn't back up: {why}. Back up (in its menu) tries again"), false));
+        }
+        // Up as it is now (as the library last found its file).
+        let e = self.cloud.index.get(&clip.path)?;
+        let up = e.version == Some(Version::of_clip(clip)) && self.cloud.remote.as_ref().is_some_and(|r| r.iter().any(|c| c.id == e.id && c.live()));
+        up.then(|| (icon::CLOUD_CHECK.to_owned(), "On this computer and in the cloud".into(), false))
     }
 
     /// A cloud-only card's picture: asked for from the cloud the first time
@@ -661,10 +678,10 @@ impl App {
         self.can_back_up() && !clip.cloud_only() && !clip.is_image() && !self.in_cloud(&clip.path) && !self.backing_up_soon(&clip.path)
     }
 
-    /// Whether "Remove download" is offered for a clip: it's here, in the
-    /// cloud as it is, with a plan (once a plan ends, the cloud's copies
+    /// Whether "Keep only in the cloud" is offered for a clip: it's here, in
+    /// the cloud as it is, with a plan (once a plan ends, the cloud's copies
     /// go: nothing's taken off here then).
-    pub(crate) fn can_remove_download(&self, clip: &Clip) -> bool {
+    pub(crate) fn can_keep_only_in_cloud(&self, clip: &Clip) -> bool {
         !clip.cloud_only() && self.can_back_up() && self.in_cloud(&clip.path)
     }
 
@@ -683,7 +700,7 @@ impl App {
     /// Free the room these clips take here, keeping them in the library from
     /// the cloud: once the server says, now, that it has them as they are
     /// here.
-    pub(crate) fn remove_download(&mut self, paths: &[PathBuf]) {
+    pub(crate) fn keep_only_in_cloud(&mut self, paths: &[PathBuf]) {
         let paths: Vec<PathBuf> = paths.iter().filter(|p| self.clips.iter().any(|c| &c.path == *p && !c.cloud_only())).cloned().collect();
         if paths.is_empty() {
             return;
@@ -831,7 +848,7 @@ impl App {
             .map(|c| c.path.clone())
             .collect();
         if !old.is_empty() {
-            self.remove_download(&old);
+            self.keep_only_in_cloud(&old);
         }
     }
 

@@ -111,6 +111,13 @@ pub struct Version {
 }
 
 impl Version {
+    /// A clip as the library's last look at its file found it (nothing read
+    /// again: for what's drawn every frame).
+    pub fn of_clip(clip: &crate::clips::Clip) -> Self {
+        let made = clip.created.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+        Self { size: clip.size_bytes, made }
+    }
+
     pub fn of(clip: &Path) -> Option<Self> {
         let meta = std::fs::metadata(clip).ok()?;
         let made = meta.created().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);

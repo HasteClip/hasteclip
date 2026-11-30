@@ -1053,10 +1053,11 @@ impl App {
                     action = Some(Action::Share(clip.path.clone(), crate::library::ShareChoice::Link));
                 }
             }
-            // Only in the cloud: a cloud beside it; going up or coming down,
-            // how far.
-            if let Some((text, tip)) = self.cloud_badge(clip) {
-                let r = pill(&painter, Pos2::new(left, thumb_rect.bottom() - 7.0), Align2::LEFT_BOTTOM, &text);
+            // Where it is: here and in the cloud, only in the cloud, going up
+            // or coming down (how far), or not backed up (why).
+            if let Some((text, tip, filled)) = self.cloud_badge(clip) {
+                let at = Pos2::new(left, thumb_rect.bottom() - 7.0);
+                let r = if filled { pill_filled(&painter, at, Align2::LEFT_BOTTOM, &text) } else { pill(&painter, at, Align2::LEFT_BOTTOM, &text) };
                 ui.interact(r, resp.id.with("cloud"), Sense::hover()).on_hover_text(tip);
             }
         }
@@ -1218,11 +1219,11 @@ impl App {
             if !only_cloud.is_empty() && Item::new(format!("Download {}", count_words(only_cloud.len(), 0))).icon(icon::CLOUD_ARROW_DOWN).tip("Keep them on this computer").show(ui).clicked() {
                 action = Some(Action::Download(only_cloud));
             }
-            let removable: Vec<&clips::Clip> = chosen.iter().filter(|c| self.can_remove_download(c)).collect();
-            if !removable.is_empty() {
-                let frees = clips::human_bytes(removable.iter().map(|c| c.size_bytes + c.kept_bytes).sum());
-                if Item::new(format!("Remove {} download{}", removable.len(), if removable.len() == 1 { "" } else { "s" })).icon(icon::CLOUD_SLASH).tip(format!("Frees {frees} here. They stay in your library, and play from the cloud")).show(ui).clicked() {
-                    action = Some(Action::RemoveDownload(removable.iter().map(|c| c.path.clone()).collect()));
+            let up: Vec<&clips::Clip> = chosen.iter().filter(|c| self.can_keep_only_in_cloud(c)).collect();
+            if !up.is_empty() {
+                let frees = clips::human_bytes(up.iter().map(|c| c.size_bytes + c.kept_bytes).sum());
+                if Item::new(format!("Keep {} only in the cloud", count_words(up.len(), 0))).icon(icon::CLOUD).tip(format!("Frees {frees} on this computer. They stay in your library, and play from the cloud")).show(ui).clicked() {
+                    action = Some(Action::KeepOnlyInCloud(up.iter().map(|c| c.path.clone()).collect()));
                 }
             }
             let to_back_up: Vec<PathBuf> = chosen.iter().filter(|c| self.can_back_up_clip(c)).map(|c| c.path.clone()).collect();
@@ -1290,10 +1291,10 @@ impl App {
         if !image && !cloud_only && Item::new("Free up space…").icon(icon::HARD_DRIVE).tip(FREE_UP_TIP).show(ui).clicked() {
             action = Some(Action::FreeUp(vec![clip.path.clone()]));
         }
-        if self.can_remove_download(clip) {
+        if self.can_keep_only_in_cloud(clip) {
             let frees = clips::human_bytes(clip.size_bytes + clip.kept_bytes);
-            if Item::new("Remove download").icon(icon::CLOUD_SLASH).tip(format!("Frees {frees} here. It stays in your library, and plays from the cloud")).show(ui).clicked() {
-                action = Some(Action::RemoveDownload(vec![clip.path.clone()]));
+            if Item::new("Keep only in the cloud").icon(icon::CLOUD).tip(format!("Frees {frees} on this computer. It stays in your library, and plays from the cloud")).show(ui).clicked() {
+                action = Some(Action::KeepOnlyInCloud(vec![clip.path.clone()]));
             }
         } else if self.can_back_up_clip(clip) && Item::new("Back up").icon(icon::CLOUD_ARROW_UP).tip("To your cloud storage").show(ui).clicked() {
             action = Some(Action::BackUp(vec![clip.path.clone()]));
@@ -1482,7 +1483,7 @@ impl App {
                 self.move_clips(ctx, &paths, folder);
             }
             Action::BackUp(paths) => self.back_up(&paths),
-            Action::RemoveDownload(paths) => self.remove_download(&paths),
+            Action::KeepOnlyInCloud(paths) => self.keep_only_in_cloud(&paths),
             Action::Download(paths) => self.download_clips(&paths),
             Action::Filter(f) => {
                 self.library_filter = f;
@@ -1636,6 +1637,21 @@ fn new_collection_row(ui: &mut egui::Ui, dragging: bool) -> egui::Response {
 }
 
 /// A small dark label on a picture (a clip's length, an upload).
+/// A [`pill`] with a filled icon in it.
+fn pill_filled(p: &egui::Painter, pos: Pos2, anchor: Align2, glyph: &str) -> Rect {
+    let g = p.layout_no_wrap(glyph.to_owned(), FontId::new(12.5, theme::fill_family()), Color32::WHITE);
+    // As tall as a pill of words, so they line up side by side.
+    let r = anchor.anchor_size(pos, vec2(g.size().x + 12.0, pill_height(p)));
+    p.rect_filled(r, 4, Color32::from_black_alpha(158));
+    p.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
+    r
+}
+
+/// How tall a [`pill`] is.
+fn pill_height(p: &egui::Painter) -> f32 {
+    p.layout_no_wrap("0".to_owned(), theme::font(11.5, W::Semibold), Color32::WHITE).size().y + 4.0
+}
+
 fn pill(p: &egui::Painter, pos: Pos2, anchor: Align2, text: &str) -> Rect {
     let g = p.layout_no_wrap(text.to_owned(), theme::font(11.5, W::Semibold), Color32::WHITE);
     let r = anchor.anchor_size(pos, g.size() + vec2(12.0, 4.0));
