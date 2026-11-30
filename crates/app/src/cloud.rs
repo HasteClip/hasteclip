@@ -747,8 +747,8 @@ impl Entry {
     }
 }
 
-/// A clip deleted here whose cloud copy goes to Recently deleted, once
-/// Undo's had its moment.
+/// A clip deleted here: its cloud copy goes to Recently deleted at once,
+/// and this is kept while Undo's there (Undo restores it).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Gone {
     key: String,
@@ -757,6 +757,10 @@ struct Gone {
     /// It was only in the cloud: Undo has no file to put back.
     #[serde(default)]
     cloud_only: bool,
+    /// The cloud has it in Recently deleted (else it's on its way, or waits
+    /// for the server to be reachable).
+    #[serde(default)]
+    sent: bool,
 }
 
 /// Where a clip only in the cloud sits in the library (`at`), and the place
@@ -867,7 +871,7 @@ impl Index {
     /// to Recently deleted once Undo's had its moment.
     pub fn deleted_cloud_only(&mut self, clip: &Path, id: &str) {
         let Some(key) = self.key(clip) else { return };
-        self.deleted.push(Gone { key, entry: Entry::new(id.to_owned(), None), at: now_secs(), cloud_only: true });
+        self.deleted.push(Gone { key, entry: Entry::new(id.to_owned(), None), at: now_secs(), cloud_only: true, sent: false });
         self.changes += 1;
         self.save();
     }
@@ -958,34 +962,55 @@ impl Index {
         }
     }
 
-    /// Deleted here: its cloud copy goes to Recently deleted after Undo's
-    /// moment.
+    /// Deleted here: its cloud copy goes to Recently deleted at once.
     pub fn deleted(&mut self, clip: &Path) {
         let Some(key) = self.key(clip) else { return };
         if let Some(entry) = self.clips.remove(&key) {
-            self.deleted.push(Gone { key, entry, at: now_secs(), cloud_only: false });
+            self.deleted.push(Gone { key, entry, at: now_secs(), cloud_only: false, sent: false });
             self.changes += 1;
             self.save();
         }
     }
 
-    pub fn undeleted(&mut self, clip: &Path) {
-        let Some(key) = self.key(clip) else { return };
-        if let Some(i) = self.deleted.iter().position(|g| g.key == key) {
-            let g = self.deleted.remove(i);
-            if !g.cloud_only {
-                self.clips.insert(key, g.entry);
-            }
-            self.changes += 1;
-            self.save();
+    /// Undo: the clip's place in the cloud is back (unless it was only in
+    /// the cloud: there's no file here to have one). Its cloud id, and
+    /// whether its copy is in Recently deleted already (to restore it).
+    pub fn undeleted(&mut self, clip: &Path) -> Option<(String, bool)> {
+        let key = self.key(clip)?;
+        let i = self.deleted.iter().position(|g| g.key == key)?;
+        let g = self.deleted.remove(i);
+        let gone = (g.entry.id.clone(), g.sent);
+        if !g.cloud_only {
+            self.clips.insert(key, g.entry);
         }
+        self.changes += 1;
+        self.save();
+        Some(gone)
     }
 
-    /// Cloud copies whose Undo's moment has passed: to put in Recently
-    /// deleted.
-    pub fn due_deletes(&self) -> Vec<String> {
+    /// Cloud copies deleted here that aren't in Recently deleted yet.
+    pub fn unsent_deletes(&self) -> Vec<String> {
+        self.deleted.iter().filter(|g| !g.sent).map(|g| g.entry.id.clone()).collect()
+    }
+
+    /// Cloud clip `id` is in Recently deleted now. False if its delete was
+    /// undone on the way (it's to be restored, then).
+    pub fn delete_sent(&mut self, id: &str) -> bool {
+        let Some(g) = self.deleted.iter_mut().find(|g| g.entry.id == id) else { return false };
+        g.sent = true;
+        self.save();
+        true
+    }
+
+    /// What's been deleted, past Undo's moment, is forgotten (the cloud has
+    /// it, in Recently deleted).
+    pub fn forget_old_deletes(&mut self) {
         let now = now_secs();
-        self.deleted.iter().filter(|g| now.saturating_sub(g.at) >= UNDO_FOR.as_secs()).map(|g| g.entry.id.clone()).collect()
+        let before = self.deleted.len();
+        self.deleted.retain(|g| !g.sent || now.saturating_sub(g.at) < UNDO_FOR.as_secs());
+        if self.deleted.len() != before {
+            self.save();
+        }
     }
 
     pub fn forget_deleted(&mut self, id: &str) {
@@ -1166,13 +1191,24 @@ mod tests {
         assert!(idx.get(&a).is_none());
         assert_eq!(Index::load(&dir).get(&b).unwrap().id, "c1");
         assert!(idx.ids().contains("c1"));
+        // Deleted: its cloud copy goes to Recently deleted at once.
         idx.deleted(&b);
-        assert!(idx.due_deletes().is_empty(), "not before Undo's moment");
-        idx.undeleted(&b);
+        assert_eq!(idx.unsent_deletes(), ["c1"]);
+        // Undone before the server had it: nothing to restore.
+        assert_eq!(idx.undeleted(&b), Some(("c1".to_owned(), false)));
         assert_eq!(idx.get(&b).unwrap().id, "c1");
+        // Undone after: it's to be restored.
+        idx.deleted(&b);
+        assert!(idx.delete_sent("c1") && idx.unsent_deletes().is_empty());
+        assert_eq!(idx.undeleted(&b), Some(("c1".to_owned(), true)));
+        // Undone while its delete was on the way: it's to be restored when
+        // the server answers.
+        idx.deleted(&b);
+        idx.undeleted(&b);
+        assert!(!idx.delete_sent("c1"));
         // Its room here freed: only in the cloud, its card stays where it was.
         idx.moved_to_cloud(&b, "CS2/clutch.mp4".into());
-        assert!(idx.get(&b).is_none() && idx.due_deletes().is_empty());
+        assert!(idx.get(&b).is_none() && idx.unsent_deletes().is_empty());
         assert_eq!(idx.home_of("c1"), Some(b.clone()));
         assert_eq!(Index::load(&dir).home_from("c1"), Some("CS2/clutch.mp4"));
         // Deleted while only in the cloud: Undo has no file to bring back.

@@ -2626,6 +2626,8 @@ impl App {
         let mut collections: Vec<(String, String, bool)> =
             self.collections.list().iter().map(|c| (c.id.clone(), c.name.clone(), self.collections.contains(&c.id, v.clip()))).collect();
         collections.sort_by_key(|(_, name, _)| name.to_lowercase());
+        // Played from Recently deleted.
+        let deleted = v.cloud_id().is_some_and(|id| self.cloud.remote_of(id).is_some_and(|r| r.deleted_at.is_some()));
         let nav = viewer::Nav {
             previous: at.and_then(|i| i.checked_sub(1)).map(|i| list[i].path.clone()),
             next: at.and_then(|i| list.get(i + 1)).map(|c| c.path.clone()),
@@ -2635,7 +2637,8 @@ impl App {
             saving,
             linked: self.links.get(v.clip()).is_some(),
             link,
-            cloud_only: self.clips.iter().any(|c| c.path == v.clip() && c.cloud_only()),
+            cloud_only: deleted || self.clips.iter().any(|c| c.path == v.clip() && c.cloud_only()),
+            deleted,
         };
         let from = v.at();
         let outcome = v.ui(ui, &nav);
@@ -2667,6 +2670,21 @@ impl App {
             viewer::ViewerOutcome::Open(clip) => {
                 let next = self.viewer_for(&clip, None, Handoff::default());
                 self.viewer = Some(next);
+            }
+            viewer::ViewerOutcome::Restore => {
+                if let Some(id) = v.cloud_id().map(str::to_owned) {
+                    let ctx = ui.ctx().clone();
+                    self.restore(&ctx, id);
+                }
+            }
+            viewer::ViewerOutcome::DeleteNow => {
+                if let Some(id) = v.cloud_id().map(str::to_owned) {
+                    let ctx = ui.ctx().clone();
+                    self.viewer = None;
+                    self.page = Page::Clips;
+                    self.library_filter = library::Filter::Deleted;
+                    self.delete_for_good(&ctx, id);
+                }
             }
             viewer::ViewerOutcome::Download => {
                 let clip = v.clip().to_path_buf();

@@ -107,6 +107,9 @@ pub(crate) struct CloudState {
     paused: bool,
     /// When Keep on this computer last looked for clips to free.
     freed: Option<Instant>,
+    /// Deletes the server didn't take (unreachable), by id: tried again
+    /// after a while.
+    delete_failed: HashMap<String, Instant>,
 }
 
 impl CloudState {
@@ -132,6 +135,7 @@ impl CloudState {
             full: false,
             paused: false,
             freed: None,
+            delete_failed: HashMap::new(),
         }
     }
 
@@ -251,9 +255,18 @@ impl App {
             match self.cloud.side[i].1.try_recv() {
                 Ok(r) => {
                     let (what, _) = self.cloud.side.remove(i);
-                    if let Some(id) = what.strip_prefix("delete:") {
-                        if r.is_ok() || r.as_ref().is_err_and(|e| e == cloud::NOT_THERE) {
-                            self.cloud.index.forget_deleted(id);
+                    if let Some(id) = what.strip_prefix("delete:").map(str::to_owned) {
+                        match r {
+                            Ok(()) if self.cloud.index.delete_sent(&id) => self.mark_deleted(&id, true),
+                            // Undone while it went: back out of Recently deleted.
+                            Ok(()) => {
+                                let ctx = self.ctx();
+                                self.restore(&ctx, id);
+                            }
+                            Err(e) if e == cloud::NOT_THERE => self.cloud.index.forget_deleted(&id),
+                            Err(_) => {
+                                self.cloud.delete_failed.insert(id, Instant::now());
+                            }
                         }
                     } else if let Err(e) = r
                         && !what.starts_with("details:")
@@ -270,14 +283,26 @@ impl App {
         }
     }
 
-    /// Clips deleted a while ago (Undo's moment past): their cloud copies to
-    /// Recently deleted.
+    /// Clips just deleted: their cloud copies to Recently deleted, at once
+    /// (Undo restores them). One the server didn't take is tried again in a
+    /// while.
     fn due_deletes(&mut self, ctx: &egui::Context) {
-        for id in self.cloud.index.due_deletes() {
+        self.cloud.index.forget_old_deletes();
+        for id in self.cloud.index.unsent_deletes() {
             let what = format!("delete:{id}");
-            if !self.cloud.side.iter().any(|(w, _)| *w == what) {
+            let waiting = self.cloud.delete_failed.get(&id).is_some_and(|at| at.elapsed() < Duration::from_secs(30));
+            if !waiting && !self.cloud.side.iter().any(|(w, _)| *w == what) {
+                self.cloud.delete_failed.remove(&id);
                 self.cloud_request(ctx, what, move || cloud::delete(&id, false));
             }
+        }
+    }
+
+    /// The cloud's list says it at once: clip `id` in Recently deleted, or
+    /// out of it (the server says so too on its next look).
+    fn mark_deleted(&mut self, id: &str, deleted: bool) {
+        if let Some(c) = self.cloud.remote.as_mut().and_then(|l| l.iter_mut().find(|c| c.id == id)) {
+            c.deleted_at = deleted.then(|| chrono::Utc::now().to_rfc3339());
         }
     }
 
@@ -787,9 +812,13 @@ impl App {
         crate::viewer::Viewer::open_cloud(&self.ctx(), clip, id, None, resume, handoff)
     }
 
-    /// Undo put a clip back: its cloud copy stays as it was.
+    /// Undo put a clip back: its cloud copy comes out of Recently deleted
+    /// (if it got there).
     pub(crate) fn cloud_undeleted(&mut self, path: &Path) {
-        self.cloud.index.undeleted(path);
+        if let Some((id, true)) = self.cloud.index.undeleted(path) {
+            let ctx = self.ctx();
+            self.restore(&ctx, id);
+        }
     }
 
     /// A clip was renamed or moved: what's kept of it in the cloud's index
@@ -832,9 +861,19 @@ impl App {
         self.cloud_request(ctx, format!("details:{id}"), move || cloud::rename(&i, &details));
     }
 
-    /// Restore a clip from Recently deleted.
-    fn restore(&mut self, ctx: &egui::Context, id: String) {
+    /// Restore a clip from Recently deleted: back in the library at once.
+    pub(crate) fn restore(&mut self, ctx: &egui::Context, id: String) {
+        self.mark_deleted(&id, false);
+        self.refresh_clips();
         self.cloud_request(ctx, format!("restore:{id}"), move || cloud::restore(&id));
+    }
+
+    /// Delete a clip in Recently deleted for good: gone from it at once.
+    pub(crate) fn delete_for_good(&mut self, ctx: &egui::Context, id: String) {
+        if let Some(l) = self.cloud.remote.as_mut() {
+            l.retain(|c| c.id != id);
+        }
+        self.cloud_request(ctx, format!("remove:{id}"), move || cloud::delete(&id, true));
     }
 
     /// Keep on this computer: clips here not opened (nor saved) in as many
@@ -1042,26 +1081,45 @@ impl App {
             ui.label(theme::text("Nothing here", 17.0, W::Semibold).color(p.text));
             return;
         }
-        let mut pick: Option<(String, bool)> = None;
+        let mut pick: Option<(String, DeletedPick)> = None;
         ui_kit::scroll(ui, "deleted_page", |ui| {
             for c in &deleted {
                 let detail = clip_words(c, &gone_words(c.deleted_at.as_deref()));
-                if let Some(restore) = self.deleted_row(ui, c, &detail) {
-                    pick = Some((c.id.clone(), restore));
+                if let Some(x) = self.deleted_row(ui, c, &detail) {
+                    pick = Some((c.id.clone(), x));
                 }
             }
             ui.add_space(28.0);
         });
         match pick {
-            Some((id, true)) => self.restore(&ctx, id),
-            Some((id, false)) => self.cloud_request(&ctx, format!("remove:{id}"), move || cloud::delete(&id, true)),
+            Some((id, DeletedPick::Play)) => self.play_deleted(&id),
+            Some((id, DeletedPick::Restore)) => self.restore(&ctx, id),
+            Some((id, DeletedPick::DeleteNow)) => self.delete_for_good(&ctx, id),
             None => {}
         }
     }
 
+    /// Where a clip in Recently deleted goes back to in the library: where
+    /// it was, else where its details say.
+    pub(crate) fn deleted_place(&self, id: &str) -> Option<PathBuf> {
+        let r = self.cloud.remote_of(id)?;
+        let lib = self.cloud.index.library().to_path_buf();
+        Some(self.cloud.index.home_of(id).unwrap_or_else(|| home_in_library(&lib, &r.meta.clone().unwrap_or_default(), &r.title)))
+    }
+
+    /// Watch a clip in Recently deleted: it plays from the cloud, with
+    /// Restore beside it.
+    fn play_deleted(&mut self, id: &str) {
+        let Some(path) = self.deleted_place(id) else { return };
+        self.listen_as_set();
+        let viewer = self.cloud_viewer(&path, id, None, crate::handoff::Handoff::default());
+        self.viewer = Some(viewer);
+        self.page = crate::Page::View;
+    }
+
     /// One clip in Recently deleted: its picture, name and when it goes,
-    /// Delete now and Restore (`Some(true)`: restore it).
-    fn deleted_row(&mut self, ui: &mut egui::Ui, c: &Remote, detail: &str) -> Option<bool> {
+    /// Delete now and Restore. Clicked on (not its buttons), it plays.
+    fn deleted_row(&mut self, ui: &mut egui::Ui, c: &Remote, detail: &str) -> Option<DeletedPick> {
         let p = theme::pal(ui);
         let tex = self.deleted_picture(ui.ctx(), &c.id);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
@@ -1075,10 +1133,20 @@ impl App {
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(egui::pos2(text_left, rect.top()), rect.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
         row.spacing_mut().item_spacing.x = 6.0;
         if Btn::new(Kind::DangerText, "Delete now").small().tip("Gone for good: it can't be restored").show(&mut row).clicked() {
-            out = Some(false);
+            out = Some(DeletedPick::DeleteNow);
         }
         if Btn::normal("Restore").small().tip("Back in your library, with its link").show(&mut row).clicked() {
-            out = Some(true);
+            out = Some(DeletedPick::Restore);
+        }
+        // Its picture and words play it.
+        let play = Rect::from_min_max(rect.min, egui::pos2(row.min_rect().left() - 8.0, rect.max.y));
+        let resp = ui.interact(play, ui.id().with(("deleted_row", &c.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.hovered() {
+            ui.painter().rect_filled(pic, ui_kit::RADIUS, egui::Color32::from_black_alpha(90));
+            ui.painter().text(pic.center(), egui::Align2::CENTER_CENTER, egui_phosphor::fill::PLAY, egui::FontId::new(20.0, theme::fill_family()), egui::Color32::WHITE);
+        }
+        if resp.clicked() {
+            out = Some(DeletedPick::Play);
         }
         let room = (row.min_rect().left() - text_left - 12.0).max(40.0);
         let title = ui.painter().layout_job(ui_kit::single_line_job(&c.title, theme::font(14.0, W::Medium), p.text, room));
@@ -1119,6 +1187,13 @@ impl App {
         self.cloud.pictures.insert(id.to_owned(), Picture::Loading(rx));
         None
     }
+}
+
+/// What's done with a clip in Recently deleted.
+enum DeletedPick {
+    Play,
+    Restore,
+    DeleteNow,
 }
 
 /// Where a clip only in the cloud goes in the library, from its details:

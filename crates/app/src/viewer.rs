@@ -47,6 +47,10 @@ pub enum ViewerOutcome {
     Edit,
     /// Bring this clip, only in the cloud, to this computer.
     Download,
+    /// This clip, in Recently deleted: back in the library.
+    Restore,
+    /// This clip, in Recently deleted: gone for good.
+    DeleteNow,
     /// Show this clip instead (the next or previous one).
     Open(PathBuf),
     Share(crate::library::ShareChoice),
@@ -87,6 +91,8 @@ pub struct Nav {
     pub link: Option<(&'static str, String, &'static str)>,
     /// The clip's only in the cloud: what needs its file isn't offered.
     pub cloud_only: bool,
+    /// It's in Recently deleted: Restore, or Delete now, and nothing else.
+    pub deleted: bool,
 }
 
 struct Loaded {
@@ -555,6 +561,22 @@ impl Viewer {
                 }
                 if Btn::icon(Kind::Ghost, icon::CARET_RIGHT).small().enabled(nav.next.is_some()).tip(next_tip).show(ui).clicked() {
                     out = nav.next.clone().map_or(ViewerOutcome::Stay, ViewerOutcome::Open);
+                }
+            }
+            // In Recently deleted: back to the library, or gone for good.
+            crate::transport::Part::Right if nav.deleted => {
+                let more = Btn::icon(Kind::Ghost, icon::DOTS_THREE).tip("More").show(ui);
+                crate::ui_kit::menu_popup(&more, false, 250.0, |ui| {
+                    if Item::new("Keyboard shortcuts").icon(icon::KEYBOARD).keys(Some(vec!["?".into()])).show(ui).clicked() {
+                        out = ViewerOutcome::Keys;
+                    }
+                    crate::ui_kit::menu_sep(ui);
+                    if Item::new("Delete now").icon(icon::TRASH).danger().tip("Gone for good: it can't be restored").show(ui).clicked() {
+                        out = ViewerOutcome::DeleteNow;
+                    }
+                });
+                if Btn::primary("Restore").with_icon(icon::ARROW_COUNTER_CLOCKWISE).tip("Back in your library, with its link").show(ui).clicked() {
+                    out = ViewerOutcome::Restore;
                 }
             }
             crate::transport::Part::Right => {
