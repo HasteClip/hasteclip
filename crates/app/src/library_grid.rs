@@ -601,6 +601,7 @@ mod tests {
             original: None,
             folder: Some(folder.into()),
             kept_bytes: 0,
+            cloud: None,
         }
     }
 

@@ -234,6 +234,7 @@ mod tests {
             original: None,
             folder: None,
             kept_bytes: 0,
+            cloud: None,
         }
     }
 

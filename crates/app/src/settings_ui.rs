@@ -41,13 +41,16 @@ pub(crate) enum Pane {
     App,
     /// Signing in, the plan (see `account_ui.rs`).
     Account,
+    /// The library in the cloud: its room, backing up, what stays on this
+    /// computer (see `cloud_ui.rs`).
+    Cloud,
 }
 
 impl Pane {
     #[cfg(target_os = "macos")]
-    pub(crate) const ALL: [Pane; 8] = [Pane::Clipping, Pane::Video, Pane::Streaming, Pane::Clips, Pane::Shortcuts, Pane::Permissions, Pane::App, Pane::Account];
+    pub(crate) const ALL: [Pane; 9] = [Pane::Clipping, Pane::Video, Pane::Streaming, Pane::Clips, Pane::Shortcuts, Pane::Permissions, Pane::App, Pane::Account, Pane::Cloud];
     #[cfg(not(target_os = "macos"))]
-    pub(crate) const ALL: [Pane; 7] = [Pane::Clipping, Pane::Video, Pane::Streaming, Pane::Clips, Pane::Shortcuts, Pane::App, Pane::Account];
+    pub(crate) const ALL: [Pane; 8] = [Pane::Clipping, Pane::Video, Pane::Streaming, Pane::Clips, Pane::Shortcuts, Pane::App, Pane::Account, Pane::Cloud];
 
     /// The panes there are here (Streaming only where it streams).
     pub(crate) fn here() -> impl Iterator<Item = Pane> {
@@ -65,6 +68,7 @@ impl Pane {
             Pane::Permissions => "Permissions",
             Pane::App => "App",
             Pane::Account => "Account",
+            Pane::Cloud => "Cloud storage",
         }
     }
 
@@ -81,6 +85,7 @@ impl Pane {
             Pane::Permissions => f::SHIELD_CHECK,
             Pane::App => f::APP_WINDOW,
             Pane::Account => f::USER_CIRCLE,
+            Pane::Cloud => f::CLOUD,
         }
     }
 
@@ -97,6 +102,7 @@ impl Pane {
             Pane::Permissions => &["Permissions"],
             Pane::App => &["App", "About"],
             Pane::Account => &["Account"],
+            Pane::Cloud => &["Cloud storage"],
         }
     }
 }
@@ -132,7 +138,8 @@ fn group_matches(name: &str, f: &Filter) -> bool {
         "Voice" => f.shows(&["save by voice", "hasteclip that", "speech", "command", "voice samples", "review", "keep", "improve"]),
         "App" => f.shows(&["appearance", "theme", "dark", "light", "system", "open at login", "autostart", "startup", "start with", "start in the tray", "start in the menu bar", "start minimized", "start minimised", "closing the window", "tray", "menu bar", "quit", "discord", "activity", "rich presence"]),
         "About" => f.shows(&["update", "version", "what's new", "license", "licence", "about", "source code", "copyright", "open source", "reset", "defaults"]),
-        "Account" => f.shows(&["account", "sign in", "sign out", "log in", "email", "plan", "plans", "subscription", "upgrade", "plus", "pro", "billing", "links"]),
+        "Account" => f.shows(crate::account_ui::ACCOUNT_WORDS),
+        "Cloud storage" => f.shows(crate::cloud_ui::CLOUD_WORDS),
         _ => false,
     }
 }
@@ -317,6 +324,7 @@ impl App {
             "App" => self.app_group(ui, f),
             "About" => self.about_group(ui, f),
             "Account" => self.account_group(ui, f),
+            "Cloud storage" => self.cloud_group(ui, f),
             _ => {}
         }
     }

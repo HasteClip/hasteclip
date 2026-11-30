@@ -978,7 +978,7 @@ fn confirm_gone<T>(link: &Link, result: Result<T, String>) -> Result<T, String> 
 /// name; or, for one still named after when it was saved ("23:28:15", which
 /// says nothing to whoever opens it), what happened in it ("3 kills on
 /// Mirage"), else its game ("osu! clip", "osu! recording").
-fn page_title(clip: &crate::clips::Clip) -> String {
+pub(crate) fn page_title(clip: &crate::clips::Clip) -> String {
     let stem = clip.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let (kind, rest) = match stem.strip_prefix("clip_") {
         Some(rest) => ("clip", Some(rest)),
@@ -1269,13 +1269,16 @@ impl App {
             return;
         }
         let named = self.named(&clip);
-        if let Some(entry) = self.cloud.index.get(&clip).cloned()
+        // In the cloud (up from here, or only there): its link is there at
+        // once, nothing to upload.
+        let in_cloud = self.cloud.index.get(&clip).map(|e| e.id.clone()).or_else(|| self.clips.iter().find(|c| c.path == clip).and_then(|c| c.cloud.clone()));
+        if let Some(cloud_id) = in_cloud
             && crate::account::token().is_some()
         {
             let version = Version::of(&clip);
             self.start_link_job(clip, Doing::Sharing, None, false, move |_| {
-                let (id, url) = crate::cloud::link(&entry.id)?;
-                Ok(Done::Shared(Link { id, url, shared: now(), named: Some(named), version, output: None, account: crate::account::email(), cloud: Some(entry.id) }))
+                let (id, url) = crate::cloud::link(&cloud_id)?;
+                Ok(Done::Shared(Link { id, url, shared: now(), named: Some(named), version, output: None, account: crate::account::email(), cloud: Some(cloud_id) }))
             });
             return;
         }
@@ -1333,7 +1336,9 @@ impl App {
         for (clip, link) in self.links.all() {
             // Gone from here some other way (renamed outside HasteClip, say):
             // its link stays as it is. Being saved: once it's done.
-            if !self.clips.iter().any(|c| c.path == clip) || self.renders.iter().any(|j| !j.as_new && j.source == clip) {
+            // Only in the cloud: its link is its cloud copy's, which goes
+            // along with it.
+            if !self.clips.iter().any(|c| c.path == clip && !c.cloud_only()) || self.renders.iter().any(|j| !j.as_new && j.source == clip) {
                 continue;
             }
             // An account's, signed out: brought up to date once signed in.
@@ -2010,6 +2015,7 @@ mod tests {
             original: None,
             folder: rel.split_once('/').map(|(f, _)| f.to_owned()),
             kept_bytes: 0,
+            cloud: None,
         };
         assert_eq!(page_title(&clip("osu!/clip_2026-10-19_23-28-15.mp4")), "osu! clip");
         assert_eq!(page_title(&clip("Counter-Strike 2/clip_2026-10-19_23-28-15 - 3 kills on Mirage.mp4")), "3 kills on Mirage");

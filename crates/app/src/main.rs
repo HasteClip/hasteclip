@@ -20,6 +20,7 @@ mod canvas_ui;
 mod clipboard_ui;
 mod clips;
 mod cloud;
+mod cloud_sync;
 mod cloud_ui;
 mod collections;
 mod control;
@@ -1163,6 +1164,12 @@ impl App {
     fn refresh_clips(&mut self) {
         store::set_library(&self.settings.output_dir);
         self.clips = clips::scan(&self.settings.output_dir);
+        // The clips only in the cloud, in the library with the rest.
+        let only = self.cloud_only_clips(&self.clips);
+        if !only.is_empty() {
+            self.clips.extend(only);
+            self.clips.sort_by_key(|c| std::cmp::Reverse(c.captured_at()));
+        }
         self.library_version += 1;
         if self.collections.library() != self.settings.output_dir {
             self.collections = collections::Collections::load(&self.settings.output_dir);
@@ -2540,6 +2547,12 @@ impl App {
     /// Open the editor on `clip`; from the player, `from` where it was, with
     /// what it hands over (refused while recording: then that's dropped).
     pub(crate) fn open_editor_at(&mut self, clip: PathBuf, from: Option<viewer::Resume>, handoff: Handoff) {
+        // Only in the cloud: it plays from there while it comes here, and the
+        // editor opens once it's here.
+        if self.clips.iter().any(|c| c.path == clip && c.cloud_only()) {
+            self.edit_cloud_clip(clip);
+            return;
+        }
         if self.rec_state.recording {
             self.toast_error("Stop recording before editing a clip.");
             return;
@@ -2571,8 +2584,14 @@ impl App {
 
     /// A viewer for this clip: its "Saving your edit" screen while an edit
     /// of it is still being written (what was handed over goes: the clip's
-    /// file is about to be replaced), the clip otherwise.
-    fn viewer_for(&self, clip: &std::path::Path, resume: Option<viewer::Resume>, handoff: Handoff) -> viewer::Viewer {
+    /// file is about to be replaced), from the cloud when it's only there,
+    /// the clip otherwise.
+    fn viewer_for(&mut self, clip: &std::path::Path, resume: Option<viewer::Resume>, handoff: Handoff) -> viewer::Viewer {
+        // Opened: Keep on this computer counts from now.
+        self.cloud.index.used(clip);
+        if let Some(id) = self.clips.iter().find(|c| c.path == clip).and_then(|c| c.cloud.clone()) {
+            return self.cloud_viewer(clip, &id, resume, handoff);
+        }
         if self.renders.iter().any(|j| !j.as_new && j.source == clip) {
             viewer::Viewer::saving(clip, resume)
         } else {
@@ -2616,6 +2635,7 @@ impl App {
             saving,
             linked: self.links.get(v.clip()).is_some(),
             link,
+            cloud_only: self.clips.iter().any(|c| c.path == v.clip() && c.cloud_only()),
         };
         let from = v.at();
         let outcome = v.ui(ui, &nav);
@@ -2630,6 +2650,10 @@ impl App {
                 self.viewer = None; // drops the player: stops audio and decoders
                 self.page = Page::Clips;
             }
+            viewer::ViewerOutcome::Edit if self.clips.iter().any(|c| c.path == v.clip() && c.cloud_only()) => {
+                let clip = v.clip().to_path_buf();
+                self.edit_cloud_clip(clip);
+            }
             viewer::ViewerOutcome::Edit => {
                 let clip = v.clip().to_path_buf();
                 self.reveal_clip = Some(clip.clone());
@@ -2640,7 +2664,14 @@ impl App {
                     self.edit_return = Some(clip);
                 }
             }
-            viewer::ViewerOutcome::Open(clip) => self.viewer = Some(self.viewer_for(&clip, None, Handoff::default())),
+            viewer::ViewerOutcome::Open(clip) => {
+                let next = self.viewer_for(&clip, None, Handoff::default());
+                self.viewer = Some(next);
+            }
+            viewer::ViewerOutcome::Download => {
+                let clip = v.clip().to_path_buf();
+                self.download_clips(&[clip]);
+            }
             viewer::ViewerOutcome::InCollection(id, add) => {
                 let clip = v.clip().to_path_buf();
                 self.put_in_collection(&[clip], &id, add);
@@ -2672,6 +2703,9 @@ impl App {
                 }
             }
             viewer::ViewerOutcome::Keys => self.show_keys = Some(shell::Keys::Player),
+            viewer::ViewerOutcome::DragOut if v.cloud_id().is_some() => {
+                self.toast_icon(egui_phosphor::regular::CLOUD_ARROW_DOWN, "It's in the cloud: download it to drag it out");
+            }
             viewer::ViewerOutcome::DragOut => {
                 let clip = v.clip().to_path_buf();
                 let preview = self.clips.iter().find(|c| c.path == clip).and_then(thumbs::cached_jpeg);

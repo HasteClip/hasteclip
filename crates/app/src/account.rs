@@ -540,6 +540,12 @@ struct Saved {
 /// Where who's signed in is kept. Another server (`HASTECLIP_API`) gets a
 /// file of its own, as its share links do.
 fn saved_path() -> Option<PathBuf> {
+    // Dev aid: `HASTECLIP_ACCOUNT_FILE=<file>` signs a test instance in (or
+    // out) apart from the computer's own.
+    #[cfg(debug_assertions)]
+    if let Some(p) = std::env::var_os("HASTECLIP_ACCOUNT_FILE") {
+        return Some(PathBuf::from(p));
+    }
     let name = if real_server() { "account.json" } else { "account-dev.json" };
     dirs::config_dir().map(|d| d.join("hasteclip").join(name))
 }

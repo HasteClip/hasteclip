@@ -403,6 +403,8 @@ impl App {
         if work.is_empty() {
             return;
         }
+        // Made smaller here: the cloud keeps the better copy it has.
+        self.keep_cloud_copies(work.iter().filter(|(_, _, p)| p.render.is_some()).map(|(t, _, _)| t.clip.clone()));
         let permanently = self.settings.delete_permanently;
         let smaller = work.iter().any(|(_, _, p)| p.render.is_some());
         let binned = !permanently && work.iter().any(|(_, _, p)| p.then == Some(FreeUp::Delete));

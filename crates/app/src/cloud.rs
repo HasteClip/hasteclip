@@ -18,7 +18,7 @@
 //! The format of an encrypted file is the server's (`crypt.rs` there), and
 //! both test the same bytes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -193,6 +193,10 @@ fn error_of(res: &mut ureq::http::Response<ureq::Body>) -> String {
     res.body_mut().read_json::<E>().map(|e| e.error.trim_end_matches('.').to_owned()).unwrap_or_else(|_| format!("the server answered {status}"))
 }
 
+/// The clip asked about isn't in the cloud (deleted for good, or another
+/// account's).
+pub(crate) const NOT_THERE: &str = "it isn't in your cloud storage now";
+
 fn call<T: serde::de::DeserializeOwned>(method: &str, path: &str, body: Option<serde_json::Value>) -> Result<T, String> {
     let token = token()?;
     let url = format!("{}{path}", api());
@@ -209,6 +213,9 @@ fn call<T: serde::de::DeserializeOwned>(method: &str, path: &str, body: Option<s
     if res.status() == 401 {
         crate::account::lost(&token);
         return Err("you're signed out".into());
+    }
+    if res.status() == 404 {
+        return Err(NOT_THERE.into());
     }
     if !res.status().is_success() {
         return Err(error_of(&mut res));
@@ -242,6 +249,28 @@ pub(crate) struct Remote {
     pub size: i64,
     pub deleted_at: Option<String>,
     pub link: Option<String>,
+    /// The versions it replaced (edits), gone now: a computer that knew one
+    /// of them knows this one.
+    #[serde(default)]
+    pub replaced: Vec<String>,
+    /// Of `size`, its original recording's (an edited clip's).
+    #[serde(default)]
+    pub original_size: i64,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
+    /// Its details as they went up: where it goes in the library, its
+    /// collections and markers.
+    #[serde(default)]
+    pub meta: Option<Details>,
+}
+
+impl Remote {
+    /// Uploaded, and not in Recently deleted.
+    pub fn live(&self) -> bool {
+        self.state == "ready" && self.deleted_at.is_none()
+    }
 }
 
 pub(crate) fn storage() -> Result<Storage, String> {
@@ -290,8 +319,10 @@ pub(crate) fn link(id: &str) -> Result<(String, String), String> {
 }
 
 /// A clip's details as they go up with it: what's needed to put it back as
-/// it was, on any computer.
+/// it was, on any computer. (Anything missing is left empty: older
+/// versions of the app sent less.)
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub(crate) struct Details {
     pub title: String,
     pub game: Option<String>,
@@ -305,6 +336,55 @@ pub(crate) struct Details {
     /// The collections it's in, by name.
     #[serde(default)]
     pub collections: Vec<String>,
+    /// Its original recording (an edited clip's), as it went up.
+    #[serde(default)]
+    pub original: Option<Original>,
+}
+
+/// The place in the library a clip's details give it: its folder and file.
+pub(crate) fn place_of(d: &Details) -> String {
+    format!("{}/{}", d.folder.as_deref().unwrap_or_default(), d.file)
+}
+
+/// An edited clip's original recording, as it went up: it doesn't change
+/// when the clip's edited again, so a new version keeps the one that's up
+/// when it's the same file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Original {
+    /// Its name in the edit folder (`original.mp4`).
+    pub file: String,
+    pub size: u64,
+    /// When it was last changed, in seconds since 1970.
+    pub modified: Option<u64>,
+}
+
+impl Original {
+    /// The edit folder's original, as it is now.
+    pub fn of(dir: &Path) -> Option<(PathBuf, Self)> {
+        let path = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| is_original(p))?;
+        let meta = std::fs::metadata(&path).ok()?;
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+        let file = path.file_name()?.to_string_lossy().into_owned();
+        Some((path, Self { file, size: meta.len(), modified }))
+    }
+}
+
+fn is_original(p: &Path) -> bool {
+    p.file_stem().is_some_and(|s| s == "original")
+}
+
+/// Links that play a clip here (its player, its editor), for a while: the
+/// clip, and the recording it was cut from if it's edited. Whoever has one
+/// can play it, so they're never kept or shown.
+pub(crate) fn play_links(id: &str) -> Result<(String, Option<String>), String> {
+    #[derive(Deserialize)]
+    struct Links {
+        video: String,
+        original: Option<String>,
+    }
+    let l: Links = call("POST", &format!("/v1/cloud/clips/{id}/play"), None)?;
+    let base = api();
+    Ok((format!("{base}{}", l.video), l.original.map(|o| format!("{base}{o}"))))
 }
 
 pub(crate) fn rename(id: &str, details: &Details) -> Result<(), String> {
@@ -331,12 +411,37 @@ struct Uploading {
     web: Option<Parts>,
     thumb: Option<Put>,
     assets: Option<Parts>,
+    #[serde(default)]
+    original: Option<Parts>,
 }
 
-/// Back up `clip`, with `details`, as a new version of `replaces` if given:
-/// its id in the cloud.
+/// The version a new one replaces, if it's still there: [`NOT_THERE`] when
+/// it's gone (edited on another computer meanwhile, or deleted for good).
+/// What the new version keeps of it: its key, when its original is the
+/// same file (it isn't uploaded again then).
+fn kept_original(replaces: &str, original: Option<&Original>) -> Result<Option<[u8; 32]>, String> {
+    let d: Downloading = call("GET", &format!("/v1/cloud/clips/{replaces}/download"), None)?;
+    if original.is_none() || d.original.is_none() || d.meta.original.as_ref() != original {
+        return Ok(None);
+    }
+    Ok(unbase64(&d.key).and_then(|k| k.try_into().ok()))
+}
+
+/// Back up `clip`, with `details`, as a new version of `replaces` if given
+/// (and still there): its id in the cloud.
 pub(crate) fn back_up(clip: &crate::clips::Clip, details: &Details, replaces: Option<&str>, progress: &Progress) -> Result<String, String> {
     let info = media::probe(&clip.path).map_err(|e| e.to_string())?;
+    // The version it replaces: what it keeps of it. Gone (edited on another
+    // computer meanwhile, or deleted for good): this one's a clip of its
+    // own, so neither edit is lost.
+    let (replaces, kept) = match replaces {
+        Some(old) => match kept_original(old, details.original.as_ref()) {
+            Ok(kept) => (Some(old), kept),
+            Err(e) if e == NOT_THERE => (None, None),
+            Err(e) => return Err(e),
+        },
+        None => (None, None),
+    };
     let work = std::env::temp_dir().join(format!("hasteclip-cloud-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let result = (|| {
@@ -346,12 +451,12 @@ pub(crate) fn back_up(clip: &crate::clips::Clip, details: &Details, replaces: Op
         let web = (web != clip.path).then_some(web);
         let thumb = work.join("thumb.jpg");
         let thumb = crate::links::picture(&clip.path, info.duration, &thumb).then_some(thumb);
-        // An edited clip's edit folder, with the recording it was cut from.
-        let assets = match &details.edit_id {
-            Some(id) => {
-                let dir = crate::store::assets_dir(&crate::store::library_of(&clip.path), id);
-                if dir.is_dir() { Some(zip_dir(&dir, &work.join("assets.zip"))?) } else { None }
-            }
+        // An edited clip's edit folder: its original recording on its own
+        // (kept when a new version's is the same), the rest as a zip.
+        let dir = details.edit_id.as_ref().map(|id| crate::store::assets_dir(&crate::store::library_of(&clip.path), id)).filter(|d| d.is_dir());
+        let original = dir.as_deref().and_then(Original::of).map(|(path, _)| path);
+        let assets = match &dir {
+            Some(dir) => zip_dir(dir, &work.join("assets.zip"))?,
             None => None,
         };
         let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).map_err(|e| e.to_string());
@@ -359,7 +464,11 @@ pub(crate) fn back_up(clip: &crate::clips::Clip, details: &Details, replaces: Op
         let web_size = web.as_deref().map(size).transpose()?;
         let thumb_size = thumb.as_deref().map(size).transpose()?;
         let assets_size = assets.as_deref().map(size).transpose()?;
-        let key: [u8; 32] = random_bytes();
+        let original_size = match (&original, kept) {
+            (Some(p), None) => Some(size(p)?),
+            _ => None,
+        };
+        let key: [u8; 32] = kept.unwrap_or_else(random_bytes);
         let recorded = chrono::DateTime::<chrono::Local>::from(clip.modified).to_rfc3339();
         let up: Uploading = call(
             "POST",
@@ -376,10 +485,12 @@ pub(crate) fn back_up(clip: &crate::clips::Clip, details: &Details, replaces: Op
                 "web_size": web_size,
                 "thumb_size": thumb_size,
                 "assets_size": assets_size,
+                "original_size": original_size,
                 "replaces": replaces,
+                "keep_original": kept.is_some(),
             })),
         )?;
-        let total = up.video.size + up.web.as_ref().map_or(0, |p| p.size) + up.assets.as_ref().map_or(0, |p| p.size) + up.thumb.as_ref().map_or(0, |p| p.size);
+        let total = [&up.video].into_iter().chain(&up.web).chain(&up.assets).chain(&up.original).map(|p| p.size).sum::<u64>() + up.thumb.as_ref().map_or(0, |p| p.size);
         progress.total.store(total, Ordering::Relaxed);
         let lane = crate::upload_watch::Lane::new();
         let mut etags = HashMap::new();
@@ -389,6 +500,9 @@ pub(crate) fn back_up(clip: &crate::clips::Clip, details: &Details, replaces: Op
         }
         if let (Some(p), Some(file), Some(n)) = (&up.assets, &assets, assets_size) {
             etags.insert("assets", upload(&lane, file, n, &key, p, progress)?);
+        }
+        if let (Some(p), Some(file), Some(n)) = (&up.original, &original, original_size) {
+            etags.insert("original", upload(&lane, file, n, &key, p, progress)?);
         }
         if let (Some(put), Some(file), Some(n)) = (&up.thumb, &thumb, thumb_size) {
             let mut enc = Encrypting::new(std::fs::File::open(file).map_err(|e| e.to_string())?, &key, n);
@@ -419,23 +533,29 @@ fn upload(lane: &crate::upload_watch::Lane, file: &Path, plain: u64, key: &[u8; 
     Ok(etags)
 }
 
-/// A folder as a zip, nothing compressed (a video doesn't shrink).
-fn zip_dir(dir: &Path, out: &Path) -> Result<PathBuf, String> {
+/// An edit folder as a zip, without its original (that goes up on its
+/// own) or a render being saved: nothing (`None`) if that's all it has.
+fn zip_dir(dir: &Path, out: &Path) -> Result<Option<PathBuf>, String> {
     use zip::write::SimpleFileOptions;
+    let files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && !is_original(p) && !p.file_stem().is_some_and(|s| s == "rendering"))
+        .collect();
+    if files.is_empty() {
+        return Ok(None);
+    }
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
     let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| e.to_string())?));
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for path in files {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         zip.start_file(name, options).map_err(|e| e.to_string())?;
         let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
         std::io::copy(&mut f, &mut zip).map_err(|e| e.to_string())?;
     }
     zip.finish().map_err(|e| e.to_string())?;
-    Ok(out.to_path_buf())
+    Ok(Some(out.to_path_buf()))
 }
 
 #[derive(Deserialize)]
@@ -450,19 +570,21 @@ struct Downloading {
     meta: Details,
     video: File,
     assets: Option<File>,
+    #[serde(default)]
+    original: Option<File>,
 }
 
-/// Download cloud clip `id` into `lib`, decrypted: where it is now, and its
-/// details (for its markers and collections).
-pub(crate) fn download(id: &str, lib: &Path, progress: &Progress) -> Result<(PathBuf, Details), String> {
+/// Download cloud clip `id` into `lib`, decrypted, as `to` (its place in
+/// the library; a file there already is replaced, once it's all here):
+/// where it is, and its details (for its markers and collections).
+pub(crate) fn download(id: &str, lib: &Path, to: &Path, progress: &Progress) -> Result<(PathBuf, Details), String> {
     let d: Downloading = call("GET", &format!("/v1/cloud/clips/{id}/download"), None)?;
     let key: [u8; 32] = unbase64(&d.key).and_then(|k| k.try_into().ok()).ok_or("its key isn't right")?;
-    progress.total.store(encrypted_len(d.video.size) + d.assets.as_ref().map_or(0, |a| encrypted_len(a.size)), Ordering::Relaxed);
-    let folder = d.meta.folder.as_deref().filter(|f| !f.contains(['/', '\\']) && *f != ".." && !f.is_empty());
-    let dir = folder.map_or_else(|| lib.to_path_buf(), |f| lib.join(f));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file_name = Path::new(&d.meta.file).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("{}.mp4", d.meta.title));
-    let to = free_name(&dir.join(file_name));
+    progress.total.store([Some(&d.video), d.assets.as_ref(), d.original.as_ref()].into_iter().flatten().map(|f| encrypted_len(f.size)).sum(), Ordering::Relaxed);
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let to = to.to_path_buf();
     let part = to.with_extension("download");
     let got = fetch(&d.video.url, &part, &key, d.video.size, progress);
     if let Err(e) = got {
@@ -470,17 +592,91 @@ pub(crate) fn download(id: &str, lib: &Path, progress: &Progress) -> Result<(Pat
         return Err(e);
     }
     // The edit folder first: the clip finds it by its id once it's there.
-    if let (Some(a), Some(edit)) = (&d.assets, &d.meta.edit_id) {
-        let zip = std::env::temp_dir().join(format!("hasteclip-cloud-{}.zip", uuid::Uuid::new_v4()));
-        let unzipped = fetch(&a.url, &zip, &key, a.size, progress).and_then(|()| unzip(&zip, &crate::store::assets_dir(lib, edit)));
-        let _ = std::fs::remove_file(&zip);
-        if let Err(e) = unzipped {
+    if let Some(edit) = d.meta.edit_id.as_deref().filter(|id| crate::store::valid_id(id)) {
+        let dir = crate::store::assets_dir(lib, edit);
+        let got = (|| {
+            if let Some(a) = &d.assets {
+                let zip = std::env::temp_dir().join(format!("hasteclip-cloud-{}.zip", uuid::Uuid::new_v4()));
+                let unzipped = fetch(&a.url, &zip, &key, a.size, progress).and_then(|()| unzip(&zip, &dir));
+                let _ = std::fs::remove_file(&zip);
+                unzipped?;
+            }
+            // Its original, as it was (its time too: the next version
+            // keeps the one that's up).
+            if let (Some(f), Some(o)) = (&d.original, &d.meta.original) {
+                let name = Path::new(&o.file).file_name().filter(|n| is_original(Path::new(n))).ok_or("its original's name isn't right")?;
+                crate::store::create_assets_dir(lib, edit).map_err(|e| e.to_string())?;
+                let to = dir.join(name);
+                fetch(&f.url, &to, &key, f.size, progress)?;
+                if let Some(secs) = o.modified {
+                    let at = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+                    let _ = std::fs::File::options().write(true).open(&to).and_then(|f| f.set_modified(at));
+                }
+            }
+            Ok::<(), String>(())
+        })();
+        if let Err(e) = got {
             let _ = std::fs::remove_file(&part);
             return Err(e);
         }
     }
     std::fs::rename(&part, &to).map_err(|e| e.to_string())?;
     Ok((to, d.meta))
+}
+
+/// Where clips played from the cloud are kept, so playing one again (or
+/// scrubbing through it) is as quick as for any clip.
+fn cache_dir() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("hasteclip").join("cloud")
+}
+
+/// Cloud clip `id`, played before: its copy here.
+pub(crate) fn cached(id: &str) -> Option<PathBuf> {
+    let p = cache_dir().join(format!("{id}.mp4"));
+    p.is_file().then_some(p)
+}
+
+/// Bring cloud clip `id` to the cache (the clip itself, decrypted), to play
+/// it from there. The cache keeps the clips played last, up to `keep`
+/// bytes.
+pub(crate) fn cache(id: &str, keep: u64, progress: &Progress) -> Result<PathBuf, String> {
+    let d: Downloading = call("GET", &format!("/v1/cloud/clips/{id}/download"), None)?;
+    let key: [u8; 32] = unbase64(&d.key).and_then(|k| k.try_into().ok()).ok_or("its key isn't right")?;
+    progress.total.store(encrypted_len(d.video.size), Ordering::Relaxed);
+    let dir = cache_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let to = dir.join(format!("{id}.mp4"));
+    let part = dir.join(format!("{id}.part"));
+    if let Err(e) = fetch(&d.video.url, &part, &key, d.video.size, progress) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    std::fs::rename(&part, &to).map_err(|e| e.to_string())?;
+    trim_cache(&dir, keep, &to);
+    Ok(to)
+}
+
+/// The cache down to `keep` bytes, the clips played longest ago going
+/// first (never `now`, just played).
+fn trim_cache(dir: &Path, keep: u64, now: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            m.is_file().then(|| (e.path(), m.len(), m.accessed().or_else(|_| m.modified()).unwrap_or(std::time::UNIX_EPOCH)))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort_by_key(|f| f.2);
+    for (path, size, _) in files {
+        if total <= keep {
+            break;
+        }
+        if path != now && std::fs::remove_file(&path).is_ok() {
+            total -= size;
+        }
+    }
 }
 
 fn fetch(url: &str, to: &Path, key: &[u8; 32], plain: u64, progress: &Progress) -> Result<(), String> {
@@ -507,23 +703,48 @@ fn unzip(zip: &Path, dir: &Path) -> Result<(), String> {
 }
 
 /// `path`, or `name (2).mp4` and so on if it's taken.
+#[cfg(test)]
 fn free_name(path: &Path) -> PathBuf {
-    if !path.exists() {
+    free_name_among(path, |p| p.exists())
+}
+
+/// `path`, or `name (2).mp4` and so on, whichever `taken` says isn't.
+pub(crate) fn free_name_among(path: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    if !taken(path) {
         return path.to_path_buf();
     }
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (2..).map(|n| path.with_file_name(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).expect("a free name")
+    (2..).map(|n| path.with_file_name(format!("{stem} ({n}){ext}"))).find(|p| !taken(p)).expect("a free name")
 }
 
 // Which clips are up.
 
 /// A clip of this library that's in the cloud.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Entry {
+    /// The version in the cloud that the file here is.
     pub id: String,
-    /// The file that went up (a changed one goes up again).
+    /// The file as it was then (a changed one goes up again).
     pub version: Option<Version>,
+    /// Its details as last agreed with the cloud: a change here and one made
+    /// on another computer are told apart by them.
+    #[serde(default)]
+    pub synced: Option<Details>,
+    /// When it was last opened, or came here (seconds since 1970): what
+    /// Keep on this computer counts from.
+    #[serde(default)]
+    pub used: Option<u64>,
+    /// The cloud has a newer version of it (edited on another computer):
+    /// it comes down, in place of this one.
+    #[serde(default)]
+    pub behind: bool,
+}
+
+impl Entry {
+    pub fn new(id: String, version: Option<Version>) -> Self {
+        Self { id, version, used: Some(now_secs()), ..Self::default() }
+    }
 }
 
 /// A clip deleted here whose cloud copy goes to Recently deleted, once
@@ -533,6 +754,18 @@ struct Gone {
     key: String,
     entry: Entry,
     at: u64,
+    /// It was only in the cloud: Undo has no file to put back.
+    #[serde(default)]
+    cloud_only: bool,
+}
+
+/// Where a clip only in the cloud sits in the library (`at`), and the place
+/// its details gave it then (`from`, folder and file): when its details
+/// give it another, it was moved or renamed on another computer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Home {
+    pub at: String,
+    pub from: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -540,6 +773,8 @@ struct IndexFile {
     clips: HashMap<String, Entry>,
     #[serde(default)]
     deleted: Vec<Gone>,
+    #[serde(default)]
+    homes: HashMap<String, Home>,
 }
 
 /// The library's clips in the cloud.
@@ -548,6 +783,9 @@ pub(crate) struct Index {
     lib: PathBuf,
     clips: HashMap<String, Entry>,
     deleted: Vec<Gone>,
+    /// Where clips only in the cloud sit in the library, by id: their cards
+    /// stay put, in their collections, with their markers.
+    homes: HashMap<String, Home>,
     pub changes: u64,
 }
 
@@ -556,7 +794,7 @@ const UNDO_FOR: Duration = Duration::from_secs(20);
 impl Index {
     pub fn load(lib: &Path) -> Self {
         let file: IndexFile = std::fs::read(index_path(lib)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { lib: lib.to_path_buf(), clips: file.clips, deleted: file.deleted, changes: 0 }
+        Self { lib: lib.to_path_buf(), clips: file.clips, deleted: file.deleted, homes: file.homes, changes: 0 }
     }
 
     pub fn library(&self) -> &Path {
@@ -572,25 +810,140 @@ impl Index {
         self.clips.get(&self.key(clip)?)
     }
 
-    /// The clip here that's cloud clip `id`, if one is.
-    pub fn path_of(&self, id: &str) -> Option<PathBuf> {
-        self.clips.iter().find(|(_, e)| e.id == id).map(|(k, _)| self.lib.join(k))
+    /// The cloud ids of the clips here.
+    pub fn ids(&self) -> HashSet<&str> {
+        self.clips.values().map(|e| e.id.as_str()).collect()
+    }
+
+    /// Every clip here that's in the cloud, and its entry.
+    pub fn all(&self) -> impl Iterator<Item = (PathBuf, &Entry)> {
+        self.clips.iter().map(|(k, e)| (self.lib.join(k), e))
+    }
+
+    /// Where cloud clip `id`, only in the cloud, sits in the library.
+    pub fn home_of(&self, id: &str) -> Option<PathBuf> {
+        self.homes.get(id).map(|h| self.lib.join(&h.at))
+    }
+
+    /// The place cloud clip `id`'s details gave it when it was put there.
+    pub fn home_from(&self, id: &str) -> Option<&str> {
+        self.homes.get(id).map(|h| h.from.as_str())
+    }
+
+    /// Cloud clip `id`, only in the cloud, sits at `clip` now, its details
+    /// saying `from` (see [`place_of`]).
+    pub fn set_home(&mut self, id: &str, clip: &Path, from: String) {
+        let Some(at) = self.key(clip) else { return };
+        let home = Home { at, from };
+        if self.homes.get(id) != Some(&home) {
+            self.homes.insert(id.to_owned(), home);
+            self.changes += 1;
+            self.save();
+        }
+    }
+
+    /// The clip at `clip` left this computer for the cloud: its card stays
+    /// there.
+    pub fn moved_to_cloud(&mut self, clip: &Path, from: String) {
+        let Some(k) = self.key(clip) else { return };
+        if let Some(e) = self.clips.remove(&k) {
+            self.homes.insert(e.id, Home { at: k, from });
+            self.changes += 1;
+            self.save();
+        }
+    }
+
+    /// It was opened (or came here) just now.
+    pub fn used(&mut self, clip: &Path) {
+        if let Some(k) = self.key(clip)
+            && let Some(e) = self.clips.get_mut(&k)
+        {
+            e.used = Some(now_secs());
+            self.save();
+        }
+    }
+
+    /// A clip that's only in the cloud was deleted (at its card's place):
+    /// to Recently deleted once Undo's had its moment.
+    pub fn deleted_cloud_only(&mut self, clip: &Path, id: &str) {
+        let Some(key) = self.key(clip) else { return };
+        self.deleted.push(Gone { key, entry: Entry::new(id.to_owned(), None), at: now_secs(), cloud_only: true });
+        self.changes += 1;
+        self.save();
+    }
+
+    /// Whether cloud clip `id` is on its way to Recently deleted (deleted
+    /// just now, Undo still there).
+    pub fn deleting(&self, id: &str) -> bool {
+        self.deleted.iter().any(|g| g.entry.id == id)
+    }
+
+    /// Change a clip's entry.
+    pub fn update(&mut self, clip: &Path, change: impl FnOnce(&mut Entry)) {
+        if let Some(k) = self.key(clip)
+            && let Some(e) = self.clips.get_mut(&k)
+        {
+            change(e);
+            self.changes += 1;
+            self.save();
+        }
     }
 
     pub fn set(&mut self, clip: &Path, entry: Entry) {
         if let Some(k) = self.key(clip) {
+            self.homes.remove(&entry.id);
             self.clips.insert(k, entry);
             self.changes += 1;
             self.save();
         }
     }
 
-    /// The clip left this computer, its cloud copy staying (Remove from this
-    /// computer).
-    pub fn forget(&mut self, clip: &Path) {
+    /// Clips here whose cloud copies were replaced by new versions (edited
+    /// on another computer): a clip unchanged here is behind, and its new
+    /// version comes down. One changed here too keeps the version it was
+    /// made from: its own goes up as a clip of its own, so neither edit is
+    /// lost.
+    pub fn follow_versions(&mut self, remote: &[Remote]) {
+        let new_of: HashMap<&str, &str> = remote.iter().flat_map(|r| r.replaced.iter().map(move |old| (old.as_str(), r.id.as_str()))).collect();
+        if new_of.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (k, e) in &mut self.clips {
+            if let Some(new) = new_of.get(e.id.as_str())
+                && e.version.is_some()
+                && Version::of(&self.lib.join(k)) == e.version
+            {
+                e.id = (*new).to_owned();
+                e.behind = true;
+                changed = true;
+            }
+        }
+        for g in &mut self.deleted {
+            if let Some(new) = new_of.get(g.entry.id.as_str()) {
+                g.entry.id = (*new).to_owned();
+                changed = true;
+            }
+        }
+        for id in self.homes.keys().filter(|id| new_of.contains_key(id.as_str())).cloned().collect::<Vec<_>>() {
+            if let Some(home) = self.homes.remove(&id) {
+                self.homes.insert(new_of[id.as_str()].to_owned(), home);
+                changed = true;
+            }
+        }
+        if changed {
+            self.changes += 1;
+            self.save();
+        }
+    }
+
+    /// The clip changed here, but its cloud copy is still it (made smaller
+    /// to free up room: the cloud keeps the better one).
+    pub fn same_clip(&mut self, clip: &Path) {
         if let Some(k) = self.key(clip)
-            && self.clips.remove(&k).is_some()
+            && let Some(e) = self.clips.get_mut(&k)
         {
+            e.version = Version::of(clip);
             self.changes += 1;
             self.save();
         }
@@ -610,7 +963,7 @@ impl Index {
     pub fn deleted(&mut self, clip: &Path) {
         let Some(key) = self.key(clip) else { return };
         if let Some(entry) = self.clips.remove(&key) {
-            self.deleted.push(Gone { key, entry, at: now_secs() });
+            self.deleted.push(Gone { key, entry, at: now_secs(), cloud_only: false });
             self.changes += 1;
             self.save();
         }
@@ -620,7 +973,9 @@ impl Index {
         let Some(key) = self.key(clip) else { return };
         if let Some(i) = self.deleted.iter().position(|g| g.key == key) {
             let g = self.deleted.remove(i);
-            self.clips.insert(key, g.entry);
+            if !g.cloud_only {
+                self.clips.insert(key, g.entry);
+            }
             self.changes += 1;
             self.save();
         }
@@ -646,7 +1001,7 @@ impl Index {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let file = IndexFile { clips: self.clips.clone(), deleted: self.deleted.clone() };
+        let file = IndexFile { clips: self.clips.clone(), deleted: self.deleted.clone(), homes: self.homes.clone() };
         if let Ok(json) = serde_json::to_vec_pretty(&file) {
             let tmp = path.with_extension("json.tmp");
             if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
@@ -668,11 +1023,26 @@ fn index_path(lib: &Path) -> PathBuf {
 
 // Work in the background.
 
-/// What's being done, one at a time.
+/// What's being done: one clip going up at a time, and one coming down.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Doing {
     BackUp(PathBuf),
-    Download(String),
+    /// Cloud clip `id` to this computer, as `to`.
+    Download { id: String, to: PathBuf, why: Why },
+    /// Cloud clip `id` to the cache, to play from (see [`cache`]).
+    Cache(String),
+}
+
+/// Why a clip comes down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Download: to keep on this computer.
+    Asked,
+    /// Edit: the editor opens once it's here.
+    Edit,
+    /// The cloud has a newer version of the clip here (edited on another
+    /// computer): it takes this one's place.
+    Newer,
 }
 
 pub(crate) struct Job {
@@ -682,8 +1052,9 @@ pub(crate) struct Job {
 }
 
 pub(crate) enum Done {
-    BackedUp { path: PathBuf, id: String, version: Option<Version> },
-    Downloaded { id: String, path: PathBuf, details: Details },
+    BackedUp { path: PathBuf, id: String, version: Option<Version>, details: Details },
+    Downloaded { id: String, path: PathBuf, details: Details, why: Why },
+    Cached { id: String, path: PathBuf },
 }
 
 impl Job {
@@ -789,18 +1160,26 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut idx = Index::load(&dir);
         let a = dir.join("CS2").join("ace.mp4");
-        idx.set(&a, Entry { id: "c1".into(), version: None });
+        idx.set(&a, Entry::new("c1".into(), None));
         let b = dir.join("CS2").join("clutch.mp4");
         idx.follow(&a, &b);
         assert!(idx.get(&a).is_none());
         assert_eq!(Index::load(&dir).get(&b).unwrap().id, "c1");
-        assert_eq!(idx.path_of("c1"), Some(b.clone()));
+        assert!(idx.ids().contains("c1"));
         idx.deleted(&b);
         assert!(idx.due_deletes().is_empty(), "not before Undo's moment");
         idx.undeleted(&b);
         assert_eq!(idx.get(&b).unwrap().id, "c1");
-        idx.forget(&b);
+        // Its room here freed: only in the cloud, its card stays where it was.
+        idx.moved_to_cloud(&b, "CS2/clutch.mp4".into());
         assert!(idx.get(&b).is_none() && idx.due_deletes().is_empty());
+        assert_eq!(idx.home_of("c1"), Some(b.clone()));
+        assert_eq!(Index::load(&dir).home_from("c1"), Some("CS2/clutch.mp4"));
+        // Deleted while only in the cloud: Undo has no file to bring back.
+        idx.deleted_cloud_only(&b, "c1");
+        assert!(idx.deleting("c1"));
+        idx.undeleted(&b);
+        assert!(!idx.deleting("c1") && idx.get(&b).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -827,7 +1206,7 @@ mod tests {
             .unwrap();
         assert!(made.success());
         // Its edit folder: the recording it was cut from, and the edit.
-        let edit_dir = crate::store::assets_dir(&lib, "e2eedit");
+        let edit_dir = crate::store::assets_dir(&lib, "e2eedit1");
         std::fs::create_dir_all(&edit_dir).unwrap();
         std::fs::write(edit_dir.join("original.mp4"), vec![7u8; 300_000]).unwrap();
         std::fs::write(edit_dir.join("edit.json"), br#"{"trim":[1.0,7.0]}"#).unwrap();
@@ -839,19 +1218,21 @@ mod tests {
             modified: meta.modified().unwrap(),
             created: None,
             size_bytes: meta.len(),
-            id: Some("e2eedit".into()),
+            id: Some("e2eedit1".into()),
             original: None,
             folder: Some("Counter-Strike 2".into()),
             kept_bytes: 0,
+            cloud: None,
         };
         let details = Details {
             title: "Ace".into(),
             game: Some("Counter-Strike 2".into()),
             file: path.file_name().unwrap().to_string_lossy().into_owned(),
             folder: Some("Counter-Strike 2".into()),
-            edit_id: Some("e2eedit".into()),
+            edit_id: Some("e2eedit1".into()),
             moments: crate::moments::Moments { kills: Vec::new(), markers: vec![2.5] },
             collections: vec!["Best".into()],
+            original: Original::of(&edit_dir).map(|(_, o)| o),
         };
         let progress = Progress::default();
         let before = storage().unwrap().used;
@@ -876,17 +1257,87 @@ mod tests {
 
         // On another computer: back as it was, with its edit folder.
         let there = root.join("there");
-        let (back, d) = download(&id, &there, &Progress::default()).expect("it comes back");
+        let home = there.join("Counter-Strike 2").join(path.file_name().unwrap());
+        let (back, d) = download(&id, &there, &home, &Progress::default()).expect("it comes back");
         assert_eq!(back, there.join("Counter-Strike 2").join(path.file_name().unwrap()));
         assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&path).unwrap());
         assert_eq!(d, details);
-        let restored = crate::store::assets_dir(&there, "e2eedit");
+        let restored = crate::store::assets_dir(&there, "e2eedit1");
         assert_eq!(std::fs::read(restored.join("original.mp4")).unwrap(), vec![7u8; 300_000]);
         assert_eq!(std::fs::read(restored.join("edit.json")).unwrap(), br#"{"trim":[1.0,7.0]}"#);
 
-        delete(&id, true).unwrap();
-        assert!(list().unwrap().iter().all(|c| c.id != id));
+        // Edited again: the new version keeps the original that's up (it
+        // doesn't go up again), and replaces the old one.
+        std::fs::write(edit_dir.join("edit.json"), br#"{"trim":[2.0,6.0]}"#).unwrap();
+        let progress = Progress::default();
+        let v2 = back_up(&clip, &details, Some(&id), &progress).expect("its new version goes up");
+        let sent = progress.total.load(Ordering::Relaxed);
+        assert!(sent < std::fs::metadata(&path).unwrap().len() + 100_000, "the original didn't go up again ({sent} bytes)");
+        let listed = list().unwrap();
+        assert!(listed.iter().all(|c| c.id != id), "the old version's gone");
+        let v2_listed = listed.iter().find(|c| c.id == v2).expect("the new one's there");
+        assert_eq!(v2_listed.replaced, std::slice::from_ref(&id));
+        assert_eq!(v2_listed.original_size, 300_000);
+        let again = root.join("again");
+        let home = again.join("Counter-Strike 2").join(path.file_name().unwrap());
+        download(&v2, &again, &home, &Progress::default()).expect("the new version comes down");
+        let restored = crate::store::assets_dir(&again, "e2eedit1");
+        assert_eq!(std::fs::read(restored.join("original.mp4")).unwrap(), vec![7u8; 300_000], "with the original it kept");
+        assert_eq!(std::fs::read(restored.join("edit.json")).unwrap(), br#"{"trim":[2.0,6.0]}"#);
+        // It plays from a play link, as the player plays it.
+        let (url, original) = play_links(&v2).unwrap();
+        assert!(original.is_some(), "and its original plays too (the editor's)");
+        let mut res = agent(60).get(&url).header("Range", "bytes=0-99").call().unwrap();
+        assert_eq!(res.status(), 206);
+        let mut head = Vec::new();
+        res.body_mut().as_reader().read_to_end(&mut head).unwrap();
+        assert_eq!(head, std::fs::read(&path).unwrap()[..100]);
+
+        delete(&v2, true).unwrap();
+        assert!(list().unwrap().iter().all(|c| c.id != v2));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_index_finds_new_versions() {
+        let lib = std::env::temp_dir().join(format!("hasteclip-cloud-versions-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&lib).unwrap();
+        let mut index = Index::load(&lib);
+        // Unchanged here since they went up.
+        for f in ["a.mp4", "b.mp4", "c.mp4"] {
+            std::fs::write(lib.join(f), f).unwrap();
+        }
+        index.set(&lib.join("a.mp4"), Entry::new("v1".into(), Version::of(&lib.join("a.mp4"))));
+        index.set(&lib.join("b.mp4"), Entry::new("other".into(), Version::of(&lib.join("b.mp4"))));
+        // Changed here since: keeps the version it was made from, to go up
+        // as a clip of its own.
+        index.set(&lib.join("c.mp4"), Entry::new("w1".into(), Version::of(&lib.join("c.mp4"))));
+        std::fs::write(lib.join("c.mp4"), "c.mp4, edited here").unwrap();
+        let remote = |id: &str, replaced: &[&str]| Remote {
+            id: id.into(),
+            state: "ready".into(),
+            title: String::new(),
+            game: None,
+            recorded_at: None,
+            duration_ms: 1,
+            size: 1,
+            deleted_at: None,
+            link: None,
+            replaced: replaced.iter().map(|s| (*s).to_owned()).collect(),
+            original_size: 0,
+            width: 1920,
+            height: 1080,
+            meta: None,
+        };
+        // Edited twice on another computer: v1 became v3, w1 became w2.
+        index.follow_versions(&[remote("v3", &["v1", "v2"]), remote("other", &[]), remote("w2", &["w1"])]);
+        let a = index.get(&lib.join("a.mp4")).unwrap();
+        assert_eq!((a.id.as_str(), a.behind), ("v3", true), "it's behind: the new version comes down");
+        assert_eq!(index.get(&lib.join("b.mp4")).unwrap().id, "other");
+        let c = index.get(&lib.join("c.mp4")).unwrap();
+        assert_eq!((c.id.as_str(), c.behind), ("w1", false), "both edited: neither is lost");
+        assert_eq!(Index::load(&lib).get(&lib.join("a.mp4")).unwrap().id, "v3", "kept");
+        let _ = std::fs::remove_dir_all(&lib);
     }
 
     #[test]

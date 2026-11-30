@@ -1,28 +1,57 @@
-//! Cloud storage in the app (see `cloud.rs`): backing clips up as they
-//! come (with a plan, and Back up clips automatically on), their mark on
-//! their cards, Back up and Remove from this computer, and the library's
-//! Cloud storage page: every clip in the cloud, from every computer, with
-//! Download, Share and Delete, and Recently deleted.
+//! Cloud storage in the app (see `cloud.rs`): one library that lives in the
+//! cloud, on every computer you sign in on.
 //!
-//! A clip removed from this computer keeps its place in the cloud and its
-//! link. A clip deleted here (and only here: its cloud copy is the same
-//! clip) goes to Recently deleted in the cloud too, once Undo's had its
-//! moment, and comes back with Undo.
+//! - **Clips go up** as they're saved (with a plan, and Back up clips
+//!   automatically on; never while a game's being played, recorded or
+//!   streamed), each encrypted here with a key of its own. An edit goes up
+//!   as the clip's new version, keeping the original that's up already.
+//! - **Clips only in the cloud** are cards like any other: in their game's
+//!   folder, their collections, search, with a cloud on them. One plays at
+//!   once from the cloud while a copy comes down to a cache, which the
+//!   player moves onto (scrubbing is then as quick as for any clip).
+//!   Download brings one here to stay; Edit does, and opens the editor.
+//! - **Remove download** frees a clip's room here for good, once the server
+//!   says, just then, that it has it as it is here. Its card stays where it
+//!   is. Keep on this computer does it by itself for clips not opened in a
+//!   while.
+//! - **Delete** is the clip, everywhere (see `library.rs`): to the Bin here,
+//!   and to Recently deleted in the cloud, once Undo's had its moment.
+//! - **Another computer's changes** come here: a newer version (an edit)
+//!   comes down in place of the clip here, never mid-game; new names,
+//!   folders, markers and collections apply here (see `cloud_sync.rs`). A
+//!   clip edited both here and there keeps both.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Rect, Sense, vec2};
 
 use crate::App;
-use crate::cloud::{self, Details, Doing, Done, Entry, Job, Remote, Storage};
+use crate::clips::Clip;
+use crate::cloud::{self, Details, Doing, Done, Entry, Job, Remote, Storage, Why};
 use crate::links::Version;
 use crate::theme::{self, W, icon};
 use crate::ui_kit::{self, Btn, Kind, Row};
 
-/// A picture of a clip in the cloud, for its row on the Cloud page.
+/// What finds the Cloud storage pane in Settings' search.
+pub(crate) const CLOUD_WORDS: &[&str] = &[
+    "cloud", "storage", "back up", "backup", "automatic", "upload", "sync", "keep on this computer", "free up", "space", "room", "download",
+    "recently deleted", "originals", "web", "browser", "plan",
+];
+
+/// Keep on this computer's choices: every clip, or the ones opened (or
+/// saved) in the last so many days.
+pub(crate) const KEEP_DAYS: [Option<u32>; 4] = [None, Some(7), Some(30), Some(90)];
+
+/// How often Keep on this computer looks for clips to free.
+const FREE_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// How much the cache of clips played from the cloud keeps.
+const CACHE_KEEPS: u64 = 3 << 30;
+
+/// A picture of a clip in Recently deleted, for its row.
 enum Picture {
     Loading(Receiver<Result<Vec<u8>, String>>),
     Ready(egui::TextureHandle),
@@ -32,37 +61,62 @@ enum Picture {
 /// The room and the list, as the server answered.
 type Looked = (Result<Storage, String>, Result<Vec<Remote>, String>);
 
+/// Clips to remove from this computer, once a look that starts after
+/// `asked` says the cloud has them as they are here.
+struct Removing {
+    asked: Instant,
+    paths: Vec<PathBuf>,
+}
+
 /// Cloud storage's side of the app.
 pub(crate) struct CloudState {
     pub index: cloud::Index,
-    job: Option<Job>,
-    /// Clips waiting to go up, the next first.
+    /// Going up, one at a time, and what's waiting to (the next first).
+    up: Option<Job>,
     queue: VecDeque<PathBuf>,
+    /// Coming down, one at a time, and what's waiting to.
+    down: Option<Job>,
+    down_queue: VecDeque<Doing>,
     /// The account's clips in the cloud and its room, as last heard.
     pub remote: Option<Vec<Remote>>,
     pub storage: Option<Storage>,
     looked: Option<Instant>,
-    looking: Option<Receiver<Looked>>,
+    /// A look on its way, and when it started.
+    looking: Option<(Instant, Receiver<Looked>)>,
     /// When the library was last looked through for clips to back up.
     scanned: Option<Instant>,
     /// Clips that didn't go up this time (not tried again until the app
     /// starts again, or Back up is chosen).
     failed: HashSet<PathBuf>,
+    /// Recently deleted's pictures.
     pictures: HashMap<String, Picture>,
-    /// Removed from this computer just now: what Undo puts back.
-    removed: Vec<(PathBuf, Entry, Option<crate::links::Link>)>,
-    /// Requests running (deletes, restores, renames): what each is for.
+    /// Cloud-only cards' pictures on their way, by id, and the ids whose
+    /// pictures are kept with the others already.
+    thumbs: HashMap<String, Receiver<Option<Vec<u8>>>>,
+    pictured: HashSet<String>,
+    removing: Option<Removing>,
+    /// Clips being made smaller to free up room: their cloud copies stay
+    /// as they are (the better ones).
+    keep_cloud_copy: HashSet<PathBuf>,
+    /// Requests running (deletes, restores, details): what each is for.
     side: Vec<(String, Receiver<Result<(), String>>)>,
     /// Storage's full: said once, and nothing more goes up by itself.
     full: bool,
+    /// A backup was stopped for a game: it starts again after, and isn't
+    /// an error.
+    paused: bool,
+    /// When Keep on this computer last looked for clips to free.
+    freed: Option<Instant>,
 }
 
 impl CloudState {
     pub fn load(lib: &Path) -> Self {
         Self {
             index: cloud::Index::load(lib),
-            job: None,
+            up: None,
             queue: VecDeque::new(),
+            down: None,
+            down_queue: VecDeque::new(),
             remote: None,
             storage: None,
             looked: None,
@@ -70,27 +124,46 @@ impl CloudState {
             scanned: None,
             failed: HashSet::new(),
             pictures: HashMap::new(),
-            removed: Vec::new(),
+            thumbs: HashMap::new(),
+            pictured: HashSet::new(),
+            removing: None,
+            keep_cloud_copy: HashSet::new(),
             side: Vec::new(),
             full: false,
+            paused: false,
+            freed: None,
         }
     }
 
     /// The clips in the cloud now (not in Recently deleted).
     pub fn count(&self) -> usize {
-        self.remote.as_ref().map_or(0, |r| r.iter().filter(|c| c.deleted_at.is_none()).count())
+        self.remote.as_ref().map_or(0, |r| r.iter().filter(|c| c.live()).count())
+    }
+
+    /// The clips in Recently deleted.
+    pub fn deleted_count(&self) -> usize {
+        self.remote.as_ref().map_or(0, |r| r.iter().filter(|c| c.state == "ready" && c.deleted_at.is_some()).count())
     }
 
     /// Look again soon (something changed).
-    fn look_soon(&mut self) {
+    pub fn look_soon(&mut self) {
         self.looked = None;
     }
-}
 
-/// How a clip's card shows it's in the cloud, or going up.
-pub(crate) enum Mark {
-    Up,
-    Going(f32),
+    pub fn remote_of(&self, id: &str) -> Option<&Remote> {
+        self.remote.as_ref()?.iter().find(|c| c.id == id)
+    }
+
+    /// Whether clip `id`'s details are on their way up from here.
+    pub fn pushing(&self, id: &str) -> bool {
+        let what = format!("details:{id}");
+        self.side.iter().any(|(w, _)| *w == what)
+    }
+
+    /// Whether something's going up or coming down now.
+    pub fn busy(&self) -> bool {
+        self.up.is_some() || self.down.is_some()
+    }
 }
 
 impl App {
@@ -100,46 +173,91 @@ impl App {
             self.cloud = CloudState::load(&self.settings.output_dir);
         }
         if !self.account.signed_in() {
-            self.cloud.remote = None;
-            self.cloud.storage = None;
+            // Signed out: the clips only in the cloud leave the library.
+            if self.cloud.remote.take().is_some() {
+                self.cloud.storage = None;
+                self.refresh_clips();
+            }
             return;
         }
-        // The list and the room, now and then (and soon after a change).
+        self.look(ctx);
+        self.side_requests();
+        self.due_deletes(ctx);
+        self.jobs_done(ctx);
+        self.made_smaller();
+        self.queue_backups();
+        self.start_jobs(ctx);
+        self.keep_on_this_computer();
+        if self.cloud.busy() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// The list and the room, now and then (and soon after a change).
+    fn look(&mut self, ctx: &egui::Context) {
         if self.cloud.looking.is_none() && cloud::due(self.cloud.looked, cloud::LOOK_EVERY) {
-            self.cloud.looked = Some(Instant::now());
+            let now = Instant::now();
+            self.cloud.looked = Some(now);
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
                 let _ = tx.send((cloud::storage(), cloud::list()));
                 ctx2.request_repaint();
             });
-            self.cloud.looking = Some(rx);
+            self.cloud.looking = Some((now, rx));
         }
-        if let Some(rx) = &self.cloud.looking
-            && let Ok((storage, list)) = rx.try_recv()
-        {
-            self.cloud.looking = None;
-            if let Ok(s) = storage {
-                if s.writable && s.used < s.quota {
-                    self.cloud.full = false;
-                }
-                self.cloud.storage = Some(s);
+        let Some((started, rx)) = &self.cloud.looking else { return };
+        let Ok((storage, list)) = rx.try_recv() else { return };
+        let started = *started;
+        self.cloud.looking = None;
+        if let Ok(s) = storage {
+            if s.writable && s.used < s.quota {
+                self.cloud.full = false;
             }
-            if let Ok(l) = list {
+            self.cloud.storage = Some(s);
+        }
+        let fresh = self.cloud.removing.as_ref().is_some_and(|r| started >= r.asked);
+        match list {
+            Ok(l) => {
+                // Clips edited on another computer: their new versions.
+                self.cloud.index.follow_versions(&l);
+                let changed = self.cloud.remote.as_ref() != Some(&l);
                 self.cloud.remote = Some(l);
+                if changed {
+                    self.refresh_clips();
+                    self.sync_details(ctx);
+                    self.queue_newer();
+                }
+                if fresh && let Some(r) = self.cloud.removing.take() {
+                    self.finish_removing(&r.paths);
+                }
             }
+            Err(e) if fresh => {
+                self.cloud.removing = None;
+                self.toast_error(format!("Couldn't free that room: {e}"));
+            }
+            Err(_) => {}
         }
-        // Deletes, restores and renames as they finish.
+        // Asked while this look was on its way: one more.
+        if self.cloud.removing.is_some() {
+            self.cloud.look_soon();
+        }
+    }
+
+    /// Deletes, restores and details as they finish.
+    fn side_requests(&mut self) {
         let mut i = 0;
         while i < self.cloud.side.len() {
             match self.cloud.side[i].1.try_recv() {
                 Ok(r) => {
                     let (what, _) = self.cloud.side.remove(i);
                     if let Some(id) = what.strip_prefix("delete:") {
-                        if r.is_ok() {
+                        if r.is_ok() || r.as_ref().is_err_and(|e| e == cloud::NOT_THERE) {
                             self.cloud.index.forget_deleted(id);
                         }
-                    } else if let Err(e) = r {
+                    } else if let Err(e) = r
+                        && !what.starts_with("details:")
+                    {
                         self.toast_error(e);
                     }
                     self.cloud.look_soon();
@@ -150,27 +268,20 @@ impl App {
                 }
             }
         }
-        // Clips deleted here a while ago: their cloud copies to Recently deleted.
+    }
+
+    /// Clips deleted a while ago (Undo's moment past): their cloud copies to
+    /// Recently deleted.
+    fn due_deletes(&mut self, ctx: &egui::Context) {
         for id in self.cloud.index.due_deletes() {
             let what = format!("delete:{id}");
             if !self.cloud.side.iter().any(|(w, _)| *w == what) {
                 self.cloud_request(ctx, what, move || cloud::delete(&id, false));
             }
         }
-        self.cloud_job_done();
-        self.queue_backups();
-        // The next one up.
-        if self.cloud.job.is_none()
-            && let Some(path) = self.cloud.queue.pop_front()
-        {
-            self.start_backup(ctx, path);
-        }
-        if self.cloud.job.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
     }
 
-    fn cloud_request(&mut self, ctx: &egui::Context, what: String, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
+    pub(crate) fn cloud_request(&mut self, ctx: &egui::Context, what: String, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -178,6 +289,12 @@ impl App {
             ctx.request_repaint();
         });
         self.cloud.side.push((what, rx));
+    }
+
+    /// A game's being played (or recorded, or streamed): nothing goes up,
+    /// and newer versions wait.
+    fn playing(&self) -> bool {
+        self.rec_state.recording || self.rec_state.streaming || (self.rec_state.clipping && self.clipped_game.is_some())
     }
 
     /// Whether clips go up by themselves now: the setting's on, there's a
@@ -193,11 +310,11 @@ impl App {
             return;
         }
         self.cloud.scanned = Some(Instant::now());
-        let busy = self.cloud.job.as_ref().map(|j| j.doing.clone());
-        let mut clips: Vec<&crate::clips::Clip> = self.clips.iter().filter(|c| !c.is_image()).collect();
+        let busy = self.cloud.up.as_ref().map(|j| j.doing.clone());
+        let mut clips: Vec<&Clip> = self.clips.iter().filter(|c| !c.is_image() && !c.cloud_only()).collect();
         clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
         for c in clips {
-            if self.cloud.queue.contains(&c.path) || self.cloud.failed.contains(&c.path) || busy == Some(Doing::BackUp(c.path.clone())) {
+            if self.cloud.queue.contains(&c.path) || self.cloud.failed.contains(&c.path) || self.cloud.keep_cloud_copy.contains(&c.path) || busy == Some(Doing::BackUp(c.path.clone())) {
                 continue;
             }
             // Being saved (an edit): once it's done.
@@ -205,6 +322,10 @@ impl App {
                 continue;
             }
             let up = self.cloud.index.get(&c.path);
+            // A newer version's on its way here: this one isn't what changed.
+            if up.is_some_and(|e| e.behind) {
+                continue;
+            }
             if up.is_none_or(|e| e.version.is_some() && e.version != Version::of(&c.path)) {
                 self.cloud.queue.push_back(c.path.clone());
             }
@@ -212,324 +333,709 @@ impl App {
     }
 
     /// A clip's details, as they go up with it.
-    fn cloud_details(&self, clip: &crate::clips::Clip) -> Details {
+    pub(crate) fn cloud_details(&self, clip: &Clip) -> Details {
         let lib = crate::store::library_of(&clip.path);
         let edit_id = clip.id.clone().filter(|id| crate::store::assets_dir(&lib, id).is_dir());
         let collections = self.collections.list().iter().filter(|c| self.collections.contains(&c.id, &clip.path)).map(|c| c.name.clone()).collect();
+        let original = edit_id.as_ref().and_then(|id| cloud::Original::of(&crate::store::assets_dir(&lib, id))).map(|(_, o)| o);
         Details {
-            title: clip.title(),
+            // As its link's page and the web call it ("Ace on Mirage").
+            title: crate::links::page_title(clip),
             game: clip.folder.clone(),
             file: clip.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             folder: clip.folder.clone(),
             edit_id,
             moments: crate::moments::of(&clip.path),
             collections,
+            original,
         }
     }
 
     fn start_backup(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let Some(clip) = self.clips.iter().find(|c| c.path == path).cloned() else { return };
+        let Some(clip) = self.clips.iter().find(|c| c.path == path && !c.cloud_only()).cloned() else { return };
         let details = self.cloud_details(&clip);
         let replaces = self.cloud.index.get(&path).map(|e| e.id.clone());
         let version = Version::of(&path);
-        self.cloud.job = Some(Job::start(ctx, Doing::BackUp(path.clone()), move |p| {
-            cloud::back_up(&clip, &details, replaces.as_deref(), p).map(|id| Done::BackedUp { path, id, version })
+        self.cloud.up = Some(Job::start(ctx, Doing::BackUp(path.clone()), move |p| {
+            cloud::back_up(&clip, &details, replaces.as_deref(), p).map(|id| Done::BackedUp { path, id, version, details })
         }));
     }
 
-    fn cloud_job_done(&mut self) {
-        let Some(job) = &self.cloud.job else { return };
-        let Some(result) = job.poll() else { return };
-        let doing = job.doing.clone();
-        self.cloud.job = None;
+    /// What's next: up (never mid-game) and down (what was asked for at
+    /// once; newer versions of clips here not mid-game).
+    fn start_jobs(&mut self, ctx: &egui::Context) {
+        let playing = self.playing();
+        if playing {
+            if let Some(job) = &self.cloud.up
+                && let Doing::BackUp(path) = &job.doing
+            {
+                job.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                let path = path.clone();
+                if !self.cloud.queue.contains(&path) {
+                    self.cloud.queue.push_front(path);
+                }
+                self.cloud.paused = true;
+            }
+        } else if self.cloud.up.is_none()
+            && let Some(path) = self.cloud.queue.pop_front()
+        {
+            self.cloud.paused = false;
+            self.start_backup(ctx, path);
+        }
+        if self.cloud.down.is_none() {
+            let next = self.cloud.down_queue.iter().position(|d| !matches!(d, Doing::Download { why: Why::Newer, .. }) || !playing && !self.in_use(d));
+            if let Some(doing) = next.and_then(|i| self.cloud.down_queue.remove(i)) {
+                self.start_down(ctx, doing);
+            }
+        }
+    }
+
+    /// Whether a newer version can't take a clip's place now: it's open, or
+    /// being saved.
+    fn in_use(&self, d: &Doing) -> bool {
+        let Doing::Download { to, .. } = d else { return false };
+        self.viewer.as_ref().is_some_and(|v| v.clip() == to) || self.editor.as_ref().is_some_and(|e| e.clip() == to) || self.renders.iter().any(|r| &r.source == to || &r.dest == to)
+    }
+
+    fn start_down(&mut self, ctx: &egui::Context, doing: Doing) {
+        let lib = self.settings.output_dir.clone();
+        let job = match doing.clone() {
+            Doing::Download { id, to, why } => Job::start(ctx, doing, move |p| cloud::download(&id, &lib, &to, p).map(|(path, details)| Done::Downloaded { id, path, details, why })),
+            Doing::Cache(id) => Job::start(ctx, doing, move |p| cloud::cache(&id, CACHE_KEEPS, p).map(|path| Done::Cached { id, path })),
+            Doing::BackUp(_) => return,
+        };
+        self.cloud.down = Some(job);
+    }
+
+    fn jobs_done(&mut self, ctx: &egui::Context) {
+        if let Some(r) = self.cloud.up.as_ref().and_then(Job::poll) {
+            let doing = self.cloud.up.take().map(|j| j.doing);
+            self.up_done(doing, r);
+        }
+        if let Some(r) = self.cloud.down.as_ref().and_then(Job::poll) {
+            let doing = self.cloud.down.take().map(|j| j.doing);
+            self.down_done(ctx, doing, r);
+        }
+    }
+
+    fn up_done(&mut self, doing: Option<Doing>, result: Result<Done, String>) {
         match result {
-            Ok(Done::BackedUp { path, id, version }) => {
-                self.cloud.index.set(&path, Entry { id, version });
+            Ok(Done::BackedUp { path, id, version, details }) => {
+                // When it was last used stays (backing it up isn't using it).
+                let used = self.cloud.index.get(&path).and_then(|e| e.used);
+                self.cloud.index.set(&path, Entry { id, version, synced: Some(details), used, behind: false });
                 self.cloud.look_soon();
             }
-            Ok(Done::Downloaded { id, path, details }) => {
-                self.refresh_clips();
-                self.cloud.index.set(&path, Entry { id, version: Version::of(&path) });
-                crate::moments::put(&path, details.moments.clone());
-                for name in &details.collections {
-                    let existing = self.collections.list().iter().find(|c| &c.name == name).map(|c| c.id.clone());
-                    let col = existing.unwrap_or_else(|| self.collections.create(name));
-                    self.collections.add(&col, std::slice::from_ref(&path));
-                }
-                self.refresh_clips();
-                self.toast_icon(icon::CLOUD_CHECK, format!("{} is on this computer again", details.title));
-            }
-            Err(e) => match doing {
-                Doing::BackUp(path) => {
-                    let title = self.clips.iter().find(|c| c.path == path).map(|c| c.title()).unwrap_or_default();
-                    self.cloud.failed.insert(path);
-                    if e.contains("full") {
-                        if !self.cloud.full {
-                            self.toast_error("Your cloud storage is full. Clips stay on this computer until there's room");
-                        }
-                        self.cloud.full = true;
-                        self.cloud.queue.clear();
-                    } else if !e.is_empty() {
-                        self.toast_error(format!("Couldn't back up {title}: {e}"));
+            Ok(_) => {}
+            // Stopped for a game: it's in the queue again.
+            Err(_) if self.cloud.paused => {}
+            Err(e) => {
+                let Some(Doing::BackUp(path)) = doing else { return };
+                let title = self.clips.iter().find(|c| c.path == path).map(Clip::title).unwrap_or_default();
+                self.cloud.failed.insert(path);
+                if e.contains("full") {
+                    if !self.cloud.full {
+                        self.toast_error("Your cloud storage is full. Clips stay on this computer until there's room");
                     }
+                    self.cloud.full = true;
+                    self.cloud.queue.clear();
+                } else if !e.is_empty() {
+                    self.toast_error(format!("Couldn't back up {title}: {e}"));
                 }
-                Doing::Download(_) => self.toast_error(format!("Couldn't download it: {e}")),
+            }
+        }
+    }
+
+    fn down_done(&mut self, ctx: &egui::Context, doing: Option<Doing>, result: Result<Done, String>) {
+        match result {
+            Ok(Done::Downloaded { id, path, details, why }) => {
+                // What it was opened for, kept: Keep on this computer counts
+                // from now.
+                let used = if why == Why::Newer { self.cloud.index.get(&path).and_then(|e| e.used) } else { Some(cloud_now()) };
+                self.cloud.index.set(&path, Entry { id, version: Version::of(&path), synced: Some(details.clone()), used, behind: false });
+                if why != Why::Newer {
+                    crate::moments::put(&path, details.moments.clone());
+                    self.put_in_named_collections(&path, &details.collections);
+                }
+                self.refresh_clips();
+                match why {
+                    Why::Asked => self.toast_icon(icon::CLOUD_CHECK, format!("{} is on this computer", details.title)),
+                    // Still watching it: the editor carries on from there.
+                    // Moved on to something else: it doesn't interrupt.
+                    Why::Edit => {
+                        let watching = self.page == crate::Page::View && self.viewer.as_ref().is_some_and(|v| v.clip() == path);
+                        if watching {
+                            let from = self.viewer.as_ref().and_then(|v| v.at());
+                            let handoff = self.viewer.take().map(crate::viewer::Viewer::into_handoff).unwrap_or_default();
+                            self.open_editor_at(path, from, handoff);
+                        } else {
+                            self.toast_action(icon::CLOUD_CHECK, format!("{} is on this computer, ready to edit", details.title), "Play", crate::shell::ToastAction::Show(path));
+                        }
+                    }
+                    Why::Newer => {}
+                }
+            }
+            Ok(Done::Cached { id, path }) => {
+                // Playing it from the cloud: on from its copy here, where it is.
+                if let Some(v) = &mut self.viewer
+                    && v.cloud_id() == Some(id.as_str())
+                {
+                    v.play_from(ctx, &path);
+                }
+            }
+            Ok(Done::BackedUp { .. }) => {}
+            Err(e) => match doing {
+                Some(Doing::Download { why, to, .. }) if why != Why::Newer => {
+                    let title = self.clips.iter().find(|c| c.path == to).map(Clip::title).unwrap_or_else(|| "it".into());
+                    self.toast_error(format!("Couldn't download {title}: {e}"));
+                }
+                _ => {}
             },
         }
     }
 
-    /// How a clip's card shows the cloud: up, or going up.
-    pub(crate) fn cloud_mark(&self, path: &Path) -> Option<Mark> {
-        if let Some(job) = &self.cloud.job
-            && job.doing == Doing::BackUp(path.to_path_buf())
-        {
-            return Some(Mark::Going(job.progress.fraction()));
+    /// Put a clip in the collections named (made if there's none of that
+    /// name yet).
+    pub(crate) fn put_in_named_collections(&mut self, path: &Path, names: &[String]) {
+        for name in names {
+            let existing = self.collections.list().iter().find(|c| &c.name == name).map(|c| c.id.clone());
+            let col = existing.unwrap_or_else(|| self.collections.create(name));
+            self.collections.add(&col, &[path.to_path_buf()]);
         }
-        self.cloud.index.get(path).map(|_| Mark::Up)
     }
 
-    /// Whether a clip is up in the cloud (and can be removed from here).
+    /// Clips here the cloud has newer versions of: into the queue, to take
+    /// their places.
+    fn queue_newer(&mut self) {
+        let behind: Vec<(PathBuf, String)> = self.cloud.index.all().filter(|(_, e)| e.behind).map(|(p, e)| (p, e.id.clone())).collect();
+        for (to, id) in behind {
+            let doing = Doing::Download { id, to, why: Why::Newer };
+            if !self.cloud.down_queue.contains(&doing) && self.cloud.down.as_ref().is_none_or(|j| j.doing != doing) {
+                self.cloud.down_queue.push_back(doing);
+            }
+        }
+    }
+
+    /// Clips made smaller to free up room, once they're saved: their cloud
+    /// copies stay as they are.
+    fn made_smaller(&mut self) {
+        if self.cloud.keep_cloud_copy.is_empty() {
+            return;
+        }
+        let done: Vec<PathBuf> = self.cloud.keep_cloud_copy.iter().filter(|p| !self.renders.iter().any(|r| &r.source == *p)).cloned().collect();
+        for p in done {
+            self.cloud.keep_cloud_copy.remove(&p);
+            self.cloud.index.same_clip(&p);
+        }
+    }
+
+    /// These clips are about to be made smaller (Free up space): the cloud
+    /// keeps the copies it has.
+    pub(crate) fn keep_cloud_copies(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for p in paths {
+            if self.in_cloud(&p) {
+                self.cloud.keep_cloud_copy.insert(p);
+            }
+        }
+    }
+
+    /// The library's clips that are only in the cloud, as cards: where each
+    /// was when it was last here (else where its details put it), clear of
+    /// the files that are here.
+    pub(crate) fn cloud_only_clips(&self, here: &[Clip]) -> Vec<Clip> {
+        let Some(remote) = &self.cloud.remote else { return Vec::new() };
+        if !self.account.signed_in() {
+            return Vec::new();
+        }
+        let lib = self.cloud.index.library().to_path_buf();
+        let mut taken: HashSet<PathBuf> = here.iter().map(|c| c.path.clone()).collect();
+        let here_ids = self.cloud.index.ids();
+        let mut out = Vec::new();
+        for r in remote.iter().filter(|r| r.live()) {
+            if here_ids.contains(r.id.as_str()) || self.cloud.index.deleting(&r.id) {
+                continue;
+            }
+            let meta = r.meta.clone().unwrap_or_default();
+            let home = self.cloud.index.home_of(&r.id).unwrap_or_else(|| home_in_library(&lib, &meta, &r.title));
+            let path = cloud::free_name_among(&home, |p| taken.contains(p) || p.exists());
+            taken.insert(path.clone());
+            let folder = path.parent().filter(|d| *d != lib).and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
+            let recorded = r.recorded_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(SystemTime::from).unwrap_or(SystemTime::UNIX_EPOCH);
+            out.push(Clip {
+                name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                modified: recorded,
+                created: None,
+                size_bytes: (r.size - r.original_size).max(0) as u64,
+                id: None,
+                original: None,
+                folder,
+                kept_bytes: r.original_size.max(0) as u64,
+                cloud: Some(r.id.clone()),
+                path,
+            });
+        }
+        out
+    }
+
+    /// The badge on a clip's card: going up or coming down, and how far; or
+    /// only in the cloud. Nothing on one that's here (and up: they all are).
+    pub(crate) fn cloud_badge(&self, clip: &Clip) -> Option<(String, &'static str)> {
+        let pct = |f: f32| ((f * 100.0) as u32).min(99);
+        if let Some(job) = &self.cloud.up
+            && job.doing == Doing::BackUp(clip.path.clone())
+        {
+            return Some((format!("{} {}%", icon::CLOUD_ARROW_UP, pct(job.progress.fraction())), "Backing up to your cloud storage"));
+        }
+        if let Some(job) = &self.cloud.down
+            && matches!(&job.doing, Doing::Download { to, why, .. } if *to == clip.path && *why != Why::Newer)
+        {
+            return Some((format!("{} {}%", icon::CLOUD_ARROW_DOWN, pct(job.progress.fraction())), "Downloading to this computer"));
+        }
+        clip.cloud_only().then(|| (icon::CLOUD.to_owned(), "In the cloud: it plays from there, and Download keeps it on this computer"))
+    }
+
+    /// A cloud-only card's picture: asked for from the cloud the first time
+    /// it's shown, then kept with the others.
+    pub(crate) fn want_cloud_thumb(&mut self, ctx: &egui::Context, clip: &Clip) {
+        let Some(id) = &clip.cloud else { return };
+        if self.cloud.pictured.contains(id) {
+            return;
+        }
+        if let Some(rx) = self.cloud.thumbs.get(id) {
+            match rx.try_recv() {
+                Ok(jpeg) => {
+                    self.cloud.thumbs.remove(id);
+                    let secs = self.cloud.remote_of(id).map(|r| Duration::from_millis(r.duration_ms.max(0) as u64));
+                    if let Some(jpeg) = jpeg {
+                        self.thumbs.put(clip, &jpeg, secs);
+                    }
+                    // Without a picture in the cloud, it's asked for once.
+                    self.cloud.pictured.insert(id.clone());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(_) => {
+                    self.cloud.thumbs.remove(id);
+                }
+            }
+            return;
+        }
+        if crate::thumbs::cached_jpeg(clip).is_some() {
+            self.cloud.pictured.insert(id.clone());
+            return;
+        }
+        // At most a few at once.
+        if self.cloud.thumbs.len() >= 4 {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (i, ctx2) = (id.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let small = cloud::picture(&i).ok().and_then(|bytes| crate::thumbs::small_jpeg(&bytes));
+            let _ = tx.send(small);
+            ctx2.request_repaint();
+        });
+        self.cloud.thumbs.insert(id.clone(), rx);
+    }
+
+    /// Whether a clip is in the cloud as it is here: up, not changed since,
+    /// and there now (as the server last said). Only then can its room here
+    /// be freed.
     pub(crate) fn in_cloud(&self, path: &Path) -> bool {
-        self.cloud.index.get(path).is_some()
+        let Some(e) = self.cloud.index.get(path) else { return false };
+        e.version.is_some() && e.version == Version::of(path) && self.cloud.remote.as_ref().is_some_and(|r| r.iter().any(|c| c.id == e.id && c.live()))
     }
 
-    /// Whether clips can be backed up from here now.
+    /// Whether clips can be backed up from here now: there's a plan.
     pub(crate) fn can_back_up(&self) -> bool {
         self.cloud.storage.as_ref().is_some_and(|s| s.writable)
+    }
+
+    /// Whether a clip is going up, or waiting to.
+    fn backing_up_soon(&self, path: &Path) -> bool {
+        self.cloud.queue.iter().any(|p| p == path) || self.cloud.up.as_ref().is_some_and(|j| j.doing == Doing::BackUp(path.to_path_buf()))
+    }
+
+    /// Whether "Back up" is offered for a clip: there's a plan, it's here,
+    /// and it isn't up as it is, or on its way.
+    pub(crate) fn can_back_up_clip(&self, clip: &Clip) -> bool {
+        self.can_back_up() && !clip.cloud_only() && !clip.is_image() && !self.in_cloud(&clip.path) && !self.backing_up_soon(&clip.path)
+    }
+
+    /// Whether "Remove download" is offered for a clip: it's here, in the
+    /// cloud as it is, with a plan (once a plan ends, the cloud's copies
+    /// go: nothing's taken off here then).
+    pub(crate) fn can_remove_download(&self, clip: &Clip) -> bool {
+        !clip.cloud_only() && self.can_back_up() && self.in_cloud(&clip.path)
     }
 
     /// Back these clips up now (whatever the setting).
     pub(crate) fn back_up(&mut self, paths: &[PathBuf]) {
         for p in paths {
             self.cloud.failed.remove(p);
-            if !self.cloud.queue.contains(p) && !self.in_cloud(p) {
+            let here = self.clips.iter().any(|c| &c.path == p && !c.cloud_only());
+            if here && !self.in_cloud(p) && !self.backing_up_soon(p) {
                 self.cloud.queue.push_front(p.clone());
             }
         }
         self.cloud.full = false;
     }
 
-    /// Remove clips from this computer: they stay in the cloud, and their
-    /// links keep working. (Only those that are up.)
-    pub(crate) fn remove_here(&mut self, paths: &[PathBuf]) {
-        let up: Vec<PathBuf> = paths.iter().filter(|p| self.in_cloud(p)).cloned().collect();
-        for p in &up {
-            if let Some(e) = self.cloud.index.get(p).cloned() {
-                let link = self.links.get(p).cloned();
-                self.cloud.removed.push((p.clone(), e, link));
-                self.cloud.index.forget(p);
-                self.links.remove(p);
+    /// Free the room these clips take here, keeping them in the library from
+    /// the cloud: once the server says, now, that it has them as they are
+    /// here.
+    pub(crate) fn remove_download(&mut self, paths: &[PathBuf]) {
+        let paths: Vec<PathBuf> = paths.iter().filter(|p| self.clips.iter().any(|c| &c.path == *p && !c.cloud_only())).cloned().collect();
+        if paths.is_empty() {
+            return;
+        }
+        match &mut self.cloud.removing {
+            Some(r) => {
+                r.asked = Instant::now();
+                r.paths.extend(paths);
+            }
+            None => self.cloud.removing = Some(Removing { asked: Instant::now(), paths }),
+        }
+        self.cloud.look_soon();
+    }
+
+    /// The server's just said what it has: off this computer, for good, the
+    /// clips it has as they are here.
+    fn finish_removing(&mut self, paths: &[PathBuf]) {
+        let (sure, not): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| self.in_cloud(p));
+        if !sure.is_empty() {
+            self.delete_as(&sure, crate::library::Deleting::Download);
+        }
+        match not.len() {
+            0 => {}
+            1 if sure.is_empty() => self.toast_error("It's still here: the cloud doesn't have it as it is now. It goes up first"),
+            n => self.toast_error(format!("{n} clips are still here: the cloud doesn't have them as they are now. They go up first")),
+        }
+    }
+
+    /// Bring clips that are only in the cloud to this computer, to stay.
+    pub(crate) fn download_clips(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            let Some(id) = self.clips.iter().find(|c| &c.path == p).and_then(|c| c.cloud.clone()) else { continue };
+            let doing = Doing::Download { id, to: p.clone(), why: Why::Asked };
+            if !self.cloud.down_queue.contains(&doing) && self.cloud.down.as_ref().is_none_or(|j| j.doing != doing) {
+                // What was asked for first, before newer versions coming by
+                // themselves.
+                let at = self.cloud.down_queue.iter().position(|d| matches!(d, Doing::Download { why: Why::Newer, .. })).unwrap_or(self.cloud.down_queue.len());
+                self.cloud.down_queue.insert(at, doing);
             }
         }
-        self.delete_now(&up);
-        self.cloud.look_soon();
+    }
+
+    /// Edit a clip that's only in the cloud: it plays from there at once,
+    /// and the editor opens once it's here.
+    pub(crate) fn edit_cloud_clip(&mut self, path: PathBuf) {
+        let Some(id) = self.clips.iter().find(|c| c.path == path).and_then(|c| c.cloud.clone()) else { return };
+        let doing = Doing::Download { id, to: path.clone(), why: Why::Edit };
+        self.cloud.down_queue.retain(|d| !matches!(d, Doing::Download { to, .. } if *to == path));
+        // Already coming down to stay: once it's here, the editor opens.
+        let running = matches!(&self.cloud.down, Some(j) if matches!(&j.doing, Doing::Download { to, .. } if *to == path));
+        if !running {
+            self.cloud.down_queue.push_front(doing);
+        }
+        if self.viewer.as_ref().is_none_or(|v| v.clip() != path) {
+            self.open_viewer(path);
+        }
+        self.toast_icon(icon::CLOUD_ARROW_DOWN, "The editor opens once it's on this computer");
+    }
+
+    /// A viewer for a clip only in the cloud: from its copy here if it was
+    /// played before, else from the cloud at once while a copy comes down.
+    pub(crate) fn cloud_viewer(&mut self, clip: &Path, id: &str, resume: Option<crate::viewer::Resume>, handoff: crate::handoff::Handoff) -> crate::viewer::Viewer {
+        if let Some(copy) = cloud::cached(id) {
+            return crate::viewer::Viewer::open_cloud(&self.ctx(), clip, id, Some(copy), resume, handoff);
+        }
+        let doing = Doing::Cache(id.to_owned());
+        // Only the clip open now: one skipped past isn't fetched.
+        self.cloud.down_queue.retain(|d| !matches!(d, Doing::Cache(_)));
+        let coming = self.cloud.down.as_ref().is_some_and(|j| j.doing == doing || matches!(&j.doing, Doing::Download { id: i, .. } if i == id));
+        if !coming {
+            self.cloud.down_queue.push_front(doing);
+        }
+        crate::viewer::Viewer::open_cloud(&self.ctx(), clip, id, None, resume, handoff)
     }
 
     /// Undo put a clip back: its cloud copy stays as it was.
     pub(crate) fn cloud_undeleted(&mut self, path: &Path) {
-        if let Some(i) = self.cloud.removed.iter().position(|(p, _, _)| p == path) {
-            let (p, e, link) = self.cloud.removed.remove(i);
-            self.cloud.index.set(&p, e);
-            if let Some(l) = link {
-                self.links.set(&p, l);
-            }
-        } else {
-            self.cloud.index.undeleted(path);
-        }
+        self.cloud.index.undeleted(path);
     }
 
-    /// A clip was renamed or moved: its place in the cloud follows, and its
-    /// name there.
-    pub(crate) fn follow_cloud(&mut self, ctx: &egui::Context, from: &Path, to: &Path) {
+    /// A clip was renamed or moved: what's kept of it in the cloud's index
+    /// follows (the cloud is told after, by [`App::push_details`]).
+    pub(crate) fn follow_cloud(&mut self, from: &Path, to: &Path) {
         self.cloud.index.follow(from, to);
-        if let (Some(e), Some(clip)) = (self.cloud.index.get(to).cloned(), self.clips.iter().find(|c| c.path == to).cloned()) {
-            let details = self.cloud_details(&clip);
-            self.cloud_request(ctx, format!("rename:{}", e.id), move || cloud::rename(&e.id, &details));
+        if let Some(id) = self.clips.iter().find(|c| c.path == from).and_then(|c| c.cloud.clone()) {
+            let place = place_in_library(&self.settings.output_dir, to);
+            self.cloud.index.set_home(&id, to, place);
         }
     }
 
-    fn download(&mut self, ctx: &egui::Context, id: String) {
-        if self.cloud.job.is_some() {
-            self.toast_icon(icon::CLOUD_ARROW_DOWN, "It downloads once the clip going up now is done");
-            return;
-        }
-        let lib = self.settings.output_dir.clone();
-        let i = id.clone();
-        self.cloud.job = Some(Job::start(ctx, Doing::Download(id), move |p| {
-            cloud::download(&i, &lib, p).map(|(path, details)| Done::Downloaded { id: i.clone(), path, details })
-        }));
-    }
-
-    /// Settings' Account pane: the room, and backing up by itself.
-    pub(crate) fn cloud_rows(&mut self, l: &mut ui_kit::List) {
-        let Some(s) = self.cloud.storage.clone() else { return };
-        if s.quota == 0 && self.cloud.count() == 0 {
-            return;
-        }
-        let note = match &s.kept_until {
-            Some(until) => format!(
-                "Your plan ended. Your {} clips stay until {}: download them, or take a plan again.",
-                self.cloud.count(),
-                crate::account::date_of(until).unwrap_or_default()
-            ),
-            None => format!("{} of {} used.", size_words(s.used), crate::account::storage(s.quota)),
+    /// A clip's details changed here (its name, folder, collections or
+    /// markers): the cloud's copy has them too.
+    pub(crate) fn push_details(&mut self, ctx: &egui::Context, path: &Path) {
+        let Some(clip) = self.clips.iter().find(|c| c.path == path).cloned() else { return };
+        let now = self.cloud_details(&clip);
+        let (id, details) = match &clip.cloud {
+            Some(id) => {
+                // Only in the cloud: its details there, with what changed here.
+                let mut d = self.cloud.remote_of(id).and_then(|r| r.meta.clone()).unwrap_or_default();
+                d.title = now.title;
+                d.file = now.file;
+                d.game = now.folder.clone();
+                d.folder = now.folder;
+                d.moments = now.moments;
+                d.collections = now.collections;
+                // Its card stays where it is now.
+                self.cloud.index.set_home(id, path, cloud::place_of(&d));
+                (id.clone(), d)
+            }
+            None => {
+                let Some(e) = self.cloud.index.get(path) else { return };
+                let id = e.id.clone();
+                self.cloud.index.update(path, |e| e.synced = Some(now.clone()));
+                (id, now)
+            }
         };
-        l.row(Row::new("Cloud storage").note(note), |ui| {
-            if Btn::ghost("Show clips").small().show(ui).clicked() {
-                self.page = crate::Page::Clips;
-                self.library_filter = crate::library::Filter::Cloud;
-            }
-        });
-        if s.writable {
-            l.row(
-                Row::new("Back up clips automatically").tip("Back up clips automatically", "New clips go up by themselves, and an edited one again as its new version. Off: only the ones you back up yourself (a clip's menu, Back up)."),
-                |ui| ui_kit::switch(ui, &mut self.settings.cloud_backup),
-            );
+        let i = id.clone();
+        self.cloud_request(ctx, format!("details:{id}"), move || cloud::rename(&i, &details));
+    }
+
+    /// Restore a clip from Recently deleted.
+    fn restore(&mut self, ctx: &egui::Context, id: String) {
+        self.cloud_request(ctx, format!("restore:{id}"), move || cloud::restore(&id));
+    }
+
+    /// Keep on this computer: clips here not opened (nor saved) in as many
+    /// days as it says go to the cloud only, every so often.
+    fn keep_on_this_computer(&mut self) {
+        let Some(days) = self.settings.keep_local_days else { return };
+        if !self.can_back_up() || self.cloud.removing.is_some() || self.playing() || !cloud::due(self.cloud.freed, FREE_EVERY) {
+            return;
+        }
+        self.cloud.freed = Some(Instant::now());
+        let before = cloud_now().saturating_sub(u64::from(days) * 24 * 60 * 60);
+        let old: Vec<PathBuf> = self
+            .clips
+            .iter()
+            .filter(|c| !c.cloud_only() && !c.is_image())
+            .filter(|c| {
+                let made = c.modified.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let used = self.cloud.index.get(&c.path).and_then(|e| e.used).unwrap_or(0);
+                made.max(used) < before
+            })
+            .filter(|c| self.in_cloud(&c.path) && !self.in_use(&Doing::Download { id: String::new(), to: c.path.clone(), why: Why::Newer }))
+            .map(|c| c.path.clone())
+            .collect();
+        if !old.is_empty() {
+            self.remove_download(&old);
         }
     }
 
-    /// The library's Cloud storage page.
-    pub(crate) fn cloud_page(&mut self, ui: &mut egui::Ui) {
+    /// Settings' Cloud storage pane: the room, and how clips go up and stay
+    /// here.
+    pub(crate) fn cloud_group(&mut self, ui: &mut egui::Ui, f: &crate::settings_ui::Filter) {
+        if !f.shows(CLOUD_WORDS) {
+            return;
+        }
         let ctx = ui.ctx().clone();
-        self.page_head(ui, "Cloud storage", |app, ui| {
-            if let Some(s) = &app.cloud.storage
-                && s.quota > 0
-            {
-                ui.label(theme::text(format!("{} of {} used", size_words(s.used), crate::account::storage(s.quota)), 13.0, W::Regular).color(theme::pal(ui).text3));
-            }
-        });
         let p = theme::pal(ui);
-        let say = |ui: &mut egui::Ui, title: &str, text: &str| {
-            ui.add_space(40.0);
+        let pitch = |ui: &mut egui::Ui, title: &str, text: &str| {
+            ui.add_space(4.0);
             ui.label(theme::text(title, 17.0, W::Semibold).color(p.text));
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(theme::text(text, 14.0, W::Regular).color(p.text2)).wrap());
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(theme::text(text, 13.5, W::Regular).color(p.text2)).wrap());
             ui.add_space(14.0);
         };
+        const WHAT: &str = "Every clip goes up to the cloud as you save it. They stay in your library on every computer you sign in on, play straight from the cloud, and free up room here.";
         if !self.account.signed_in() {
-            say(ui, "Sign in for your cloud storage", "With a plan, your clips go up to the cloud: they free up room here, and come back on any computer.");
-            if Btn::primary("Sign in").show(ui).clicked() {
-                self.account.sign_in(&ctx);
-            }
+            ui_kit::card(ui, "cloud_out", |ui| {
+                pitch(ui, "Your library, in the cloud", WHAT);
+                if Btn::primary("Sign in").tip("Opens your browser to sign in").show(ui).clicked() {
+                    self.account.sign_in(&ctx);
+                }
+                ui.add_space(4.0);
+            });
             return;
         }
-        let Some(list) = self.cloud.remote.clone() else {
-            say(ui, "Looking at your cloud storage…", "");
+        let Some(s) = self.cloud.storage.clone() else {
+            ui_kit::card(ui, "cloud_looking", |ui| {
+                ui.label(theme::text("Looking at your cloud storage…", 13.5, W::Regular).color(p.text3));
+            });
             return;
         };
-        let writable = self.cloud.storage.as_ref().is_some_and(|s| s.writable);
-        if let Some(until) = self.cloud.storage.as_ref().and_then(|s| s.kept_until.clone()) {
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(theme::text(format!("Your plan ended. These clips stay until {}: download the ones you want, or take a plan again.", crate::account::date_of(&until).unwrap_or_default()), 13.5, W::Regular).color(p.warn)).wrap());
-        }
-        // What's going on: the clip going up or coming down, and how many wait.
-        if let Some(job) = &self.cloud.job {
-            let f = job.progress.fraction();
-            let what = match &job.doing {
-                Doing::BackUp(path) => format!("Backing up {}", self.clips.iter().find(|c| &c.path == path).map(|c| c.title()).unwrap_or_default()),
-                Doing::Download(id) => format!("Downloading {}", list.iter().find(|c| &c.id == id).map(|c| c.title.as_str()).unwrap_or("a clip")),
-            };
-            let waiting = match self.cloud.queue.len() {
-                0 => String::new(),
-                1 => ", then 1 more".to_owned(),
-                n => format!(", then {n} more"),
-            };
-            ui.add_space(8.0);
-            ui.label(theme::text(format!("{what}… {}%{waiting}", (f * 100.0) as u32), 13.5, W::Medium).color(p.text));
-            ui_kit::progress_bar(ui, ui.available_width().min(420.0), Some(f));
-        }
-        let (live, deleted): (Vec<Remote>, Vec<Remote>) = list.into_iter().filter(|c| c.state == "ready").partition(|c| c.deleted_at.is_none());
-        if live.is_empty() && deleted.is_empty() {
-            if writable {
-                let auto = if self.settings.cloud_backup { "Your clips go up by themselves as you save them." } else { "Back up a clip from its menu: Back up." };
-                say(ui, "Nothing here yet", auto);
-            } else {
-                say(ui, "Cloud storage comes with a plan", "Your clips go up to the cloud, free up room on this computer, and come back on any computer you sign in on.");
+        if s.quota == 0 && s.kept_until.is_none() {
+            ui_kit::card(ui, "cloud_pitch", |ui| {
+                pitch(ui, "Your library, in the cloud", WHAT);
                 if Btn::primary("See plans").show(ui).clicked() {
                     self.open_plans(&ctx);
                 }
-            }
+                ui.add_space(4.0);
+            });
             return;
         }
-        let mut pick: Option<(String, Pick)> = None;
-        ui_kit::scroll(ui, "cloud_page", |ui| {
-            ui.add_space(8.0);
-            for c in &live {
-                let here = self.cloud.index.path_of(&c.id).is_some();
-                let detail = clip_words(c, if here { "On this computer" } else { "Only in the cloud" });
-                if let Some(x) = self.cloud_row(ui, c, &detail, |ui| {
-                    let mut x = None;
-                    if Btn::new(Kind::DangerText, "Delete").small().tip("Into Recently deleted, for 30 days. Its link stops working.").show(ui).clicked() {
-                        x = Some(Pick::Delete);
+        // The plan ended: what's left, until when, and what to do.
+        if let Some(until) = &s.kept_until {
+            let only_there = self.clips.iter().filter(|c| c.cloud_only()).count();
+            ui_kit::card(ui, "cloud_ended", |ui| {
+                ui.label(theme::text("Your plan ended", 15.0, W::Semibold).color(p.warn));
+                ui.add_space(4.0);
+                let date = crate::account::date_of(until).unwrap_or_default();
+                ui.add(egui::Label::new(theme::text(format!("Your clips stay in the cloud until {date}. Download the ones you want to keep, or take a plan again."), 13.5, W::Regular).color(p.text2)).wrap());
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if Btn::primary("See plans").show(ui).clicked() {
+                        self.open_plans(&ctx);
                     }
-                    let share = if c.link.is_some() { "Copy link" } else { "Share" };
-                    if Btn::ghost(share).small().tip("A link that plays it in any browser, and right in chats").show(ui).clicked() {
-                        x = Some(Pick::Link);
+                    if only_there > 0 && Btn::normal(format!("Download all {only_there}")).tip("Every clip only in the cloud, to this computer").show(ui).clicked() {
+                        let all: Vec<PathBuf> = self.clips.iter().filter(|c| c.cloud_only()).map(|c| c.path.clone()).collect();
+                        self.download_clips(&all);
                     }
-                    if !here && Btn::normal("Download").small().tip("Back to this computer, as it was").show(ui).clicked() {
-                        x = Some(Pick::Download);
+                });
+                ui.add_space(2.0);
+            });
+            ui.add_space(10.0);
+        }
+        self.storage_card(ui, &s);
+        ui.add_space(10.0);
+        let deleted = self.cloud.deleted_count();
+        let account_url = self.account.me.as_ref().map(|m| m.account_url.clone());
+        ui_kit::list(ui, "cloud_rows", |l| {
+            if s.writable {
+                l.row(
+                    Row::new("Back up clips automatically").tip("Back up clips automatically", "New clips go up as they're saved, and an edited one again as its new version. Never while you're playing. Off: only the ones you back up yourself (a clip's menu, Back up)."),
+                    |ui| ui_kit::switch(ui, &mut self.settings.cloud_backup),
+                );
+                let keep_note = match self.settings.keep_local_days {
+                    None => "Every clip stays here too.".to_owned(),
+                    Some(d) => format!("Clips not opened in {d} days are only in the cloud, and play from there."),
+                };
+                l.row(Row::new("Keep on this computer").note(keep_note), |ui| {
+                    let choices = vec![ui_kit::Choice::new("All clips"), ui_kit::Choice::new("Last 7 days"), ui_kit::Choice::new("Last 30 days"), ui_kit::Choice::new("Last 90 days")];
+                    let now = KEEP_DAYS.iter().position(|d| *d == self.settings.keep_local_days);
+                    let field = ui_kit::ChoiceField { id: "keep_local", choices, custom: None, width: 140.0 };
+                    if let Some(ui_kit::Chosen::Choice(i)) = field.show(ui, now, 0) {
+                        self.settings.keep_local_days = KEEP_DAYS[i];
+                        self.cloud.freed = None;
                     }
-                    x
-                }) {
-                    pick = Some((c.id.clone(), x));
+                });
+            }
+            if deleted > 0 {
+                let note = if deleted == 1 { "1 clip, kept 30 days after it's deleted".to_owned() } else { format!("{deleted} clips, each kept 30 days after it's deleted") };
+                l.row(Row::new("Recently deleted").note(note), |ui| {
+                    if Btn::ghost("Show").small().show(ui).clicked() {
+                        self.page = crate::Page::Clips;
+                        self.library_filter = crate::library::Filter::Deleted;
+                    }
+                });
+            }
+            if let Some(url) = &account_url {
+                l.row(Row::new("On the web").note("Watch, download and share your clips from any browser"), |ui| {
+                    if Btn::ghost("Open").small().show(ui).clicked() {
+                        crate::account::open(ui.ctx(), format!("{url}/"));
+                    }
+                });
+            }
+        });
+    }
+
+    /// How full the storage is, what fills it, and what it saves here.
+    fn storage_card(&mut self, ui: &mut egui::Ui, s: &Storage) {
+        let p = theme::pal(ui);
+        let live = self.cloud.count();
+        let originals: i64 = self.cloud.remote.as_ref().map_or(0, |r| r.iter().filter(|c| c.live()).map(|c| c.original_size.max(0)).sum::<i64>()).min(s.used);
+        let clips = (s.used - originals).max(0);
+        let freed: u64 = self.clips.iter().filter(|c| c.cloud_only()).map(|c| c.size_bytes + c.kept_bytes).sum();
+        let quota = s.quota.max(1);
+        let full = s.used as f64 / quota as f64;
+        ui_kit::card(ui, "cloud_storage", |ui| {
+            ui.add_space(2.0);
+            // How much, the number big, along one line's bottom.
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Max), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(theme::text(size_words(s.used), 22.0, W::Bold).color(p.text));
+                ui.add_space(0.0);
+                ui.label(theme::text(format!("of {} used", crate::account::storage(s.quota)), 13.5, W::Regular).color(p.text3));
+            });
+            ui.add_space(10.0);
+            // The bar: the clips, then the originals kept for editing, then
+            // what's free. Amber once it's nearly full.
+            let w = ui.available_width();
+            let (r, _) = ui.allocate_exact_size(vec2(w, 10.0), Sense::hover());
+            let painter = ui.painter().with_clip_rect(r);
+            painter.rect_filled(r, 4.0, p.control);
+            let width_of = |bytes: i64| if bytes <= 0 { 0.0 } else { ((bytes as f64 / quota as f64) as f32 * w).max(3.0) };
+            let (clip_w, orig_w) = (width_of(clips), width_of(originals));
+            let tone = if full >= 0.9 { p.warn } else { p.text2 };
+            if clip_w + orig_w > 0.0 {
+                painter.rect_filled(Rect::from_min_size(r.min, vec2((clip_w + orig_w).min(w), r.height())), 4.0, p.text3);
+                if clip_w > 0.0 {
+                    let square = if orig_w > 0.0 { 0 } else { 4 };
+                    painter.rect_filled(Rect::from_min_size(r.min, vec2(clip_w.min(w), r.height())), egui::CornerRadius { nw: 4, sw: 4, ne: square, se: square }, tone);
                 }
             }
-            if !deleted.is_empty() {
-                ui.add_space(20.0);
-                ui.label(theme::text("Recently deleted", 15.0, W::Semibold).color(p.text));
-                ui.add_space(2.0);
-                ui.label(theme::text("Deleted clips go for good 30 days after they're deleted. Their links work again if you restore them.", 13.0, W::Regular).color(p.text3));
-                ui.add_space(8.0);
-                for c in &deleted {
-                    let detail = clip_words(c, &gone_words(c.deleted_at.as_deref()));
-                    if let Some(x) = self.cloud_row(ui, c, &detail, |ui| {
-                        let mut x = None;
-                        if Btn::new(Kind::DangerText, "Delete now").small().tip("Gone for good: it can't be restored").show(ui).clicked() {
-                            x = Some(Pick::DeleteNow);
-                        }
-                        if Btn::normal("Restore").small().show(ui).clicked() {
-                            x = Some(Pick::Restore);
-                        }
-                        x
-                    }) {
-                        pick = Some((c.id.clone(), x));
-                    }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                legend(ui, tone, "Clips", clips);
+                if originals > 0 {
+                    legend(ui, p.text3, "Originals kept for editing", originals);
+                }
+                legend(ui, p.control, "Free", (s.quota - s.used).max(0));
+            });
+            ui.add_space(14.0);
+            ui_kit::divider(ui, 0.0);
+            ui.add_space(12.0);
+            // What the cloud does for this computer.
+            ui.columns(2, |cols| {
+                stat(&mut cols[0], &live.to_string(), if live == 1 { "clip in the cloud" } else { "clips in the cloud" });
+                stat(&mut cols[1], &size_words(freed as i64), "freed on this computer");
+            });
+            ui.add_space(2.0);
+        });
+    }
+
+    /// The library's Recently deleted page: clips deleted from the cloud,
+    /// kept 30 days, with Restore and Delete now.
+    pub(crate) fn deleted_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.page_head(ui, "Recently deleted", |_, _| {});
+        let p = theme::pal(ui);
+        let deleted: Vec<Remote> = self.cloud.remote.as_ref().map(|r| r.iter().filter(|c| c.state == "ready" && c.deleted_at.is_some()).cloned().collect()).unwrap_or_default();
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(theme::text("Clips deleted from your library go for good 30 days after they're deleted. Restored, they're back in your library, and their links work again.", 13.5, W::Regular).color(p.text3)).wrap());
+        ui.add_space(12.0);
+        if deleted.is_empty() {
+            ui.add_space(24.0);
+            ui.label(theme::text("Nothing here", 17.0, W::Semibold).color(p.text));
+            return;
+        }
+        let mut pick: Option<(String, bool)> = None;
+        ui_kit::scroll(ui, "deleted_page", |ui| {
+            for c in &deleted {
+                let detail = clip_words(c, &gone_words(c.deleted_at.as_deref()));
+                if let Some(restore) = self.deleted_row(ui, c, &detail) {
+                    pick = Some((c.id.clone(), restore));
                 }
             }
             ui.add_space(28.0);
         });
-        if let Some((id, x)) = pick {
-            match x {
-                Pick::Download => self.download(&ctx, id),
-                Pick::Delete => self.cloud_request(&ctx, format!("remove:{id}"), move || cloud::delete(&id, false)),
-                Pick::DeleteNow => self.cloud_request(&ctx, format!("remove:{id}"), move || cloud::delete(&id, true)),
-                Pick::Restore => self.cloud_request(&ctx, format!("restore:{id}"), move || cloud::restore(&id)),
-                Pick::Link => {
-                    // A link it has: copied. None yet: made (at once), then copied.
-                    match self.cloud.remote.as_ref().and_then(|r| r.iter().find(|c| c.id == id)).and_then(|c| c.link.clone()) {
-                        Some(url) => {
-                            ctx.copy_text(url);
-                            self.toast_icon(icon::LINK, format!("Link copied: paste it anywhere ({})", crate::hotkey_label_cmd("V")));
-                        }
-                        None => match cloud::link(&id) {
-                            Ok((_, url)) => {
-                                ctx.copy_text(url);
-                                self.toast_icon(icon::LINK, format!("Shared, and its link copied: paste it anywhere ({})", crate::hotkey_label_cmd("V")));
-                                self.cloud.look_soon();
-                            }
-                            Err(e) => self.toast_error(format!("Couldn't share it: {e}")),
-                        },
-                    }
-                }
-            }
+        match pick {
+            Some((id, true)) => self.restore(&ctx, id),
+            Some((id, false)) => self.cloud_request(&ctx, format!("remove:{id}"), move || cloud::delete(&id, true)),
+            None => {}
         }
     }
 
-    /// One clip's row: its picture, name and what's known of it, and its
-    /// buttons (on the right).
-    fn cloud_row(&mut self, ui: &mut egui::Ui, c: &Remote, detail: &str, buttons: impl FnOnce(&mut egui::Ui) -> Option<Pick>) -> Option<Pick> {
+    /// One clip in Recently deleted: its picture, name and when it goes,
+    /// Delete now and Restore (`Some(true)`: restore it).
+    fn deleted_row(&mut self, ui: &mut egui::Ui, c: &Remote, detail: &str) -> Option<bool> {
         let p = theme::pal(ui);
-        let tex = self.cloud_picture(ui.ctx(), &c.id);
+        let tex = self.deleted_picture(ui.ctx(), &c.id);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
         let pic = Rect::from_min_size(rect.left_top() + vec2(0.0, 4.0), vec2(96.0, 54.0));
         ui.painter().rect_filled(pic, ui_kit::RADIUS, p.raise);
@@ -540,8 +1046,11 @@ impl App {
         let mut out = None;
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(egui::pos2(text_left, rect.top()), rect.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
         row.spacing_mut().item_spacing.x = 6.0;
-        if let Some(x) = buttons(&mut row) {
-            out = Some(x);
+        if Btn::new(Kind::DangerText, "Delete now").small().tip("Gone for good: it can't be restored").show(&mut row).clicked() {
+            out = Some(false);
+        }
+        if Btn::normal("Restore").small().tip("Back in your library, with its link").show(&mut row).clicked() {
+            out = Some(true);
         }
         let room = (row.min_rect().left() - text_left - 12.0).max(40.0);
         let title = ui.painter().layout_job(ui_kit::single_line_job(&c.title, theme::font(14.0, W::Medium), p.text, room));
@@ -551,7 +1060,7 @@ impl App {
         out
     }
 
-    fn cloud_picture(&mut self, ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
+    fn deleted_picture(&mut self, ctx: &egui::Context, id: &str) -> Option<egui::TextureHandle> {
         match self.cloud.pictures.get(id) {
             Some(Picture::Ready(t)) => return Some(t.clone()),
             Some(Picture::None) => return None,
@@ -569,14 +1078,14 @@ impl App {
                     Err(std::sync::mpsc::TryRecvError::Empty) => return None,
                 };
                 self.cloud.pictures.insert(id.to_owned(), got);
-                return self.cloud_picture(ctx, id);
+                return self.deleted_picture(ctx, id);
             }
             None => {}
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let (i, ctx2) = (id.to_owned(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(cloud::picture(&i));
+            let _ = tx.send(cloud::picture(&i).and_then(|b| crate::thumbs::small_jpeg(&b).ok_or_else(|| "not a picture".to_owned())));
             ctx2.request_repaint();
         });
         self.cloud.pictures.insert(id.to_owned(), Picture::Loading(rx));
@@ -584,12 +1093,49 @@ impl App {
     }
 }
 
-enum Pick {
-    Download,
-    Delete,
-    DeleteNow,
-    Restore,
-    Link,
+/// Where a clip only in the cloud goes in the library, from its details:
+/// its folder and file name, when they're plain names.
+pub(crate) fn home_in_library(lib: &Path, meta: &Details, title: &str) -> PathBuf {
+    let plain = |s: &str| !s.is_empty() && !s.starts_with('.') && !s.contains(['/', '\\', ':']) && s != "..";
+    let file = Path::new(&meta.file).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| plain(n)).unwrap_or_else(|| {
+        let name: String = title.chars().filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).collect();
+        format!("{}.mp4", if name.trim().is_empty() { "Clip" } else { name.trim() })
+    });
+    match meta.folder.as_deref().filter(|f| plain(f)) {
+        Some(f) => lib.join(f).join(file),
+        None => lib.join(file),
+    }
+}
+
+/// A clip's place in the library (`folder/file`), as its details give it.
+pub(crate) fn place_in_library(lib: &Path, clip: &Path) -> String {
+    let file = clip.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let folder = clip.parent().filter(|d| *d != lib).and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
+    format!("{}/{file}", folder.unwrap_or_default())
+}
+
+fn cloud_now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// A key to the bar: its colour, what it is, how much.
+fn legend(ui: &mut egui::Ui, color: egui::Color32, what: &str, bytes: i64) {
+    let p = theme::pal(ui);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+        ui.painter().rect_filled(r, 2.0, color);
+        ui.label(theme::text(what, 12.5, W::Medium).color(p.text2));
+        ui.label(theme::text(size_words(bytes), 12.5, W::Regular).color(p.text3));
+    });
+}
+
+/// A number and what it counts.
+fn stat(ui: &mut egui::Ui, number: &str, what: &str) {
+    let p = theme::pal(ui);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.label(theme::text(number, 20.0, W::Bold).color(p.text));
+    ui.label(theme::text(what, 12.5, W::Regular).color(p.text3));
 }
 
 /// What's said under a clip's name: its game, when it was recorded, its
@@ -620,12 +1166,18 @@ fn gone_words(deleted_at: Option<&str>) -> String {
     }
 }
 
-/// `225 MB`, `1.4 GB`.
+/// `225 MB`, `1.4 GB`, `1 TB`.
 pub(crate) fn size_words(bytes: i64) -> String {
     let b = bytes.max(0) as f64;
-    if b >= 1e9 {
-        let gb = b / 1e9;
-        if gb >= 100.0 { format!("{gb:.0} GB") } else { format!("{gb:.1} GB") }
+    // One decimal below ten, none from there; never a ".0".
+    let words = |n: f64, unit: &str| {
+        let s = if n >= 10.0 { format!("{n:.0}") } else { format!("{n:.1}") };
+        format!("{} {unit}", s.strip_suffix(".0").unwrap_or(&s))
+    };
+    if b >= 999.5e9 {
+        words(b / 1e12, "TB")
+    } else if b >= 1e9 {
+        words(b / 1e9, "GB")
     } else if b >= 1e6 {
         format!("{:.0} MB", b / 1e6)
     } else {
@@ -641,9 +1193,24 @@ mod tests {
     fn sizes_and_times_read_plainly() {
         assert_eq!(size_words(225_000_000), "225 MB");
         assert_eq!(size_words(1_400_000_000), "1.4 GB");
+        assert_eq!(size_words(2_000_000_000), "2 GB");
         assert_eq!(size_words(500_000_000_000), "500 GB");
+        assert_eq!(size_words(999_996_000_000), "1 TB");
+        assert_eq!(size_words(2_500_000_000_000), "2.5 TB");
         assert_eq!(gone_words(None), "Deleted");
         let yesterday = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
         assert_eq!(gone_words(Some(&yesterday)), "Goes for good in 28 days");
+    }
+
+    #[test]
+    fn a_cloud_clip_goes_where_its_details_say() {
+        let lib = Path::new("/lib");
+        let meta = Details { file: "clip_2026-11-30_10-00-00 - Ace.mp4".into(), folder: Some("Counter-Strike 2".into()), ..Details::default() };
+        assert_eq!(home_in_library(lib, &meta, "Ace"), lib.join("Counter-Strike 2").join("clip_2026-11-30_10-00-00 - Ace.mp4"));
+        // Nothing that isn't a plain name: no climbing out of the library.
+        let sly = Details { file: "../../etc/x.mp4".into(), folder: Some("..".into()), ..Details::default() };
+        assert_eq!(home_in_library(lib, &sly, "Ace"), lib.join("x.mp4"));
+        let none = Details { file: String::new(), folder: Some(".hasteclip".into()), ..Details::default() };
+        assert_eq!(home_in_library(lib, &none, "Ace: on Mirage?"), lib.join("Ace on Mirage.mp4"));
     }
 }

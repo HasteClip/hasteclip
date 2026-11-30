@@ -10,7 +10,7 @@ use egui::{Rect, Sense, Stroke, vec2};
 
 use crate::account::{self, Event, MyPlan, Plan};
 use crate::theme::{self, W, icon};
-use crate::ui_kit::{self, Btn, Row};
+use crate::ui_kit::{self, Btn};
 use crate::App;
 
 /// The Plans dialog, while it's open.
@@ -30,6 +30,9 @@ fn known_plans() -> Vec<Plan> {
         Plan { key: "pro".into(), name: "Pro".into(), storage: 1_000_000_000_000, month: 900, year: 9000 },
     ]
 }
+
+/// What finds the Account pane in Settings' search.
+pub(crate) const ACCOUNT_WORDS: &[&str] = &["account", "sign in", "sign out", "log in", "email", "plan", "plans", "subscription", "upgrade", "plus", "pro", "billing", "manage", "card", "cancel", "links", "shared", "price"];
 
 /// What every plan adds.
 const PLAN_LINES: [&str; 3] = ["Links that never stop working", "Links in original quality", "Free up disk space"];
@@ -70,68 +73,122 @@ impl App {
         self.plans_dialog = Some(PlansDialog { yearly, bought: None });
     }
 
-    /// Settings' Account pane.
+    /// Settings' Account pane: who's signed in, and their plan.
     pub(crate) fn account_group(&mut self, ui: &mut egui::Ui, f: &crate::settings_ui::Filter) {
+        if !f.shows(ACCOUNT_WORDS) {
+            return;
+        }
         let ctx = ui.ctx().clone();
-        let signing_in = self.account.signing_in.is_some();
-        ui_kit::list(ui, "account", |l| {
-            if !f.shows(&["account", "sign in", "sign out", "log in", "email", "plan", "plans", "subscription", "upgrade", "plus", "pro", "billing", "links"]) {
-                return;
-            }
-            match self.account.email().map(str::to_owned) {
-                None => {
-                    // Signing in already: the button opens its page again.
-                    let note = if signing_in {
-                        "Finish signing in in your browser."
-                    } else {
-                        "For a plan, and links that follow you to every computer. Recording, clipping and sharing never need one."
-                    };
-                    l.row(Row::new("Not signed in").note(note), |ui| {
-                        if Btn::primary("Sign in").small().tip("Opens your browser to sign in").show(ui).clicked() {
-                            self.account.sign_in(&ctx);
-                        }
-                    });
-                }
-                Some(email) => {
-                    let note = if self.account.offline { "Signed in on this computer. HasteClip's server can't be reached right now." } else { "Signed in on this computer" };
-                    l.row(Row::new(&email).note(note), |ui| {
-                        if Btn::ghost("Sign out").small().tip("Your plan and links stay with your account").show(ui).clicked() {
-                            self.account.sign_out();
-                            self.toast_icon(icon::SIGN_OUT, "Signed out. Your plan and links stay with your account");
-                        }
-                    });
-                }
-            }
-            let (note, warn) = plan_note(self.account.plan());
-            let plan_name = self.account.plan().map_or_else(|| "Free".to_owned(), |p| p.name.clone());
-            let label = format!("Plan: {plan_name}");
-            l.row(Row::new(&label).note(note).warn(warn), |ui| {
-                if self.account.me.as_ref().is_some_and(|m| m.manageable) {
-                    let b = Btn::normal("Manage plan").small().tip("Change your plan or card, or cancel, on Stripe").enabled(!self.account.opening());
-                    if b.show(ui).clicked() {
-                        self.account.manage(&ctx);
+        let p = theme::pal(ui);
+        let Some(email) = self.account.email().map(str::to_owned) else {
+            // Signed out: what an account is for, and the way in.
+            let signing_in = self.account.signing_in.is_some();
+            ui_kit::card(ui, "account_out", |ui| {
+                ui.add_space(4.0);
+                ui.label(theme::text("Your clips, on every computer", 17.0, W::Semibold).color(p.text));
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(theme::text("Sign in for cloud storage and share links that follow you. Recording, clipping, editing and sharing never need an account.", 13.5, W::Regular).color(p.text2)).wrap());
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if Btn::primary("Sign in").tip("Opens your browser to sign in").show(ui).clicked() {
+                        self.account.sign_in(&ctx);
                     }
-                }
-                let see = if self.account.plan().is_some() { Btn::ghost("Plans").small() } else { Btn::primary("See plans").small() };
-                if see.show(ui).clicked() {
-                    self.open_plans(&ctx);
-                }
+                    if signing_in {
+                        ui.label(theme::text("Finish signing in in your browser.", 12.5, W::Regular).color(p.text3));
+                    }
+                });
+                ui.add_space(4.0);
             });
-            self.cloud_rows(l);
-            if let Some(me) = self.account.me.clone() {
-                let lasting = if me.links.never_expire { "They never stop working." } else { "Each stops working after 90 days without a view." };
-                let note = match me.links.used {
-                    0 => format!("Nothing shared yet. {lasting}"),
-                    used => format!("{} of {} shared, from all your computers. {lasting}", human_gb(used), human_gb(me.links.limit)),
-                };
-                l.row(Row::new("Shared links").note(note), |_| {});
-                l.row(Row::new("Account page").note("Your computers, ways to sign in, and deleting your account"), |ui| {
-                    if Btn::ghost("Open").small().show(ui).clicked() {
+            return;
+        };
+        let me = self.account.me.clone();
+        // Who.
+        ui_kit::card(ui, "account_who", |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let (tile, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+                ui.painter().rect_filled(tile, 8.0, p.control);
+                let letter = email.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, letter, theme::font(17.0, W::Semibold), p.text);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add_space(2.0);
+                    ui.label(theme::text(&email, 15.0, W::Semibold).color(p.text));
+                    let note = if self.account.offline { "Signed in. HasteClip's server can't be reached right now." } else { "Signed in on this computer" };
+                    ui.label(theme::text(note, 12.5, W::Regular).color(p.text3));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if Btn::ghost("Sign out").small().tip("Your plan, your clips in the cloud and your links stay with your account").show(ui).clicked() {
+                        self.account.sign_out();
+                        self.toast_icon(icon::SIGN_OUT, "Signed out. Your plan, clips and links stay with your account");
+                    }
+                    if let Some(me) = &me
+                        && Btn::ghost("Account page").small().tip("Your computers, ways to sign in, and deleting your account, in your browser").show(ui).clicked()
+                    {
                         account::open(ui.ctx(), format!("{}/account", me.account_url));
                     }
                 });
-            }
+            });
         });
+        // The plan: what it gives, what it costs, and changing it.
+        ui_kit::section_head(ui, "Plan", false, |_| {});
+        let plan = self.account.plan().cloned();
+        let price = plan.as_ref().and_then(|pl| self.plan_price(pl));
+        let manageable = me.as_ref().is_some_and(|m| m.manageable);
+        let opening = self.account.opening();
+        ui_kit::card(ui, "account_plan", |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let name = plan.as_ref().map_or("Free", |pl| pl.name.as_str());
+                ui.label(theme::text(name, 17.0, W::Semibold).color(p.text));
+                if let Some(price) = &price {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(theme::text(price, 13.0, W::Medium).color(p.text3));
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            let (note, warn) = plan_note(plan.as_ref());
+            ui.add(egui::Label::new(theme::text(note, 13.5, W::Regular).color(if warn { p.warn } else { p.text2 })).wrap());
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if plan.is_none() {
+                    if Btn::primary("See plans").show(ui).clicked() {
+                        self.open_plans(&ctx);
+                    }
+                } else {
+                    if manageable && Btn::normal("Manage plan").tip("Your card, monthly or yearly, or cancelling, on Stripe").enabled(!opening).show(ui).clicked() {
+                        self.account.manage(&ctx);
+                    }
+                    if Btn::ghost("Compare plans").show(ui).clicked() {
+                        self.open_plans(&ctx);
+                    }
+                }
+            });
+            // Shared links: how much is shared, and how long links last.
+            if let Some(me) = &me {
+                ui.add_space(14.0);
+                ui_kit::divider(ui, 0.0);
+                ui.add_space(10.0);
+                let lasting = if me.links.never_expire { "They never stop working." } else { "Each stops working after 90 days without a view." };
+                let shared = match me.links.used {
+                    0 => format!("Nothing shared yet. {lasting}"),
+                    used => format!("{} of {} shared, from all your computers. {lasting}", human_gb(used), human_gb(me.links.limit)),
+                };
+                ui.label(theme::text("Share links", 13.0, W::Medium).color(p.text));
+                ui.add(egui::Label::new(theme::text(shared, 12.5, W::Regular).color(p.text3)).wrap());
+            }
+            ui.add_space(2.0);
+        });
+    }
+
+    /// What the plan they're on costs, as they pay for it.
+    fn plan_price(&self, plan: &MyPlan) -> Option<String> {
+        let plans = self.account.plans.as_ref().map_or_else(known_plans, |p| p.plans.clone());
+        let known = plans.into_iter().find(|p| p.key == plan.key)?;
+        Some(if plan.interval == "year" { format!("{} a year", account::dollars(known.year)) } else { format!("{} a month", account::dollars(known.month)) })
     }
 
     /// The Plans dialog: Free, Plus and Pro side by side, monthly or yearly,
@@ -286,7 +343,7 @@ fn yearly_saving(plans: &[Plan]) -> i64 {
 /// that didn't go through (`true`: said as a warning).
 fn plan_note(plan: Option<&MyPlan>) -> (String, bool) {
     let Some(p) = plan else {
-        return ("Share links stay up while they're watched. Plans add cloud storage, and links that never stop working.".into(), false);
+        return ("Recording, clipping, editing, and share links that stay up while they're watched. Plans add cloud storage for your library, and links that never stop working.".into(), false);
     };
     if p.past_due {
         return ("Your last payment didn't go through. Stripe will try again: check your card under Manage plan.".into(), true);
@@ -323,7 +380,7 @@ mod tests {
 
     #[test]
     fn the_plan_row_says_what_matters_now() {
-        assert!(plan_note(None).0.starts_with("Share links stay up"));
+        assert!(plan_note(None).0.starts_with("Recording, clipping"));
         let renews = plan_note(Some(&plus(Some("2027-11-30T10:00:00Z"), false, false))).0;
         assert!(renews.starts_with("500 GB of cloud storage") && renews.contains("Renews on") && renews.ends_with("2027."), "{renews}");
         assert!(plan_note(Some(&plus(Some("2027-11-30T10:00:00Z"), true, false))).0.contains("It ends on"));

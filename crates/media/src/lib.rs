@@ -35,6 +35,13 @@ pub fn sample_peaks(samples: &[f32], per: usize) -> Vec<[f32; 3]> {
 }
 
 /// RGBA pixels (`width` x `height`, alpha ignored) as a JPEG.
+/// Whether `source` is a link (a clip played from the cloud) rather than a
+/// file: ffmpeg reads it as it reads a file, but what reads files itself
+/// can't, and what reads a whole clip shouldn't.
+pub fn is_url(source: &Path) -> bool {
+    source.to_str().is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"))
+}
+
 pub fn encode_jpeg(rgba: &[u8], width: u16, height: u16, quality: u8) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(64 * 1024);
     jpeg_encoder::Encoder::new(&mut out, quality).encode(rgba, width, height, jpeg_encoder::ColorType::Rgba).ok()?;

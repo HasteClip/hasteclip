@@ -1627,6 +1627,9 @@ pub struct RecordSettings {
     /// With a plan: clips go up to cloud storage by themselves, and an edited
     /// one again as its new version.
     pub cloud_backup: bool,
+    /// With a plan: clips not opened (nor saved) in this many days go to the
+    /// cloud only, freeing their room here. `None`: every clip stays.
+    pub keep_local_days: Option<u32>,
     /// Name clips after what happened in the game ("3 kills on Mirage"), for
     /// games that report it (CS2, Dota 2, League of Legends, osu!).
     pub game_details: bool,
@@ -1729,6 +1732,7 @@ impl Default for RecordSettings {
             game_details: true,
             delete_permanently: false,
             cloud_backup: true,
+            keep_local_days: None,
             library_sort: LibrarySort::Newest,
             theme: Theme::System,
             close_to_tray: true,
