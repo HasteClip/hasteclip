@@ -832,7 +832,7 @@ impl Decoder {
         };
         let (codec_id, extra) = match &index.codec {
             crate::mp4read::TrackCodec::H264 { avcc, .. } => (0 as c_int, avcc.as_slice()),
-            crate::mp4read::TrackCodec::Av1 { av1c } => (1 as c_int, crate::av1::av1c_config_obus(av1c)),
+            crate::mp4read::TrackCodec::Av1 { av1c } => (1 as c_int, av1c.as_slice()),
         };
         // SAFETY: the setup bytes and the error buffer are valid for the
         // call; the card's device outlives the decoder (its pool holds it).
@@ -1199,12 +1199,23 @@ impl Decoder {
             self.block_at = start;
         }
         let at = (start - self.block_at) as usize;
-        let data = self.block[at..at + s.size as usize].as_ptr();
+        let raw = &self.block[at..at + s.size as usize];
+        let combined = match (&self.index.codec, s.key) {
+            (crate::mp4read::TrackCodec::Av1 { av1c }, true) if !crate::av1::has_sequence_header(raw) => {
+                let seq = crate::av1::av1c_config_obus(av1c);
+                (!seq.is_empty()).then(|| [seq, raw].concat())
+            }
+            _ => None,
+        };
+        let (data, len) = match &combined {
+            Some(buf) => (buf.as_ptr(), buf.len() as c_int),
+            None => (self.block[at..at + s.size as usize].as_ptr(), s.size as c_int),
+        };
         loop {
             let mut code = 0;
-            // SAFETY: `data` points at the sample's bytes in `block`, which
-            // nothing changes until this returns.
-            match unsafe { hcav_send(self.dec, data, s.size as c_int, s.pts, s.key as c_int, &mut code) } {
+            // SAFETY: `data` points at the sample's bytes (`combined` or
+            // `block`), which nothing changes until this returns.
+            match unsafe { hcav_send(self.dec, data, len, s.pts, s.key as c_int, &mut code) } {
                 SENT => return Ok(()),
                 // Full: take frames out, then again.
                 AGAIN => self.collect()?,

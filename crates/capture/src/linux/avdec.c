@@ -297,8 +297,11 @@ void *hcav_open(int codec_id, const uint8_t *avcc, int avcc_len, int threads, in
     const char *codec_name = (codec_id == 1) ? "AV1" : "H.264";
     const AVCodec *codec = NULL;
     if (codec_id == 1) {
-        if (kind == HCAV_CPU && av.find_decoder_by_name) {
-            codec = av.find_decoder_by_name("libdav1d");
+        if (av.find_decoder_by_name) {
+            // Prefer libdav1d on CPU, and native "av1" for CUDA / VA-API
+            // (libavcodec lists libdav1d ahead of native av1, and libdav1d has
+            // no hardware configs).
+            codec = av.find_decoder_by_name(kind == HCAV_CPU ? "libdav1d" : "av1");
         }
         if (!codec) {
             codec = av.find_decoder(AV_CODEC_ID_AV1);

@@ -1329,7 +1329,8 @@ impl App {
     /// in Mbps, rounded to something readable.
     fn recommended_mbps(&self) -> Option<u32> {
         let (w, h) = self.recorded_size()?;
-        Some(recommended_mbps_for(w, h, self.settings.fps, self.settings.codec))
+        let codec = if capture::av1_support().any() { self.settings.codec } else { settings::VideoCodec::H264 };
+        Some(recommended_mbps_for(w, h, self.settings.fps, codec))
     }
 
     /// One shortcut: its keys as keycaps (click, then press new ones), and

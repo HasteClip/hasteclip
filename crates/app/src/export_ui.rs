@@ -40,7 +40,7 @@ pub(crate) fn level_kbps(w: u32, h: u32, fps: f64, codec: VideoCodec, share: f64
 pub fn summary(info: &ClipInfo, edit: &Edit) -> String {
     let o = edit.output;
     let mut parts = Vec::new();
-    if info.codec != VideoCodec::Other && o.resolved_codec(info) != info.codec {
+    if o.codec.is_some() && o.resolved_codec(info) != info.codec {
         parts.push(match o.resolved_codec(info) {
             VideoCodec::Av1 => "AV1".into(),
             _ => "H.264".into(),
@@ -61,7 +61,7 @@ pub fn summary(info: &ClipInfo, edit: &Edit) -> String {
     }
     if let Some(mb) = o.max_mb {
         parts.push(format!("under {mb} MB"));
-    } else if let Some(k) = o.video_kbps.filter(|&k| info.video_kbps.is_none_or(|s| k < s)) {
+    } else if let Some(k) = o.effective(info).video_kbps {
         parts.push(mbps(k));
     }
     if o.mix_only && edit.tracks.len() > 1 {
@@ -344,9 +344,9 @@ pub(crate) fn rows(ui: &mut egui::Ui, info: &ClipInfo, edit: &mut Edit, form: Fo
             let (w, h) = o.size(info);
             let fps = o.frame_rate(info);
             let codec = o.resolved_codec(info);
-            // As the recording, scaled down with a smaller picture.
+            // As the recording, scaled down with a smaller picture (and codec).
             dims.output = Output { video_kbps: None, ..*o };
-            let own = o.video_kbps_for(info, &dims).or(info.video_kbps);
+            let own = dims.output.video_kbps_for(info, &dims);
             // Only levels below what it has.
             let levels: Vec<(&str, u32)> = LEVELS.iter().map(|&(n, share, _)| (n, level_kbps(w, h, fps, codec, share))).filter(|&(_, k)| own.is_none_or(|s| k < s)).collect();
             if let Some(k) = quality_choice(ui, &id("kbps"), o.video_kbps, own, &levels) {
@@ -504,5 +504,26 @@ mod tests {
         assert_eq!(level_kbps(1920, 1080, 60.0, VideoCodec::H264, 2.0), 30_000);
         assert_eq!(level_kbps(1280, 720, 30.0, VideoCodec::H264, 0.5), 2_000);
         assert_eq!(level_kbps(1920, 1080, 60.0, VideoCodec::Av1, 1.0), 9_000);
+    }
+
+    #[test]
+    fn summary_reflects_cross_codec_and_scaled_bitrate() {
+        let h264 = ClipInfo {
+            duration: 10.0,
+            fps: 60.0,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::H264,
+            video_kbps: Some(15_000),
+            audio: Vec::new(),
+            id: None,
+            bt601: false,
+        };
+        let mut edit = Edit::new(&h264);
+        assert_eq!(summary(&h264, &edit), "Original quality");
+        edit.output.codec = Some(OutputCodec::Av1);
+        assert_eq!(summary(&h264, &edit), "AV1");
+        edit.output.video_kbps = Some(9_000);
+        assert_eq!(summary(&h264, &edit), "AV1 · 9 Mbps");
     }
 }

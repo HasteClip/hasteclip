@@ -715,6 +715,17 @@ fn carries(kbps: f64, (w, h): (u32, u32), fps: f64, codec: VideoCodec) -> bool {
 /// first, when the bitrate doesn't carry the picture as it is.
 const FIT_HEIGHTS: [u32; 7] = [2160, 1440, 1080, 720, 540, 480, 360];
 
+/// Equivalent bitrate in `to` for a source encoded with `from` at `kbps`
+/// (matching Balanced's 0.075 vs 0.12 bits/pixel/frame ratio).
+pub fn equivalent_kbps(kbps: u32, from: VideoCodec, to: VideoCodec) -> u32 {
+    let scale = match (from, to) {
+        (VideoCodec::H264, VideoCodec::Av1) => 0.075 / 0.12,
+        (VideoCodec::Av1, VideoCodec::H264) => 0.12 / 0.075,
+        _ => 1.0,
+    };
+    ((kbps as f64 * scale).round() as u32).max(1)
+}
+
 impl Output {
     /// The concrete video codec an export produces for `info`.
     pub fn resolved_codec(&self, info: &ClipInfo) -> VideoCodec {
@@ -730,6 +741,8 @@ impl Output {
     /// picture none).
     pub fn effective(&self, info: &ClipInfo) -> Self {
         let (_, ph) = self.picture(info);
+        let out_codec = self.resolved_codec(info);
+        let src_kbps = info.video_kbps.map(|src| equivalent_kbps(src, info.codec, out_codec));
         // At or above the source's: the source's, which a size to fit
         // under then doesn't lower either.
         let keep_height = self.height.is_some_and(|h| h >= ph);
@@ -737,7 +750,7 @@ impl Output {
             codec: self.codec,
             height: self.height.filter(|&h| h < ph),
             fps: self.fps.filter(|&f| (f as f64) < info.fps - 0.5),
-            video_kbps: self.video_kbps.filter(|&k| info.video_kbps.is_none_or(|src| k < src)),
+            video_kbps: self.video_kbps.filter(|&k| src_kbps.is_none_or(|src| k < src)),
             max_mb: self.max_mb,
             mix_only: self.mix_only,
             blend_fps: None,
@@ -774,7 +787,7 @@ impl Output {
     /// Whether the video must be re-encoded whole (else it can be copied).
     pub fn changes_video(&self, info: &ClipInfo) -> bool {
         let e = self.effective(info);
-        let codec_changed = info.codec != VideoCodec::Other && self.resolved_codec(info) != info.codec;
+        let codec_changed = self.codec.is_some() && self.resolved_codec(info) != info.codec;
         codec_changed || e.height.is_some() || e.fps.is_some() || e.video_kbps.is_some() || e.max_mb.is_some() || e.crop.is_some()
     }
 
@@ -816,12 +829,13 @@ impl Output {
     /// target's, else the one chosen, else the source's (`None` if unknown).
     pub fn video_kbps_for(&self, info: &ClipInfo, edit: &Edit) -> Option<u32> {
         let e = self.effective(info);
+        let out_codec = self.resolved_codec(info);
         // What the picture needs: the bitrate chosen, else (smaller or fewer
         // frames) the source's, scaled down with the pixels a second (to the
         // ¾ power: smaller pictures need a bit more per pixel to look as
-        // good).
+        // good) and adjusted when changing codec.
         let needs = e.video_kbps.or_else(|| {
-            let src = info.video_kbps?;
+            let src = equivalent_kbps(info.video_kbps?, info.codec, out_codec);
             let (w, h) = self.size(info);
             let ratio = (w as f64 * h as f64 * self.frame_rate(info)) / (info.width as f64 * info.height as f64 * info.fps).max(1.0);
             Some(((src as f64 * ratio.min(1.0).powf(0.75)) as u32).max(500))
@@ -2699,6 +2713,41 @@ mod export_bench {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_codec_export_scales_source_bitrate() {
+        let h264 = ClipInfo {
+            duration: 10.0,
+            fps: 60.0,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::H264,
+            video_kbps: Some(15_000),
+            audio: Vec::new(),
+            id: None,
+            bt601: false,
+        };
+        let mut to_av1 = Edit::new(&h264);
+        to_av1.output.codec = Some(OutputCodec::Av1);
+        assert!(to_av1.output.changes_video(&h264));
+        assert_eq!(to_av1.output.video_kbps_for(&h264, &to_av1), Some(9_375));
+        to_av1.output.video_kbps = Some(9_000);
+        assert_eq!(to_av1.output.effective(&h264).video_kbps, Some(9_000));
+
+        let av1 = ClipInfo { codec: VideoCodec::Av1, video_kbps: Some(9_500), ..h264.clone() };
+        let mut to_h264 = Edit::new(&av1);
+        to_h264.output.codec = Some(OutputCodec::H264);
+        assert!(to_h264.output.changes_video(&av1));
+        assert_eq!(to_h264.output.video_kbps_for(&av1, &to_h264), Some(15_200));
+        // H.264 Balanced (15 Mbps) stays below the scaled ceiling (15.2 Mbps).
+        to_h264.output.video_kbps = Some(15_000);
+        assert_eq!(to_h264.output.effective(&av1).video_kbps, Some(15_000));
+
+        // Imported non-H.264/AV1 clip: Original keeps stream copy, explicit H.264 re-encodes.
+        let other = ClipInfo { codec: VideoCodec::Other, ..h264 };
+        assert!(!Output::default().changes_video(&other));
+        assert!(Output { codec: Some(OutputCodec::H264), ..Output::default() }.changes_video(&other));
     }
 
     /// How long exports take (HC_SRC: a 60 fps clip with sound; HC_FAST: a

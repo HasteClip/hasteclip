@@ -1188,7 +1188,12 @@ impl App {
 
     /// Translate the UI's `RecordSettings` into the backend's `EncodeSettings`.
     fn encode_settings(&self) -> capture::EncodeSettings {
-        let container_ext = if self.settings.codec == VideoCodec::Av1 { "mp4" } else { self.settings.container.ext() };
+        let codec = if self.settings.codec == VideoCodec::Av1 && capture::av1_support().any() {
+            VideoCodec::Av1
+        } else {
+            VideoCodec::H264
+        };
+        let container_ext = if codec == VideoCodec::Av1 { "mp4" } else { self.settings.container.ext() };
         capture::EncodeSettings {
             output_dir: self.settings.output_dir.clone(),
             container_ext: container_ext.to_owned(),
@@ -1197,7 +1202,7 @@ impl App {
             blend_shape: self.settings.blend_shape.into(),
             video_bitrate_kbps: self.settings.video_bitrate_mbps * 1000,
             size: self.settings.video_size(),
-            codec: self.settings.codec.into(),
+            codec: codec.into(),
             encoder: self.settings.encoder.into(),
             replay_seconds: self.settings.replay_seconds,
             video: self.video_source(),

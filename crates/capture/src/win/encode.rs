@@ -185,19 +185,20 @@ pub fn av1_support() -> Av1Support {
     static SUPPORT: OnceLock<Av1Support> = OnceLock::new();
     *SUPPORT.get_or_init(|| {
         super::system::com_init();
-        let hardware = super::d3d::Gpu::for_capture().is_ok_and(|gpu| {
-            let setup = Setup {
-                codec: VideoCodec::Av1,
-                mode: EncoderMode::HardwareOnly,
-                fps: 60,
-                kbps: 2000,
-                export: false,
-                stream: None,
-            };
-            enum_encoders(VideoCodec::Av1, true, gpu.adapter_luid())
-                .into_iter()
-                .any(|act| configure_hardware(&act, &gpu, 256, 256, &setup).is_ok())
-        });
+        let hardware = super::system::mf_startup().is_ok()
+            && super::d3d::Gpu::for_capture().is_ok_and(|gpu| {
+                let setup = Setup {
+                    codec: VideoCodec::Av1,
+                    mode: EncoderMode::HardwareOnly,
+                    fps: 60,
+                    kbps: 2000,
+                    export: false,
+                    stream: None,
+                };
+                enum_encoders(VideoCodec::Av1, true, gpu.adapter_luid())
+                    .into_iter()
+                    .any(|act| configure_hardware(&act, &gpu, 256, 256, &setup).is_ok())
+            });
         let software = ffmpeg_cmd()
             .args(["-hide_banner", "-encoders"])
             .stdout(Stdio::piped())
@@ -233,6 +234,7 @@ struct SwAv1 {
 }
 
 fn open(gpu: &Gpu, width: u32, height: u32, s: &Setup) -> Result<(Backend, String)> {
+    super::system::mf_startup()?;
     let mut errors = Vec::new();
     if s.mode != EncoderMode::Software {
         for activate in enum_encoders(s.codec, true, gpu.adapter_luid()) {
@@ -660,11 +662,17 @@ impl Run {
                 let n = sent_reader.lock().unwrap().pop_front().unwrap_or(last + 1);
                 last = n;
                 let key = sample.key;
+                let mut data = sample.data;
+                if key
+                    && let Some(c) = &cfg
+                {
+                    data = crate::av1::with_sequence_header(data, c.record());
+                }
                 let config = if key { cfg.clone().map(VideoConfig::Av1) } else { None };
                 let pts = n as f64 / fps as f64;
                 if out
                     .send(WriterCommand::Media(Media::Video {
-                        frame: VideoFrame(Arc::new(EncodedFrame { data: Arc::from(sample.data), config })),
+                        frame: VideoFrame(Arc::new(EncodedFrame { data: Arc::from(data), config })),
                         pts,
                         key,
                     }))
@@ -820,16 +828,9 @@ impl Run {
             let mut out_data = data;
             if self.codec == VideoCodec::Av1
                 && key
-                && !crate::av1::has_sequence_header(&out_data)
                 && let Some(VideoConfig::Av1(cfg)) = &self.config
             {
-                let seq = crate::av1::av1c_config_obus(cfg.record());
-                if !seq.is_empty() {
-                    let mut combined = Vec::with_capacity(seq.len() + out_data.len());
-                    combined.extend_from_slice(seq);
-                    combined.extend_from_slice(&out_data);
-                    out_data = combined;
-                }
+                out_data = crate::av1::with_sequence_header(out_data, cfg.record());
             }
             let config = if key { self.config.clone() } else { None };
             let pts = n as f64 / self.fps as f64;
@@ -1061,11 +1062,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "RTX hardware AV1 encode+decode roundtrip: cargo test -p capture rtx_av1_hardware_encode_decode_roundtrip -- --ignored --nocapture"]
-    fn rtx_av1_hardware_encode_decode_roundtrip() {
+    #[ignore = "Hardware AV1 encode+decode roundtrip: cargo test -p capture av1_hardware_encode_decode_roundtrip -- --ignored --nocapture"]
+    fn av1_hardware_encode_decode_roundtrip() {
         assert!(crate::av1_support().hardware, "hardware AV1 encoder unavailable");
         assert!(crate::av1_decode_available(), "AV1 D3D11 decoder unavailable");
-        let dir = std::env::temp_dir().join(format!("hc-rtx-av1-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hc-hw-av1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mp4 = dir.join("hw_av1.mp4");

@@ -447,10 +447,16 @@ fn read_video(mut stdout: impl Read, codec: Codec, fps: u32, sent: &Mutex<VecDeq
             let n = sent.lock().unwrap().pop_front().unwrap_or(last + 1);
             last = n;
             let key = sample.key;
+            let mut data = sample.data;
+            if key
+                && let Some(c) = &config
+            {
+                data = crate::av1::with_sequence_header(data, c.record());
+            }
             let pts = n as f64 / fps as f64;
             let media = Media::Video {
                 frame: VideoFrame(Arc::new(EncodedFrame {
-                    data: Arc::from(sample.data),
+                    data: Arc::from(data),
                     config: if key { config.clone().map(VideoConfig::Av1) } else { None },
                 })),
                 pts,

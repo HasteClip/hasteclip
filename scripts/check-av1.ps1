@@ -1,4 +1,4 @@
-# End-to-end AV1 verification suite for Windows 11 + RTX 4070 Super.
+# End-to-end AV1 verification suite for Windows (hardware + software AV1).
 # Run via: pwsh -File scripts/check-av1.ps1
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -13,13 +13,20 @@ function Record-Result([string]$Name, [bool]$Passed, [string]$Detail) {
     Write-Host "[$tag] $Name - $Detail"
 }
 
-Write-Host '=== 1. Workspace Check ==='
+Write-Host '=== 1. Workspace Check & Clippy ==='
 cargo check --workspace --all-targets
 if ($LASTEXITCODE -ne 0) {
     Record-Result 'cargo check --workspace --all-targets' $false "exit $LASTEXITCODE"
     throw 'Workspace check failed'
 }
 Record-Result 'cargo check --workspace --all-targets' $true 'clean'
+
+cargo clippy --workspace --all-targets
+if ($LASTEXITCODE -ne 0) {
+    Record-Result 'cargo clippy --workspace --all-targets' $false "exit $LASTEXITCODE"
+    throw 'Workspace clippy failed'
+}
+Record-Result 'cargo clippy --workspace --all-targets' $true 'clean'
 
 Write-Host '=== 2. Forbidden Media Crates / Zero Changes in Cargo.lock ==='
 git diff --quiet Cargo.lock
@@ -41,8 +48,10 @@ if (-not $capOk) { throw 'capture unit tests failed' }
 
 cargo test -p media fast_probe
 $mediaAv1Ok = ($LASTEXITCODE -eq 0)
-Record-Result 'Tier 1: media AV1 fast_probe tests' $mediaAv1Ok "exit $LASTEXITCODE"
-if (-not $mediaAv1Ok) { throw 'media AV1 fast_probe unit tests failed' }
+cargo test -p media cross_codec
+$mediaScaleOk = ($LASTEXITCODE -eq 0)
+Record-Result 'Tier 1: media AV1 fast_probe + cross_codec tests' ($mediaAv1Ok -and $mediaScaleOk) "probe=$mediaAv1Ok scale=$mediaScaleOk"
+if (-not ($mediaAv1Ok -and $mediaScaleOk)) { throw 'media AV1 unit tests failed' }
 
 $mediaFullOut = cargo test -p media 2>&1 | Out-String
 $mediaOk = ($LASTEXITCODE -eq 0)
@@ -66,7 +75,9 @@ cargo test -p hasteclip links::tests::a_clip_goes_as_it_is_unless_its_picture_ch
 $s5 = ($LASTEXITCODE -eq 0)
 cargo test -p hasteclip links::tests::av1_clip_always_transcodes_to_h264_for_web_links
 $s6 = ($LASTEXITCODE -eq 0)
-$appOk = ($s1 -and $s2 -and $s3 -and $s4 -and $s5 -and $s6)
+cargo test -p hasteclip links::tests::the_dialog_says_what_goes_up
+$s7 = ($LASTEXITCODE -eq 0)
+$appOk = ($s1 -and $s2 -and $s3 -and $s4 -and $s5 -and $s6 -and $s7)
 Record-Result 'Tier 1: app settings/export/free_up/links tests' $appOk 'AV1 UI + settings tests'
 if (-not $appOk) { throw 'app AV1/UI unit tests failed' }
 
@@ -81,7 +92,7 @@ $t3Media = ($LASTEXITCODE -eq 0)
 Record-Result 'Tier 3: media AV1 GPU export & H264 link transcode' $t3Media "exit $LASTEXITCODE"
 if (-not $t3Media) { throw 'media ignored AV1 test failed' }
 
-Write-Host '=== 5. Tier 4 Live Desktop AV1 Record + NVDEC Direct Decode Bench ==='
+Write-Host '=== 5. Tier 4 Live Desktop AV1 Record + Direct GPU Decode Bench ==='
 $env:CODEC = 'av1'
 $env:DURATION = '3'
 $recOut = cargo run --release -p capture --example record 2>&1 | Out-String
@@ -114,7 +125,7 @@ try {
     Remove-Item Env:FRAMES -ErrorAction SilentlyContinue
     Write-Host $benchOut
     $benchOk = ($benchExit -eq 0 -and $benchOut -match 'direct' -and $benchOut -match '0 differences')
-    Record-Result 'Tier 4: NVDEC direct decode + VERIFY=50' $benchOk $(if ($benchOk) { 'direct == reader (0 differences)' } else { "exit $benchExit" })
+    Record-Result 'Tier 4: direct GPU decode + VERIFY=50' $benchOk $(if ($benchOk) { 'direct == reader (0 differences)' } else { "exit $benchExit" })
     if (-not $benchOk) { throw 'decode_bench VERIFY failed' }
 
     $speedOut = cargo run --release -p capture --example decode_bench -- "$recordedFile" 2>&1 | Out-String

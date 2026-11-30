@@ -34,7 +34,8 @@ use anyhow::{Context, Result, bail, ensure};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMVideoFormatDescriptionCreate,
-    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, kCMFormatDescriptionExtension_YCbCrMatrix, kCMTimeInvalid, kCMVideoCodecType_H264,
+    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, kCMFormatDescriptionExtension_YCbCrMatrix, kCMTimeInvalid, kCMVideoCodecType_AV1,
+    kCMVideoCodecType_H264,
 };
 use objc2_core_video::{
     CVImageBuffer, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
@@ -47,8 +48,8 @@ use objc2_core_video::{
 use objc2_io_surface::IOSurfaceRef;
 use objc2_video_toolbox::{
     VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionOutputCallbackRecord, VTDecompressionSession,
-    VTSessionSetProperty, kVTDecompressionPropertyKey_PixelTransferProperties, kVTDecompressionPropertyKey_RealTime,
-    kVTDownsamplingMode_Average, kVTPixelTransferPropertyKey_DownsamplingMode,
+    VTIsHardwareDecodeSupported, VTSessionSetProperty, kVTDecompressionPropertyKey_PixelTransferProperties,
+    kVTDecompressionPropertyKey_RealTime, kVTDownsamplingMode_Average, kVTPixelTransferPropertyKey_DownsamplingMode,
     kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
 };
 
@@ -58,17 +59,9 @@ use crate::mp4read::Index;
 /// one read per few dozen frames, not per frame.
 const BLOCK: usize = 4 << 20;
 
-#[allow(non_upper_case_globals)]
-const kCMVideoCodecType_AV1: objc2_core_media::CMVideoCodecType = 0x6176_3031; // 'av01'
-
-#[link(name = "VideoToolbox", kind = "framework")]
-unsafe extern "C" {
-    fn VTIsHardwareDecodeSupported(codec_type: u32) -> u8;
-}
-
 pub fn av1_decode_available() -> bool {
     static AVAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAIL.get_or_init(|| unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) != 0 })
+    *AVAIL.get_or_init(|| unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) })
 }
 /// Frames queued on the decoder ahead of the one asked for, decoding while
 /// the caller handles it. More made jumps slower (each waits for the queue
@@ -456,8 +449,15 @@ impl Decoder {
             self.block_at = start;
         }
         let at = (start - self.block_at) as usize;
-        let data = &self.block[at..at + s.size as usize];
-        let sample = sample_buffer(&self.format, data, s.pts, self.index.timescale)?;
+        let raw = &self.block[at..at + s.size as usize];
+        let combined = match (&self.index.codec, s.key) {
+            (crate::mp4read::TrackCodec::Av1 { av1c }, true) if !crate::av1::has_sequence_header(raw) => {
+                let seq = crate::av1::av1c_config_obus(av1c);
+                (!seq.is_empty()).then(|| [seq, raw].concat())
+            }
+            _ => None,
+        };
+        let sample = sample_buffer(&self.format, combined.as_deref().unwrap_or(raw), s.pts, self.index.timescale)?;
         let mut flags = VTDecodeFrameFlags::Frame_EnableAsynchronousDecompression;
         if !output {
             flags |= VTDecodeFrameFlags::Frame_DoNotOutputFrame;
@@ -564,7 +564,7 @@ fn create_session(format: &CMFormatDescription, output: Output, width: u32, heig
     let status = unsafe {
         VTDecompressionSession::create(None, format, Some(spec.as_opaque()), Some(attrs.as_opaque()), &callback, NonNull::from(&mut out))
     };
-    let session = NonNull::new(out).filter(|_| status == 0).with_context(|| format!("couldn't create the H.264 decoder (VideoToolbox error {status})"))?;
+    let session = NonNull::new(out).filter(|_| status == 0).with_context(|| format!("couldn't create the video decoder (VideoToolbox error {status})"))?;
     let session = unsafe { CFRetained::from_raw(session) };
     unsafe {
         // Not a real-time stream: decode as fast as it can.

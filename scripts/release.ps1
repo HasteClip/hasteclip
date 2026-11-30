@@ -20,7 +20,7 @@ $repo = 'https://github.com/hasteclip/hasteclip'
 # The editor, thumbnails and probing run ffmpeg; shipping it means nothing else
 # to install. Pinned, so an update only carries it when this changes.
 $ffmpegVersion = '9.0.2'
-$ffmpegSha256 = '759d0a9831c436a0eb331ad36f236c06cb04aaa0005da46571f0e9d3d9206f6b'
+$ffmpegSha256 = '60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba'
 
 $work = Join-Path $root 'target\release-package'
 $stage = Join-Path $work 'app'
@@ -43,14 +43,14 @@ Copy-Item target\release\hasteclip.exe $stage
 
 $zip = Join-Path $work "ffmpeg-$ffmpegVersion.zip"
 if (-not (Test-Path $zip) -or (Get-FileHash $zip -Algorithm SHA256).Hash -ne $ffmpegSha256) {
-    Invoke-WebRequest "https://github.com/GyanD/codexffmpeg/releases/download/$ffmpegVersion/ffmpeg-$ffmpegVersion-full_build.zip" -OutFile $zip
+    Invoke-WebRequest "https://github.com/GyanD/codexffmpeg/releases/download/$ffmpegVersion/ffmpeg-$ffmpegVersion-essentials_build.zip" -OutFile $zip
     $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
     if ($hash -ne $ffmpegSha256) { throw "ffmpeg download has the wrong checksum: $hash" }
 }
 $unzipped = Join-Path $work 'ffmpeg'
 Remove-Item -Recurse -Force $unzipped -ErrorAction SilentlyContinue
 Expand-Archive $zip $unzipped
-$ffmpegDir = Join-Path $unzipped "ffmpeg-$ffmpegVersion-full_build"
+$ffmpegDir = Join-Path $unzipped "ffmpeg-$ffmpegVersion-essentials_build"
 Copy-Item "$ffmpegDir\bin\ffmpeg.exe", "$ffmpegDir\bin\ffprobe.exe" $stage
 Copy-Item "$ffmpegDir\LICENSE" (Join-Path $stage 'ffmpeg-LICENSE.txt')
 

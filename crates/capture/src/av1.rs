@@ -155,6 +155,22 @@ pub fn av1c_config_obus(av1c: &[u8]) -> &[u8] {
     if av1c.len() > 4 { &av1c[4..] } else { &[] }
 }
 
+/// Ensure an AV1 keyframe sample carries an in-band `OBU_SEQUENCE_HEADER` by
+/// prepending `av1C`'s `configOBUs` when missing.
+pub fn with_sequence_header(sample: Vec<u8>, av1c: &[u8]) -> Vec<u8> {
+    if has_sequence_header(&sample) {
+        return sample;
+    }
+    let seq = av1c_config_obus(av1c);
+    if seq.is_empty() {
+        return sample;
+    }
+    let mut out = Vec::with_capacity(seq.len() + sample.len());
+    out.extend_from_slice(seq);
+    out.extend_from_slice(&sample);
+    out
+}
+
 /// Extract the H.273 matrix coefficients from an `av1C` box's sequence header,
 /// if its `color_config` explicitly specifies one.
 pub fn av1c_matrix(av1c: &[u8]) -> Option<u8> {
@@ -505,7 +521,7 @@ mod tests {
 
     #[test]
     fn pack_sample_strips_td_extracts_av1c_and_detects_keyframe() {
-        // Real RTX 4070 Super NVIDIA AV1 Encoder MFT sequence header payload (1080p, Main profile, level 4.0, 8-bit 4:2:0).
+        // 1080p Main profile, level 4.0, 8-bit 4:2:0 BT.709 sequence header payload.
         let mut w = BitWriter::new();
         w.push(0, 3); // seq_profile = 0 (Main)
         w.push(0, 1); // still_picture
@@ -709,5 +725,14 @@ mod tests {
         assert_eq!(&cfg.record()[..4], &[0x81, 0x24, 0x00, 0x00]);
         assert_eq!(av1c_config_obus(cfg.record()), seq_obu.as_slice());
         assert_eq!(av1c_matrix(cfg.record()), Some(0));
+
+        // Keyframe missing an in-band sequence header gets configOBUs prepended once.
+        let bare_frame = make_obu(OBU_FRAME, &[0x00, 0x42], true);
+        assert!(!has_sequence_header(&bare_frame));
+        let fixed = with_sequence_header(bare_frame.clone(), cfg.record());
+        assert!(has_sequence_header(&fixed));
+        assert!(fixed.starts_with(&seq_obu));
+        assert!(fixed.ends_with(&bare_frame));
+        assert_eq!(with_sequence_header(fixed.clone(), cfg.record()), fixed);
     }
 }

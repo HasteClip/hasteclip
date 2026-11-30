@@ -378,12 +378,12 @@ pub(crate) const LINK_MAX_MB: u32 = 100;
 /// fits and the biggest picture that bitrate carries. Only its mix goes up
 /// either way.
 pub fn default_output() -> media::Output {
-    media::Output { max_mb: Some(LINK_MAX_MB), mix_only: true, ..Default::default() }
+    media::Output { codec: Some(media::OutputCodec::H264), max_mb: Some(LINK_MAX_MB), mix_only: true, ..Default::default() }
 }
 
-/// `output` within what a link can be: never more than [`LINK_MAX_MB`].
+/// `output` within what a link can be: H.264 for browsers, never more than [`LINK_MAX_MB`].
 fn capped(output: &media::Output) -> media::Output {
-    media::Output { max_mb: Some(output.max_mb.map_or(LINK_MAX_MB, |mb| mb.min(LINK_MAX_MB))), ..*output }
+    media::Output { codec: Some(media::OutputCodec::H264), max_mb: Some(output.max_mb.map_or(LINK_MAX_MB, |mb| mb.min(LINK_MAX_MB))), ..*output }
 }
 
 /// Whether a copy of a clip `duration` seconds long at `fps` can fit in
@@ -554,14 +554,10 @@ fn made_to_upload(clip: &Path, work: &Path, output: &media::Output, progress: &P
     let mb = output.max_mb.unwrap_or(LINK_MAX_MB);
     let info = media::probe(clip).map_err(|e| e.to_string())?;
     let size = std::fs::metadata(clip).map_err(|e| e.to_string())?.len();
-    let needs_h264 = info.codec != media::VideoCodec::H264;
     let mut edit = media::Edit::new(&info);
     edit.output = media::Output { mix_only: true, ..output };
-    if needs_h264 {
-        edit.output.codec = Some(media::OutputCodec::H264);
-    }
     let fits = |bytes: u64| bytes <= u64::from(mb) << 20;
-    if !needs_h264 && !reshapes(&info, &output) && fits(size) {
+    if !reshapes(&info, &output) && fits(size) {
         return Ok(clip.to_path_buf());
     }
     let fps = output.frame_rate(&info);
@@ -1035,7 +1031,7 @@ impl UploadForm {
 
     /// It goes up as it is: nothing changes its picture, and it fits.
     fn as_it_is(&self) -> bool {
-        !reshapes(&self.info, &self.edit.output) && self.bytes <= u64::from(self.most()) << 20
+        !reshapes(&self.info, &capped(&self.edit.output)) && self.bytes <= u64::from(self.most()) << 20
     }
 
     /// Even a copy can't fit: it's too long for the size, at the frame
@@ -2074,6 +2070,16 @@ mod tests {
         let mut thirty = long.edit.clone();
         thirty.output.fps = Some(30);
         assert!(!UploadForm { edit: thirty, ..long }.too_long());
+
+        // An AV1 clip always goes up as an H.264 copy for browsers, even when under 100 MB.
+        let av1_info = media::ClipInfo { duration: 18.0, codec: media::VideoCodec::Av1, video_kbps: Some(9_000), ..info };
+        let mut av1_edit = media::Edit::new(&av1_info);
+        av1_edit.output = default_output();
+        let av1_form = UploadForm { info: av1_info, edit: av1_edit, bytes: 20 << 20, open: false };
+        assert!(!av1_form.as_it_is());
+        let (av1_what, av1_pic) = av1_form.what();
+        assert!(av1_what.starts_with("A copy, about "), "{av1_what}");
+        assert_eq!(av1_pic, "1920×1080 · 60 fps · 14 Mbps");
     }
 
     #[test]

@@ -1711,7 +1711,7 @@ fn move_items(ui: &mut egui::Ui, folders: &[String], current: Option<&str>, offe
     }
     if offer_other {
         ui_kit::menu_sep(ui);
-        if Item::new("Other").check(current.is_none() && !folders.is_empty() && false).tip("Out of any game's folder").show(ui).clicked() {
+        if Item::new("Other").check(false).tip("Out of any game's folder").show(ui).clicked() {
             picked = Some(None);
         }
     }
