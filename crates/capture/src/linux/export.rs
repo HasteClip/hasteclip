@@ -40,6 +40,9 @@ use crate::{Crop, Framing, ScreenPlacement};
 /// can't be made here (no graphics card to work on, a file the decoder
 /// can't open): ffmpeg makes it then.
 pub(crate) fn render_video(job: &Job, dest: &Path, progress: &dyn Fn(f32)) -> Result<bool> {
+    if job.codec == crate::VideoCodec::Av1 {
+        return Ok(false);
+    }
     let Some(card) = gpu::gpu() else { return Ok(false) };
     if job.out_fps == 0 || job.size.0 < 2 || job.size.1 < 2 || job.parts.is_empty() || job.fps <= 0.0 {
         return Ok(false);

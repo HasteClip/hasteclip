@@ -57,6 +57,22 @@ pub(crate) struct Spec {
     pub reorder: u32,
 }
 
+/// Video stream configuration carried in the sample entry (`avcC` or `av1C`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum VideoConfig {
+    Avc(AvcConfig),
+    Av1(crate::av1::Av1Config),
+}
+
+impl VideoConfig {
+    pub(crate) fn codec(&self) -> crate::VideoCodec {
+        match self {
+            Self::Avc(_) => crate::VideoCodec::H264,
+            Self::Av1(_) => crate::VideoCodec::Av1,
+        }
+    }
+}
+
 /// H.264 parameter sets, from the first keyframe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AvcConfig {
@@ -133,7 +149,7 @@ pub(crate) struct Muxer {
     /// Bytes written so far (the file offset of the next write).
     pos: u64,
     spec: Spec,
-    avc: AvcConfig,
+    video: VideoConfig,
     tracks: Vec<Track>,
     mode: Mode,
     /// The newest video frame, held until the next one gives its duration.
@@ -145,7 +161,7 @@ pub(crate) struct Muxer {
 }
 
 impl Muxer {
-    pub(crate) fn create(path: &Path, spec: &Spec, avc: AvcConfig, fragmented: bool) -> Result<Self> {
+    pub(crate) fn create(path: &Path, spec: &Spec, video: VideoConfig, fragmented: bool) -> Result<Self> {
         let file = File::create(path).with_context(|| format!("can't create {}", path.display()))?;
         let video_ts = video_timescale(spec.fps);
         let mut tracks = vec![Track::new(1, true, video_ts, "Video".into())];
@@ -161,7 +177,7 @@ impl Muxer {
             file: BufWriter::with_capacity(1 << 20, file),
             pos: 0,
             spec: spec.clone(),
-            avc,
+            video,
             audio_next: vec![None; spec.audio_titles.len()],
             tracks,
             mode,
@@ -399,7 +415,19 @@ impl Muxer {
 
     fn ftyp(&self) -> Vec<u8> {
         let mut b = Vec::new();
-        if self.spec.mov {
+        if self.video.codec() == crate::VideoCodec::Av1 {
+            b.extend_from_slice(b"isom");
+            b.put_u32(0x200);
+            if matches!(self.mode, Mode::Fragmented { .. }) {
+                for brand in [b"isom", b"iso2", b"iso6", b"av01", b"mp41"] {
+                    b.extend_from_slice(brand);
+                }
+            } else {
+                for brand in [b"isom", b"iso2", b"av01", b"mp41"] {
+                    b.extend_from_slice(brand);
+                }
+            }
+        } else if self.spec.mov {
             b.extend_from_slice(b"qt  ");
             b.put_u32(0x200);
             b.extend_from_slice(b"qt  ");
@@ -530,7 +558,7 @@ impl Muxer {
     fn stbl(&self, t: &Track) -> Vec<u8> {
         let mut stsd = Vec::new();
         stsd.put_u32(1);
-        stsd.extend(if t.video { self.avc1() } else { self.mp4a() });
+        stsd.extend(if t.video { self.visual_entry() } else { self.mp4a() });
         let mut stbl = full_box(b"stsd", 0, 0, &stsd);
 
         // Run-length sample durations.
@@ -608,7 +636,7 @@ impl Muxer {
         make_box(b"stbl", &stbl)
     }
 
-    fn avc1(&self) -> Vec<u8> {
+    fn visual_entry(&self) -> Vec<u8> {
         let mut b = vec![0u8; 6];
         b.put_u16(1); // data reference
         b.extend_from_slice(&[0; 16]);
@@ -622,7 +650,16 @@ impl Muxer {
         b.put_u16(0x18);
         b.put_u16(0xFFFF);
 
-        b.extend(make_box(b"avcC", &self.avc.record()));
+        let outer = match &self.video {
+            VideoConfig::Avc(c) => {
+                b.extend(make_box(b"avcC", &c.record()));
+                b"avc1"
+            }
+            VideoConfig::Av1(c) => {
+                b.extend(make_box(b"av1C", c.record()));
+                b"av01"
+            }
+        };
         // BT.709, limited range — what the encoder is given.
         let mut colr = b"nclx".to_vec();
         colr.put_u16(1);
@@ -634,7 +671,7 @@ impl Muxer {
         pasp.put_u32(1);
         pasp.put_u32(1);
         b.extend(make_box(b"pasp", &pasp));
-        make_box(b"avc1", &b)
+        make_box(outer, &b)
     }
 
     fn mp4a(&self) -> Vec<u8> {
@@ -890,8 +927,8 @@ mod tests {
         }
     }
 
-    fn avc() -> AvcConfig {
-        AvcConfig { sps: vec![0x67, 100, 0, 40, 1, 2], pps: vec![0x68, 3, 4] }
+    fn avc() -> VideoConfig {
+        VideoConfig::Avc(AvcConfig { sps: vec![0x67, 100, 0, 40, 1, 2], pps: vec![0x68, 3, 4] })
     }
 
     /// Top-level boxes as (type, offset, size).
@@ -1109,5 +1146,44 @@ mod tests {
         let p = annexb_to_avcc(&[0, 0, 1, 0x41, 9, 9, 0, 0, 1, 0x41, 8]);
         assert!(!p.idr && p.config.is_none());
         assert_eq!(p.data, [0, 0, 0, 3, 0x41, 9, 9, 0, 0, 0, 2, 0x41, 8]);
+    }
+
+    #[test]
+    fn av1_plain_and_fragmented_mux_and_read() {
+        // Minimal Main 8-bit 4:2:0 1080p BT.709 sequence header OBU.
+        let seq_obu = vec![
+            0x0A, 0x0C, 0x00, 0x00, 0x00, 0x42, 0xAB, 0xBF, 0xC3, 0x77, 0x6B, 0x04, 0x04, 0x04,
+        ];
+        let mut av1c = vec![0x81, 0x08, 0x0C, 0x00];
+        av1c.extend_from_slice(&seq_obu);
+        let cfg = VideoConfig::Av1(crate::av1::Av1Config::from_record(av1c.clone()).unwrap());
+        for fragmented in [false, true] {
+            let path = std::env::temp_dir().join(format!("hc-mux-av1-{fragmented}-{}.mp4", std::process::id()));
+            let mut m = Muxer::create(&path, &Spec { mov: true, ..spec(true) }, cfg.clone(), fragmented).unwrap();
+            for n in 0..12 {
+                let key = n % 6 == 0;
+                let sample = if key { vec![0x32, 0x02, 0x00, 0x01] } else { vec![0x32, 0x02, 0x20, n as u8] };
+                let t = n as f64 / 60.0;
+                m.video(Arc::from(sample), t, key).unwrap();
+                m.audio(0, Arc::from(vec![0xA0; 16]), (n * 800) as i64).unwrap();
+            }
+            m.finish().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let ftyp = &bytes[..32.min(bytes.len())];
+            let ftyp_str = String::from_utf8_lossy(ftyp);
+            assert!(ftyp_str.contains("av01"), "av01 brand in ftyp");
+            assert!(!ftyp_str.contains("qt  "), "mov disabled for AV1");
+            if !fragmented {
+                let idx = crate::mp4read::Index::read(&path).unwrap();
+                assert_eq!(idx.samples.len(), 12);
+                assert_eq!(idx.keyframes(), vec![0, 6]);
+                assert_eq!(idx.matrix, Some(1));
+                match &idx.codec {
+                    crate::mp4read::TrackCodec::Av1 { av1c: got } => assert_eq!(got, &av1c),
+                    _ => panic!("expected TrackCodec::Av1"),
+                }
+            }
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

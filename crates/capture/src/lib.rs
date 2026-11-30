@@ -14,6 +14,7 @@ mod aac;
 pub mod audio;
 #[cfg(target_os = "macos")]
 mod avwriter;
+pub mod av1;
 pub mod colours;
 pub mod h264;
 pub mod mixer;
@@ -115,10 +116,93 @@ impl Recorder for Unsupported {
     }
 }
 
-/// The largest side the H.264 hardware encoders take: VideoToolbox refuses
-/// anything wider or taller than 4096 (error -12903; measured with
-/// `examples/vt_limits`), as do NVENC, AMF, Quick Sync and VA-API for H.264.
+/// The graphics card's encoder for H.264 refuses anything wider or taller
+/// than 4096 (error -12903; measured with `examples/vt_limits`), as do NVENC,
+/// AMF, Quick Sync and VA-API for H.264.
 pub const MAX_SIDE: u32 = 4096;
+
+/// The video codec used for capture and replay clips. Live streaming (`Mode::Stream`)
+/// always encodes H.264 independently because RTMP/FLV does not support AV1 across
+/// mainstream targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Av1 => "AV1",
+        }
+    }
+}
+
+/// Which kind of encoder to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncoderMode {
+    /// Try hardware first; fall back to software if hardware fails or isn't present.
+    #[default]
+    Auto,
+    /// Require hardware; fail cleanly instead of silently dropping to software.
+    HardwareOnly,
+    /// Force software encoder.
+    Software,
+}
+
+/// Hardware and software AV1 encoding availability on this machine, probed without
+/// opening a full capture session (cached on first call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Av1Support {
+    /// A hardware AV1 encoder exists (MFT on Windows; NVENC/VA-API on Linux).
+    pub hardware: bool,
+    /// A software AV1 encoder exists (`ffmpeg` with `libsvtav1`).
+    pub software: bool,
+}
+
+impl Av1Support {
+    pub fn any(self) -> bool {
+        self.hardware || self.software
+    }
+}
+
+/// Probe hardware and software AV1 encoding availability on this machine.
+pub fn av1_support() -> Av1Support {
+    #[cfg(target_os = "windows")]
+    {
+        win::av1_support()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::av1_support()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Av1Support::default()
+    }
+}
+
+/// Whether in-process AV1 decoding is available on this platform/machine.
+pub fn av1_decode_available() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win::av1_decode_available()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::av1_decode_available()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac::av1_decode_available()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
 
 /// The recording's size for a source `w`×`h`: its short side downscaled to
 /// `short_side` if that's smaller (1080 makes a 16:9 picture 1920×1080 and
@@ -1570,9 +1654,10 @@ pub struct EncodeSettings {
     pub video_bitrate_kbps: u32,
     /// The size to record at.
     pub size: VideoSize,
-    /// Use a hardware encoder (VideoToolbox, or the GPU's Media Foundation
-    /// encoder on Windows) vs. software.
-    pub use_hardware: bool,
+    /// Video codec to encode recordings and replay clips with.
+    pub codec: VideoCodec,
+    /// Whether to use hardware, require hardware, or force software encoding.
+    pub encoder: EncoderMode,
     pub replay_seconds: u32,
     /// What the video shows.
     pub video: VideoSource,

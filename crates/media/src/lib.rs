@@ -95,6 +95,16 @@ pub fn tool(name: &str) -> Command {
     cmd
 }
 
+/// Video codec of a probed clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Av1,
+    Other,
+}
+
 /// Probed facts about a clip.
 #[derive(Debug, Clone)]
 pub struct ClipInfo {
@@ -102,6 +112,7 @@ pub struct ClipInfo {
     pub fps: f64,
     pub width: u32,
     pub height: u32,
+    pub codec: VideoCodec,
     /// The video's bitrate, when the file says.
     pub video_kbps: Option<u32>,
     pub audio: Vec<AudioStream>,
@@ -192,6 +203,7 @@ fn probe_mp4(source: &Path) -> Result<ClipInfo> {
         fps: if video.samples > 0 && video.seconds > 0.0 { video.samples as f64 / video.seconds } else { 60.0 },
         width: video.width,
         height: video.height,
+        codec: video.codec,
         video_kbps: (video.seconds > 0.0).then(|| (video.bytes as f64 * 8.0 / video.seconds / 1000.0) as u32).filter(|&k| k > 0),
         audio,
         id: tag.id,
@@ -205,7 +217,7 @@ fn probe_mp4(source: &Path) -> Result<ClipInfo> {
 fn probe_ffprobe(source: &Path) -> Result<ClipInfo> {
     let out = ffprobe()
         .args(["-v", "error", "-show_entries"])
-        .arg("format=duration:format_tags=comment:stream=index,codec_type,width,height,avg_frame_rate,r_frame_rate,bit_rate,color_space:stream_tags=title,handler_name,name")
+        .arg("format=duration:format_tags=comment:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,bit_rate,color_space:stream_tags=title,handler_name,name")
         .args(["-of", "json"])
         .arg(source)
         .stdin(Stdio::null())
@@ -235,6 +247,7 @@ fn probe_ffprobe(source: &Path) -> Result<ClipInfo> {
     #[derive(Deserialize)]
     struct Stream {
         codec_type: String,
+        codec_name: Option<String>,
         width: Option<u32>,
         height: Option<u32>,
         avg_frame_rate: Option<String>,
@@ -287,6 +300,11 @@ fn probe_ffprobe(source: &Path) -> Result<ClipInfo> {
         fps,
         width: video.width.unwrap_or(0),
         height: video.height.unwrap_or(0),
+        codec: match video.codec_name.as_deref() {
+            Some("h264") => VideoCodec::H264,
+            Some("av1") => VideoCodec::Av1,
+            _ => VideoCodec::Other,
+        },
         video_kbps: video.bit_rate.as_deref().and_then(|b| b.parse::<u64>().ok()).map(|b| (b / 1000) as u32).filter(|&k| k > 0),
         audio,
         id: tag.id,
@@ -544,11 +562,22 @@ pub fn join_fades(parts: &[(f64, f64)]) -> Vec<f64> {
     parts.windows(2).map(|w| JOIN_FADE.min((w[0].1 - w[0].0) / 2.0).min((w[1].1 - w[1].0) / 2.0)).collect()
 }
 
+/// Video codec requested for an export (`None` = keep the clip's codec).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputCodec {
+    H264,
+    Av1,
+}
+
 /// How a saved clip is made, when not just like the recording: smaller
 /// (resolution, frame rate, bitrate or a size to fit under) and with fewer
 /// audio tracks. The default changes nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Output {
+    /// Video codec to write (`None` preserves AV1 for AV1 clips, else H.264).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<OutputCodec>,
     /// Height in pixels (the width follows the shape); only below the source's.
     #[serde(default)]
     pub height: Option<u32>,
@@ -673,11 +702,13 @@ pub fn rate_cost(fps: f64) -> f64 {
 /// 1080p60 looked better at 900p below about 0.075, an osu! one only below
 /// about 0.025 (0.015 at 720p). Between them, either loses at most about 2
 /// VMAF points to the better picture.
-const LEAST_BPP: f64 = 0.05;
+const LEAST_BPP_H264: f64 = 0.05;
+const LEAST_BPP_AV1: f64 = 0.032;
 
-/// Whether `kbps` carries a `w`×`h` picture at `fps` ([`LEAST_BPP`]).
-fn carries(kbps: f64, (w, h): (u32, u32), fps: f64) -> bool {
-    kbps * 1000.0 >= LEAST_BPP * w as f64 * h as f64 * 60.0 * rate_cost(fps)
+/// Whether `kbps` carries a `w`×`h` picture at `fps`.
+fn carries(kbps: f64, (w, h): (u32, u32), fps: f64, codec: VideoCodec) -> bool {
+    let bpp = if codec == VideoCodec::Av1 { LEAST_BPP_AV1 } else { LEAST_BPP_H264 };
+    kbps * 1000.0 >= bpp * w as f64 * h as f64 * 60.0 * rate_cost(fps)
 }
 
 /// The picture heights a size to fit under steps down through, biggest
@@ -685,6 +716,15 @@ fn carries(kbps: f64, (w, h): (u32, u32), fps: f64) -> bool {
 const FIT_HEIGHTS: [u32; 7] = [2160, 1440, 1080, 720, 540, 480, 360];
 
 impl Output {
+    /// The concrete video codec an export produces for `info`.
+    pub fn resolved_codec(&self, info: &ClipInfo) -> VideoCodec {
+        match self.codec {
+            Some(OutputCodec::H264) => VideoCodec::H264,
+            Some(OutputCodec::Av1) => VideoCodec::Av1,
+            None => if info.codec == VideoCodec::Av1 { VideoCodec::Av1 } else { VideoCodec::H264 },
+        }
+    }
+
     /// The settings that actually change something for `info` (a height or
     /// rate at or above the source's is the source's, a crop of the whole
     /// picture none).
@@ -694,6 +734,7 @@ impl Output {
         // under then doesn't lower either.
         let keep_height = self.height.is_some_and(|h| h >= ph);
         let mut e = Self {
+            codec: self.codec,
             height: self.height.filter(|&h| h < ph),
             fps: self.fps.filter(|&f| (f as f64) < info.fps - 0.5),
             video_kbps: self.video_kbps.filter(|&k| info.video_kbps.is_none_or(|src| k < src)),
@@ -712,15 +753,6 @@ impl Output {
         e
     }
 
-    /// With a size to fit under and the resolution left to it (neither
-    /// chosen nor kept as the source's, `keep_height`): the biggest picture
-    /// the bitrate [`carries`] at the rate it comes out at. A starved
-    /// picture looks worse than a smaller one, and an encoder can't make a
-    /// big picture small enough anyway: a minute of 3600×2338 asked for
-    /// 10 MB came out at 14. The frame rate is never lowered to fit: it's
-    /// the clip's own unless a lower one is chosen, and the picture gives
-    /// way instead (a clip recorded at 240 fps to show 240 frames a second
-    /// still does).
     fn fit_picture(&mut self, info: &ClipInfo, keep_height: bool) {
         let Some(mb) = self.max_mb else { return };
         if self.height.is_some() || keep_height {
@@ -732,16 +764,18 @@ impl Output {
         let (pw, ph) = self.picture(info);
         let fps = self.fps.map_or(info.fps, f64::from);
         let size = |h: u32| ((pw as f64 * h as f64 / ph.max(1) as f64).round() as u32, h);
+        let out_codec = self.resolved_codec(info);
         // The picture as it is, else the biggest height below it that's
         // carried; nothing is: the smallest.
-        let h = std::iter::once(ph).chain(FIT_HEIGHTS.into_iter().filter(|&h| h < ph)).find(|&h| carries(kbps, size(h), fps)).unwrap_or(FIT_HEIGHTS[FIT_HEIGHTS.len() - 1]);
+        let h = std::iter::once(ph).chain(FIT_HEIGHTS.into_iter().filter(|&h| h < ph)).find(|&h| carries(kbps, size(h), fps, out_codec)).unwrap_or(FIT_HEIGHTS[FIT_HEIGHTS.len() - 1]);
         self.height = Some(h).filter(|&h| h < ph);
     }
 
     /// Whether the video must be re-encoded whole (else it can be copied).
     pub fn changes_video(&self, info: &ClipInfo) -> bool {
         let e = self.effective(info);
-        e.height.is_some() || e.fps.is_some() || e.video_kbps.is_some() || e.max_mb.is_some() || e.crop.is_some()
+        let codec_changed = info.codec != VideoCodec::Other && self.resolved_codec(info) != info.codec;
+        codec_changed || e.height.is_some() || e.fps.is_some() || e.video_kbps.is_some() || e.max_mb.is_some() || e.crop.is_some()
     }
 
     /// The picture before it's scaled: the crop's, else the recording's.
@@ -1290,15 +1324,16 @@ fn plan(source: &Path, info: &ClipInfo, edit: &Edit) -> Vec<Piece> {
     if edit.output.changes_video(info) {
         return kept.into_iter().map(|(a, b)| Piece::Encode(a, b)).collect();
     }
+    let allow_smart_copy = info.codec == VideoCodec::H264 && edit.output.resolved_codec(info) == VideoCodec::H264;
     let fd = info.frame_duration();
-    let keys = keyframes(source, &kept).unwrap_or_default();
+    let keys = if allow_smart_copy { keyframes(source, &kept).unwrap_or_default() } else { Vec::new() };
     let h264 = std::sync::OnceLock::new();
     let mut pieces = Vec::new();
     for (a, b) in kept {
         // Keyframes inside the part, with a frame of margin from its ends.
         let inside: Vec<f64> = keys.iter().copied().filter(|&k| k >= a - fd / 2.0 && k <= b - fd).collect();
         match (inside.first(), inside.last()) {
-            (Some(&k1), Some(&k2)) if k2 - k1 >= 1.0 && *h264.get_or_init(|| is_h264(source)) => {
+            (Some(&k1), Some(&k2)) if allow_smart_copy && k2 - k1 >= 1.0 && *h264.get_or_init(|| is_h264(source)) => {
                 if k1 - a > 1e-3 {
                     pieces.push(Piece::Encode(a, k1));
                 }
@@ -1460,10 +1495,11 @@ fn render_video(source: &Path, info: &ClipInfo, edit: &Edit, pieces: &[Piece], w
     // clip only made quieter has its frames after the last keyframe encoded
     // again. A new size, rate or bitrate, a file to watch, is the encoder's
     // to make as it does best.
+    let out_codec = edit.output.resolved_codec(info);
     let in_order: &[&str] = if edit.output.changes_video(info) { &[] } else { &["-bf", "0"] };
-    let encoder = video_encoder();
+    let encoder = video_encoder(out_codec);
     // VA-API encodes from GPU memory: the frames go up last.
-    if encoder == "h264_vaapi" {
+    if encoder.ends_with("_vaapi") {
         filters.push("format=nv12,hwupload".to_owned());
     }
     // Each part from its own reading of the source, joined before the
@@ -1486,12 +1522,24 @@ fn render_video(source: &Path, info: &ClipInfo, edit: &Edit, pieces: &[Piece], w
             let graph = std::iter::once(format!("{inputs}concat=n={}:v=1:a=0", parts.len())).chain(filters.iter().cloned()).collect::<Vec<_>>().join(",");
             cmd.args(["-filter_complex", &graph]);
         }
-        cmd.args(["-an", "-c:v", encoder, "-b:v", &format!("{kbps}k")])
-            .args(&cap)
-            // Same profile as our recordings so the segments can be joined.
-            .args(["-profile:v", "high"])
-            .args(in_order)
-            .args(if encoder == "h264_vaapi" { &[][..] } else { &["-pix_fmt", "yuv420p"][..] })
+        cmd.args(["-an", "-c:v", encoder, "-b:v", &format!("{kbps}k")]).args(&cap);
+        match out_codec {
+            VideoCodec::Av1 => {
+                if encoder == "libsvtav1" {
+                    cmd.args(["-preset", "6"]);
+                    if !edit.output.changes_video(info) {
+                        cmd.args(["-svtav1-params", "pred-struct=1:rc=2"]);
+                    }
+                } else {
+                    cmd.args(in_order);
+                }
+            }
+            _ => {
+                // Same profile as our recordings so the segments can be joined.
+                cmd.args(["-profile:v", "high"]).args(in_order);
+            }
+        }
+        cmd.args(if encoder.ends_with("_vaapi") { &[][..] } else { &["-pix_fmt", "yuv420p"][..] })
             .args(["-video_track_timescale", &timescale])
             .arg(dest);
         run_progress(&mut cmd, parts.iter().map(|(a, b)| b - a).sum(), progress)
@@ -1521,6 +1569,7 @@ fn render_video(source: &Path, info: &ClipInfo, edit: &Edit, pieces: &[Piece], w
                     };
                     (b, shape)
                 }),
+                codec: if out_codec == VideoCodec::Av1 { capture::VideoCodec::Av1 } else { capture::VideoCodec::H264 },
                 kbps: kbps as u32,
                 fit: output.max_mb.is_some(),
             };
@@ -1752,9 +1801,20 @@ fn is_h264(source: &Path) -> bool {
 /// else Media Foundation on Windows, or on Linux the GPU's (NVENC, VA-API)
 /// or OpenH264 — whichever really works (an ffmpeg lists NVENC without an
 /// NVIDIA card).
-fn video_encoder() -> &'static str {
-    static CHOSEN: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    CHOSEN.get_or_init(|| {
+fn video_encoder(codec: VideoCodec) -> &'static str {
+    if codec == VideoCodec::Av1 {
+        static AV1: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        return AV1.get_or_init(|| {
+            let listed = ffmpeg_list("-encoders");
+            let has = |name: &str| listed.split_whitespace().any(|w| w == name);
+            if let Some(e) = ["av1_nvenc", "av1_amf", "av1_qsv", "av1_vaapi", "libsvtav1"].into_iter().find(|e| has(e) && encodes(e)) {
+                return e;
+            }
+            "libsvtav1"
+        });
+    }
+    static H264: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    H264.get_or_init(|| {
         if cfg!(target_os = "macos") {
             return "h264_videotoolbox";
         }
@@ -1787,7 +1847,7 @@ fn ffmpeg_list(what: &str) -> String {
 
 /// Where VA-API encodes: the first GPU render node.
 fn vaapi_device(encoder: &str) -> Vec<String> {
-    if encoder != "h264_vaapi" {
+    if !encoder.ends_with("_vaapi") {
         return Vec::new();
     }
     let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")
@@ -1801,7 +1861,7 @@ fn vaapi_device(encoder: &str) -> Vec<String> {
 /// Whether `encoder` can really encode a few frames here.
 fn encodes(encoder: &str) -> bool {
     let mut filters = "format=yuv420p".to_owned();
-    if encoder == "h264_vaapi" {
+    if encoder.ends_with("_vaapi") {
         filters = "format=nv12,hwupload".to_owned();
     }
     ffmpeg()
@@ -1834,7 +1894,7 @@ pub fn problem() -> Option<String> {
     let usable = decodes
         && ffmpeg()
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:r=30", "-frames:v", "2"])
-            .args(["-c:v", video_encoder(), "-f", "h264", "-"])
+            .args(["-c:v", video_encoder(VideoCodec::H264), "-f", "h264", "-"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -1925,7 +1985,7 @@ mod tests {
         discord_tracks(&mut audio);
         let names: Vec<String> = audio.iter().map(AudioStream::label).collect();
         assert_eq!(names, ["Mix", "Voice 1", "Voice 2", "Game"]);
-        let info = ClipInfo { duration: 1.0, fps: 30.0, width: 2, height: 2, video_kbps: None, audio, id: None, bt601: false };
+        let info = ClipInfo { duration: 1.0, fps: 30.0, width: 2, height: 2, codec: VideoCodec::H264, video_kbps: None, audio, id: None, bt601: false };
         let parts: Vec<String> = info.source_tracks().iter().map(|a| a.label()).collect();
         assert_eq!(parts, ["Voice 1", "Voice 2", "Game"], "the editor offers the parts, not the mix");
         // A newer clip: the game alone.
@@ -2054,7 +2114,7 @@ mod tests {
     }
 
     fn info() -> ClipInfo {
-        ClipInfo { duration: 60.0, fps: 60.0, width: 3600, height: 2338, video_kbps: Some(20_000), audio: Vec::new(), id: None, bt601: false }
+        ClipInfo { duration: 60.0, fps: 60.0, width: 3600, height: 2338, codec: VideoCodec::H264, video_kbps: Some(20_000), audio: Vec::new(), id: None, bt601: false }
     }
 
     #[test]
@@ -2087,7 +2147,7 @@ mod tests {
     /// Mbit/s, with its sound.
     fn recording(secs: f64, fps: f64) -> ClipInfo {
         let sound = AudioStream { index: 0, title: None, in_mix: true };
-        ClipInfo { duration: secs, fps, width: 1920, height: 1080, video_kbps: Some(40_000), audio: vec![sound], id: None, bt601: false }
+        ClipInfo { duration: secs, fps, width: 1920, height: 1080, codec: VideoCodec::H264, video_kbps: Some(40_000), audio: vec![sound], id: None, bt601: false }
     }
 
     /// What `output` makes of `info`: its height, frame rate, video bitrate
@@ -2121,7 +2181,7 @@ mod tests {
         assert_eq!((h, fps), (720, 60.0));
         // A faster rate than 60 is kept too: 1440p144 for half a minute
         // fits whole (it was 60 fps).
-        let info = ClipInfo { duration: 30.0, fps: 144.0, width: 2560, height: 1440, video_kbps: Some(60_000), audio: Vec::new(), id: None, bt601: false };
+        let info = ClipInfo { duration: 30.0, fps: 144.0, width: 2560, height: 1440, codec: VideoCodec::H264, video_kbps: Some(60_000), audio: Vec::new(), id: None, bt601: false };
         let fit = Output { max_mb: Some(100), ..Default::default() };
         assert_eq!((fit.size(&info).1, fit.frame_rate(&info)), (1440, 144.0));
         // Its own size, chosen, is kept, and so is the rate.
@@ -2152,7 +2212,7 @@ mod tests {
         // The line counts the frame rate: a bitrate that starves 1080p240
         // carries 1080p60, but 240 fps takes far less than 4 times 60's.
         let starved = 9_000.0;
-        assert!(!carries(starved, (1920, 1080), 240.0) && carries(starved, (1920, 1080), 60.0));
+        assert!(!carries(starved, (1920, 1080), 240.0, VideoCodec::H264) && carries(starved, (1920, 1080), 60.0, VideoCodec::H264));
         assert!((rate_cost(240.0) / rate_cost(60.0) - 1.74).abs() < 0.01, "{}", rate_cost(240.0));
         assert!((rate_cost(60.0) / rate_cost(30.0) - 1.32).abs() < 0.01, "{}", rate_cost(30.0));
     }
@@ -2177,7 +2237,7 @@ mod tests {
     /// its picture needs, not as big as the size.
     #[test]
     fn a_size_is_a_ceiling() {
-        let info = ClipInfo { duration: 10.0, fps: 60.0, width: 1920, height: 1080, video_kbps: Some(15_000), audio: Vec::new(), id: None, bt601: false };
+        let info = ClipInfo { duration: 10.0, fps: 60.0, width: 1920, height: 1080, codec: VideoCodec::H264, video_kbps: Some(15_000), audio: Vec::new(), id: None, bt601: false };
         let edit = |output| Edit { start: 0.0, end: 10.0, cuts: Vec::new(), tracks: Vec::new(), output };
         let o = Output { height: Some(720), max_mb: Some(100), ..Default::default() };
         let k = o.video_kbps_for(&info, &edit(o)).unwrap();

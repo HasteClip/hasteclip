@@ -27,24 +27,58 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::mem::ManuallyDrop;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::Interface;
 
-use crate::mp4read::Index;
+use crate::mp4read::{Index, TrackCodec};
 
 /// Media Foundation's time unit: 100 ns.
 const UNITS: i64 = 10_000_000;
+
+/// Whether at least one D3D11-aware AV1 Media Foundation decoder is registered
+/// on this machine (e.g. Microsoft's AV1 Video Extension).
+pub(crate) fn av1_decode_available() -> bool {
+    static AVAIL: OnceLock<bool> = OnceLock::new();
+    *AVAIL.get_or_init(|| {
+        super::system::com_init();
+        if super::system::mf_startup().is_err() {
+            return false;
+        }
+        unsafe {
+            let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_AV1 };
+            let mut list = std::ptr::null_mut();
+            let mut count = 0u32;
+            let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+            if MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None, &mut list, &mut count).is_err() {
+                return false;
+            }
+            let found = super::encode::take_activates(list, count);
+            found.into_iter().any(|act| {
+                act.ActivateObject::<IMFTransform>()
+                    .ok()
+                    .and_then(|mft| mft.GetAttributes().ok())
+                    .is_some_and(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0)
+            })
+        }
+    })
+}
+
 /// The decoder itself, owned by the thread of a [`Stream`].
 struct Inner {
     mft: IMFTransform,
+    events: Option<IMFMediaEventGenerator>,
+    need_input: usize,
+    have_output: usize,
     index: Index,
     file: File,
     /// The next sample (decode order) to hand the decoder.
     next: usize,
     /// Told the decoder there's no more input (at the end of the file).
     drained: bool,
+    drain_complete: bool,
     /// Sample (decode order) of each keyframe, ascending.
     keys: Vec<usize>,
     /// A frame's length in 100 ns, for sample durations.
@@ -70,40 +104,36 @@ impl Inner {
             bail!("no video frames");
         }
         let reordered = index.samples.windows(2).any(|w| w[1].pts < w[0].pts);
+        let subtype = match &index.codec {
+            TrackCodec::H264 { .. } => MFVideoFormat_H264,
+            TrackCodec::Av1 { .. } => MFVideoFormat_AV1,
+        };
+        let label = match &index.codec {
+            TrackCodec::H264 { .. } => "H.264",
+            TrackCodec::Av1 { .. } => "AV1",
+        };
         unsafe {
-            let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+            let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
             let mut list = std::ptr::null_mut();
             let mut count = 0u32;
-            let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+            let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
             MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None, &mut list, &mut count)?;
-            let found = super::h264::take_activates(list, count);
-            let mft: IMFTransform = found.first().context("no H.264 decoder")?.ActivateObject()?;
-            let attrs = mft.GetAttributes()?;
-            if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
-                bail!("the H.264 decoder can't use the graphics card");
+            let found = super::encode::take_activates(list, count);
+            if found.is_empty() {
+                bail!("no {label} decoder");
             }
-            mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
-            // Best effort: a decoder without the mode decodes as it does.
-            // (It takes the value as a VT_UI4, not a VT_BOOL.)
-            // `HASTECLIP_SCRUB_NORMAL_DECODE=1` keeps the normal mode, to compare.
-            if low_latency && !reordered && std::env::var_os("HASTECLIP_SCRUB_NORMAL_DECODE").is_none_or(|v| v == "0") {
-                let set = mft.cast::<ICodecAPI>().and_then(|api| api.SetValue(&CODECAPI_AVLowLatencyMode, &windows::Win32::System::Variant::VARIANT::from(1u32)));
-                if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() {
-                    match set {
-                        Ok(()) => eprintln!("decoder: low-latency mode"),
-                        Err(e) => eprintln!("decoder: no low-latency mode ({e})"),
+            let mut last_err = anyhow::anyhow!("no {label} decoder works on the graphics card");
+            let mut opened = None;
+            for activate in found {
+                match try_open_decoder(&activate, manager, &index, subtype, low_latency, reordered) {
+                    Ok(pair) => {
+                        opened = Some(pair);
+                        break;
                     }
+                    Err(e) => last_err = e,
                 }
             }
-            let t = MFCreateMediaType()?;
-            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            t.SetUINT64(&MF_MT_FRAME_SIZE, (index.width as u64) << 32 | index.height as u64)?;
-            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            mft.SetInputType(0, &t, 0).context("the decoder rejected the video")?;
-            set_nv12(&mft)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            let (mft, events) = opened.ok_or(last_err)?;
             let keys = index.keyframes();
             if keys.first() != Some(&0) {
                 bail!("the video doesn't start with a keyframe");
@@ -112,7 +142,22 @@ impl Inner {
                 .then(|| (index.samples[1].pts - index.samples[0].pts).abs() * UNITS / index.timescale.max(1) as i64)
                 .filter(|&d| d > 0)
                 .unwrap_or(UNITS / 60);
-            Ok(Self { mft, file: File::open(path)?, index, next: 0, drained: false, keys, frame_units, reordered, block: Vec::new(), block_at: 0 })
+            Ok(Self {
+                mft,
+                events,
+                need_input: 0,
+                have_output: 0,
+                file: File::open(path)?,
+                index,
+                next: 0,
+                drained: false,
+                drain_complete: false,
+                keys,
+                frame_units,
+                reordered,
+                block: Vec::new(),
+                block_at: 0,
+            })
         }
     }
 
@@ -135,7 +180,19 @@ impl Inner {
     /// Start again from the keyframe at or before time `t` (100 ns).
     fn seek(&mut self, t: i64) -> Result<()> {
         unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)? };
-        if self.drained {
+        self.need_input = 0;
+        self.have_output = 0;
+        self.drain_complete = false;
+        if let Some(events) = &self.events {
+            while let Ok(ev) = unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                if let Ok(kind) = unsafe { ev.GetType() }
+                    && MF_EVENT_TYPE(kind as i32) == METransformNeedInput
+                {
+                    self.need_input += 1;
+                }
+            }
+        }
+        if self.drained || self.events.is_some() {
             unsafe { self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)? };
             self.drained = false;
         }
@@ -143,9 +200,69 @@ impl Inner {
         Ok(())
     }
 
+    fn poll_events(&mut self, wait: bool) -> Result<()> {
+        let Some(events) = self.events.clone() else { return Ok(()) };
+        let flag = if wait { MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0) } else { MF_EVENT_FLAG_NO_WAIT };
+        loop {
+            match unsafe { events.GetEvent(flag) } {
+                Ok(ev) => {
+                    let kind = MF_EVENT_TYPE(unsafe { ev.GetType()? } as i32);
+                    if kind == METransformNeedInput {
+                        self.need_input += 1;
+                    } else if kind == METransformHaveOutput {
+                        self.have_output += 1;
+                    } else if kind == METransformDrainComplete {
+                        self.drain_complete = true;
+                    }
+                    if wait {
+                        return Ok(());
+                    }
+                }
+                Err(e) if !wait && e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     /// The next decoded frame in presentation order: (time in 100 ns, sample
     /// holding its texture). `None` at the end.
     fn read(&mut self) -> Result<Option<(i64, IMFSample)>> {
+        if self.events.is_some() {
+            let mut fed = 0;
+            loop {
+                self.poll_events(false)?;
+                if self.have_output > 0 {
+                    self.have_output -= 1;
+                    if let Some(out) = self.output()? {
+                        let t = unsafe { out.GetSampleTime()? };
+                        return Ok(Some((t, out)));
+                    }
+                    continue;
+                }
+                if self.drain_complete {
+                    return Ok(None);
+                }
+                if self.need_input > 0 && self.next < self.index.samples.len() {
+                    if fed > 64 {
+                        bail!("the decoder stopped giving frames back");
+                    }
+                    self.need_input -= 1;
+                    if self.feed(self.next)? {
+                        self.next += 1;
+                        fed += 1;
+                    }
+                    continue;
+                }
+                if self.next >= self.index.samples.len() && !self.drained {
+                    unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)? };
+                    self.drained = true;
+                    continue;
+                }
+                self.poll_events(true)?;
+            }
+        }
+
+        // Synchronous MFT loop:
         // A decoder that takes frames without ever giving one back (out of
         // its own picture buffers): an error, not a hang.
         let mut fed = 0;
@@ -188,19 +305,39 @@ impl Inner {
         }
         let at = (start - self.block_at) as usize;
         let data = &self.block[at..at + s.size as usize];
-        // Start codes in place of the length prefixes, plus 4 bytes per
-        // parameter set on a keyframe: written straight into the decoder's buffer.
-        let extra: usize = if s.key { self.index.sps.iter().chain(&self.index.pps).map(|p| p.len() + 4).sum() } else { 0 };
-        let room = data.len() + extra + 4 * (data.len() / (self.index.nal_length + 1) + 1);
         unsafe {
             let input = MFCreateSample()?;
-            let buffer = MFCreateMemoryBuffer(room as u32)?;
-            let mut ptr = std::ptr::null_mut();
-            buffer.Lock(&mut ptr, None, None)?;
-            let out = std::slice::from_raw_parts_mut(ptr, room);
-            let written = annexb_into(&self.index, data, s.key, out);
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(written as u32)?;
+            let buffer = match &self.index.codec {
+                TrackCodec::H264 { sps, pps, nal_length, .. } => {
+                    let extra: usize = if s.key { sps.iter().chain(pps).map(|p| p.len() + 4).sum() } else { 0 };
+                    let room = data.len() + extra + 4 * (data.len() / (nal_length + 1) + 1);
+                    let buffer = MFCreateMemoryBuffer(room as u32)?;
+                    let mut ptr = std::ptr::null_mut();
+                    buffer.Lock(&mut ptr, None, None)?;
+                    let out = std::slice::from_raw_parts_mut(ptr, room);
+                    let written = annexb_into(sps, pps, *nal_length, data, s.key, out);
+                    buffer.Unlock()?;
+                    buffer.SetCurrentLength(written as u32)?;
+                    buffer
+                }
+                TrackCodec::Av1 { av1c } => {
+                    let prefix = if s.key && !crate::av1::has_sequence_header(data) {
+                        crate::av1::av1c_config_obus(av1c)
+                    } else {
+                        &[]
+                    };
+                    let total = prefix.len() + data.len();
+                    let buffer = MFCreateMemoryBuffer(total as u32)?;
+                    let mut ptr = std::ptr::null_mut();
+                    buffer.Lock(&mut ptr, None, None)?;
+                    let out = std::slice::from_raw_parts_mut(ptr, total);
+                    out[..prefix.len()].copy_from_slice(prefix);
+                    out[prefix.len()..].copy_from_slice(data);
+                    buffer.Unlock()?;
+                    buffer.SetCurrentLength(total as u32)?;
+                    buffer
+                }
+            };
             input.AddBuffer(&buffer)?;
             input.SetSampleTime(self.time_of(i))?;
             input.SetSampleDuration(self.frame_units)?;
@@ -380,7 +517,7 @@ impl Stream {
 
 /// The decoder's input into `out`: NAL units with start codes, the SPS/PPS
 /// first on a keyframe. Returns the bytes written.
-fn annexb_into(index: &Index, avcc: &[u8], key: bool, out: &mut [u8]) -> usize {
+fn annexb_into(sps: &[Vec<u8>], pps: &[Vec<u8>], n: usize, avcc: &[u8], key: bool, out: &mut [u8]) -> usize {
     let mut w = 0;
     let mut put = |bytes: &[u8], w: &mut usize| {
         let end = (*w + bytes.len()).min(out.len());
@@ -388,12 +525,11 @@ fn annexb_into(index: &Index, avcc: &[u8], key: bool, out: &mut [u8]) -> usize {
         *w = end;
     };
     if key {
-        for p in index.sps.iter().chain(&index.pps) {
+        for p in sps.iter().chain(pps) {
             put(&[0, 0, 0, 1], &mut w);
             put(p, &mut w);
         }
     }
-    let n = index.nal_length;
     let mut at = 0;
     while at + n <= avcc.len() {
         let len = avcc[at..at + n].iter().fold(0usize, |a, &b| a << 8 | b as usize);
@@ -404,6 +540,68 @@ fn annexb_into(index: &Index, avcc: &[u8], key: bool, out: &mut [u8]) -> usize {
         at = end;
     }
     w
+}
+
+unsafe fn try_open_decoder(
+    activate: &IMFActivate,
+    manager: &IMFDXGIDeviceManager,
+    index: &Index,
+    subtype: windows::core::GUID,
+    low_latency: bool,
+    reordered: bool,
+) -> Result<(IMFTransform, Option<IMFMediaEventGenerator>)> {
+    unsafe {
+        let mft: IMFTransform = activate.ActivateObject()?;
+        let attrs = mft.GetAttributes()?;
+        if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
+            bail!("the decoder can't use the graphics card");
+        }
+        let is_async = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
+        if is_async {
+            attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+        }
+        mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+        if low_latency && !reordered && std::env::var_os("HASTECLIP_SCRUB_NORMAL_DECODE").is_none_or(|v| v == "0") {
+            let set = mft.cast::<ICodecAPI>().and_then(|api| {
+                api.SetValue(&CODECAPI_AVLowLatencyMode, &windows::Win32::System::Variant::VARIANT::from(1u32))
+            });
+            if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() {
+                match set {
+                    Ok(()) => eprintln!("decoder: low-latency mode"),
+                    Err(e) => eprintln!("decoder: no low-latency mode ({e})"),
+                }
+            }
+        }
+        let make_type = |user_data: Option<&[u8]>| -> windows::core::Result<IMFMediaType> {
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+            t.SetUINT64(&MF_MT_FRAME_SIZE, (index.width as u64) << 32 | index.height as u64)?;
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            if let Some(blob) = user_data {
+                t.SetBlob(&MF_MT_USER_DATA, blob)?;
+            }
+            Ok(t)
+        };
+        let t = make_type(None)?;
+        if let Err(first_err) = mft.SetInputType(0, &t, 0) {
+            if let TrackCodec::Av1 { av1c } = &index.codec {
+                let t2 = make_type(Some(av1c))?;
+                if mft.SetInputType(0, &t2, 0).is_err() {
+                    let obus = crate::av1::av1c_config_obus(av1c);
+                    let t3 = make_type(Some(obus))?;
+                    mft.SetInputType(0, &t3, 0).context("the AV1 decoder rejected the video")?;
+                }
+            } else {
+                return Err(first_err).context("the decoder rejected the video");
+            }
+        }
+        set_nv12(&mft)?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        let events = if is_async { Some(mft.cast::<IMFMediaEventGenerator>()?) } else { None };
+        Ok((mft, events))
+    }
 }
 
 fn set_nv12(mft: &IMFTransform) -> Result<()> {

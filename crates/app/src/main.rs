@@ -114,7 +114,7 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::Color32;
 use handoff::Handoff;
 use service::{CaptureService, Evt};
-use settings::{Encoder, RecordSettings, SourceKind};
+use settings::{RecordSettings, SourceKind, VideoCodec};
 
 /// `HASTECLIP_DEBUG_GPU=1`: print the renderer's (wgpu's) warnings and
 /// errors, which are otherwise silent: a failed draw just leaves the window blank.
@@ -1188,15 +1188,17 @@ impl App {
 
     /// Translate the UI's `RecordSettings` into the backend's `EncodeSettings`.
     fn encode_settings(&self) -> capture::EncodeSettings {
+        let container_ext = if self.settings.codec == VideoCodec::Av1 { "mp4" } else { self.settings.container.ext() };
         capture::EncodeSettings {
             output_dir: self.settings.output_dir.clone(),
-            container_ext: self.settings.container.ext().to_owned(),
+            container_ext: container_ext.to_owned(),
             fps: self.settings.fps,
             blend_samples: self.settings.blend_samples(),
             blend_shape: self.settings.blend_shape.into(),
             video_bitrate_kbps: self.settings.video_bitrate_mbps * 1000,
             size: self.settings.video_size(),
-            use_hardware: self.settings.encoder != Encoder::Software,
+            codec: self.settings.codec.into(),
+            encoder: self.settings.encoder.into(),
             replay_seconds: self.settings.replay_seconds,
             video: self.video_source(),
             away_screen: Some(self.away_screen.clone()),

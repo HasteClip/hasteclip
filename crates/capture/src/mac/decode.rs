@@ -57,6 +57,19 @@ use crate::mp4read::Index;
 /// Bytes read from the file at a time (frames are stored one after another):
 /// one read per few dozen frames, not per frame.
 const BLOCK: usize = 4 << 20;
+
+#[allow(non_upper_case_globals)]
+const kCMVideoCodecType_AV1: objc2_core_media::CMVideoCodecType = 0x6176_3031; // 'av01'
+
+#[link(name = "VideoToolbox", kind = "framework")]
+unsafe extern "C" {
+    fn VTIsHardwareDecodeSupported(codec_type: u32) -> u8;
+}
+
+pub fn av1_decode_available() -> bool {
+    static AVAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAIL.get_or_init(|| unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) != 0 })
+}
 /// Frames queued on the decoder ahead of the one asked for, decoding while
 /// the caller handles it. More made jumps slower (each waits for the queue
 /// to finish first: 14 ms to a keyframe with 2, 42 with 8, 73 with 16) and
@@ -493,8 +506,12 @@ fn even_height(width: u32, source: (u32, u32)) -> u32 {
 /// made RGBA (thumbnails, the filmstrip) are made by it, not by a guess of
 /// VideoToolbox's.
 fn format_description(index: &Index, bt601: bool) -> Result<CFRetained<CMFormatDescription>> {
-    let avcc = objc2_core_foundation::CFData::from_bytes(&index.avcc);
-    let atoms = CFDictionary::<CFString, CFType>::from_slices(&[&*CFString::from_static_str("avcC")], &[avcc.as_ref()]);
+    let (atom_key, atom_bytes, codec_type) = match &index.codec {
+        crate::mp4read::TrackCodec::H264 { avcc, .. } => ("avcC", avcc.as_slice(), kCMVideoCodecType_H264),
+        crate::mp4read::TrackCodec::Av1 { av1c } => ("av1C", av1c.as_slice(), kCMVideoCodecType_AV1),
+    };
+    let atom = objc2_core_foundation::CFData::from_bytes(atom_bytes);
+    let atoms = CFDictionary::<CFString, CFType>::from_slices(&[&*CFString::from_static_str(atom_key)], &[atom.as_ref()]);
     let matrix = if bt601 { unsafe { kCVImageBufferYCbCrMatrix_ITU_R_601_4 } } else { unsafe { kCVImageBufferYCbCrMatrix_ITU_R_709_2 } };
     let keys = [unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms }, unsafe { kCMFormatDescriptionExtension_YCbCrMatrix }];
     let values: [&CFType; 2] = [atoms.as_ref(), matrix.as_ref()];
@@ -503,14 +520,14 @@ fn format_description(index: &Index, bt601: bool) -> Result<CFRetained<CMFormatD
     let status = unsafe {
         CMVideoFormatDescriptionCreate(
             None,
-            kCMVideoCodecType_H264,
+            codec_type,
             index.width as i32,
             index.height as i32,
             Some(extensions.as_opaque()),
             NonNull::from(&mut out),
         )
     };
-    let out = NonNull::new(out as *mut CMFormatDescription).filter(|_| status == 0).context("the video's H.264 setup isn't readable")?;
+    let out = NonNull::new(out as *mut CMFormatDescription).filter(|_| status == 0).context("the video's codec setup isn't readable")?;
     Ok(unsafe { CFRetained::from_raw(out) })
 }
 

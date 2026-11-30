@@ -35,6 +35,7 @@ const WORTH: f64 = 0.85;
 /// (`None`: each clip's own), at this quality.
 #[derive(Clone, Copy, PartialEq)]
 struct Smaller {
+    codec: Option<media::OutputCodec>,
     height: Option<u32>,
     fps: Option<u32>,
     quality: Quality,
@@ -43,7 +44,7 @@ struct Smaller {
 impl Default for Smaller {
     /// 1080p at Smaller: worth it for clips recorded at Settings' defaults.
     fn default() -> Self {
-        Self { height: Some(1080), fps: None, quality: Quality::Level(2) }
+        Self { codec: None, height: Some(1080), fps: None, quality: Quality::Level(2) }
     }
 }
 
@@ -88,6 +89,9 @@ impl Item {
         let mut e = self.edit.clone()?;
         let o = &mut e.output;
         o.max_mb = None;
+        if s.codec.is_some() {
+            o.codec = s.codec;
+        }
         if let Some(h) = s.height {
             o.height = Some(o.height.map_or(h, |x| x.min(h)));
         }
@@ -102,7 +106,8 @@ impl Item {
         let o = self.capped(s)?.output;
         let (w, h) = o.size(&self.info);
         let fps = o.frame_rate(&self.info);
-        Some(LEVELS.map(|(_, share, _)| export_ui::level_kbps(w, h, fps, share)))
+        let codec = o.resolved_codec(&self.info);
+        Some(LEVELS.map(|(_, share, _)| export_ui::level_kbps(w, h, fps, codec, share)))
     }
 
     /// The clip's edit, made to come out `s`, if that's worth it: and about
@@ -306,6 +311,15 @@ impl App {
                 };
                 // Original: each clip as it is, for several; for one, what it is.
                 let original = |what: String| if many { Choice::new("Original").note("each clip's own") } else { Choice::new("Original").shown(format!("Original ({what})")).note(what) };
+                if capture::av1_support().any() {
+                    row(ui, "Codec", &mut |ui| {
+                        let opts = [ui_kit::Seg::from("Keep original"), ui_kit::Seg::from("AV1")];
+                        let chosen = usize::from(s.codec == Some(media::OutputCodec::Av1));
+                        if let Some(i) = ui_kit::segmented_opts(ui, "free_up_codec", &opts, chosen, None, true) {
+                            s.codec = (i == 1).then_some(media::OutputCodec::Av1);
+                        }
+                    });
+                }
                 row(ui, "Resolution, at most", &mut |ui| {
                     if let Some(h) = export_ui::height_choice(ui, "free_up_height", s.height, top_h, s.height.unwrap_or(top_h), (None, original(format!("{top_h}p"))), "any height") {
                         s.height = h;
@@ -639,6 +653,7 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: 60.0,
+            codec: media::VideoCodec::H264,
             video_kbps: Some(mbps * 1000),
             audio: Vec::new(),
             id: None,
@@ -650,7 +665,7 @@ mod tests {
 
     #[test]
     fn smaller_only_when_worth_it() {
-        let s = Smaller { height: None, fps: None, quality: Quality::Level(1) };
+        let s = Smaller { codec: None, height: None, fps: None, quality: Quality::Level(1) };
         // Recorded at Balanced (15 Mbps): Balanced again frees nothing.
         let plan = item(15).plan(None, Some(&s));
         assert!(plan.render.is_none() && plan.then.is_none() && plan.frees == 0);
@@ -663,11 +678,20 @@ mod tests {
 
     #[test]
     fn a_lower_resolution_lowers_the_level() {
-        let s = Smaller { height: Some(720), fps: Some(30), quality: Quality::Level(1) };
+        let s = Smaller { codec: None, height: Some(720), fps: Some(30), quality: Quality::Level(1) };
         let e = item(15).plan(None, Some(&s)).render.unwrap();
         assert_eq!((e.output.height, e.output.fps), (Some(720), Some(30)));
         // Balanced at 720p30 is about 3 Mbps.
         assert_eq!(e.output.video_kbps, Some(3_000));
+    }
+
+    #[test]
+    fn av1_shrink_uses_lower_bitrate() {
+        let s = Smaller { codec: Some(media::OutputCodec::Av1), height: None, fps: None, quality: Quality::Level(1) };
+        let plan = item(15).plan(None, Some(&s));
+        let e = plan.render.unwrap();
+        assert_eq!(e.output.codec, Some(media::OutputCodec::Av1));
+        assert_eq!(e.output.video_kbps, Some(9_000));
     }
 
     #[test]

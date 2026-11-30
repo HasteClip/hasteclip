@@ -554,10 +554,14 @@ fn made_to_upload(clip: &Path, work: &Path, output: &media::Output, progress: &P
     let mb = output.max_mb.unwrap_or(LINK_MAX_MB);
     let info = media::probe(clip).map_err(|e| e.to_string())?;
     let size = std::fs::metadata(clip).map_err(|e| e.to_string())?.len();
+    let needs_h264 = info.codec != media::VideoCodec::H264;
     let mut edit = media::Edit::new(&info);
     edit.output = media::Output { mix_only: true, ..output };
+    if needs_h264 {
+        edit.output.codec = Some(media::OutputCodec::H264);
+    }
     let fits = |bytes: u64| bytes <= u64::from(mb) << 20;
-    if !reshapes(&info, &output) && fits(size) {
+    if !needs_h264 && !reshapes(&info, &output) && fits(size) {
         return Ok(clip.to_path_buf());
     }
     let fps = output.frame_rate(&info);
@@ -2003,12 +2007,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn av1_clip_always_transcodes_to_h264_for_web_links() {
+        let dir = std::env::temp_dir().join(format!("hc-av1-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("ClipAv1.mp4");
+        let made = media::ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=128x128:r=30:d=1", "-f", "lavfi", "-i", "sine=f=440:d=1"])
+            .args(["-map", "0", "-map", "1", "-c:v", "libsvtav1", "-preset", "9", "-c:a", "aac", "-shortest"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        if !made.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let info = media::probe(&clip).unwrap();
+        assert_eq!(info.codec, media::VideoCodec::Av1);
+        let progress = Progress::default();
+        let out = made_to_upload(&clip, &dir, &default_output(), &progress).unwrap();
+        assert_ne!(out, clip, "small AV1 clip must still transcode to H.264 for web links");
+        assert_eq!(media::probe(&out).unwrap().codec, media::VideoCodec::H264);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The dialog says what goes up: the clip itself while it fits, a copy
     /// under the size once it doesn't, never more than a link can be, and
     /// when even a copy can't fit, that it's too long.
     #[test]
     fn the_dialog_says_what_goes_up() {
-        let info = media::ClipInfo { duration: 60.0, fps: 60.0, width: 1920, height: 1080, video_kbps: Some(40_000), audio: Vec::new(), id: None, bt601: false };
+        let info = media::ClipInfo { duration: 60.0, fps: 60.0, width: 1920, height: 1080, codec: media::VideoCodec::H264, video_kbps: Some(40_000), audio: Vec::new(), id: None, bt601: false };
         let mut edit = media::Edit::new(&info);
         edit.output = default_output();
         let form = |bytes: u64, edit: &media::Edit, duration: f64| UploadForm { info: media::ClipInfo { duration, ..info.clone() }, edit: edit.clone(), bytes, open: false };

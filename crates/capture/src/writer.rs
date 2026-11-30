@@ -735,7 +735,7 @@ mod tests {
     fn feed(w: &Writer, frames: std::ops::RangeInclusive<i64>) {
         // x264's 1080p SPS, and a PPS.
         let sps = vec![0x67, 0x64, 0x00, 0x2a, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x01, 0xe0, 0x3c, 0x60, 0xc6, 0x58];
-        let config = crate::mp4mux::AvcConfig { sps, pps: vec![0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0] };
+        let config = crate::mp4mux::VideoConfig::Avc(crate::mp4mux::AvcConfig { sps, pps: vec![0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0] });
         for n in frames {
             let key = n % 60 == 0;
             let frame = crate::mp4file::VideoFrame(Arc::new(crate::mp4file::EncodedFrame { data: Arc::from(vec![0u8, 0, 0, 1, 0x65]), config: key.then(|| config.clone()) }));

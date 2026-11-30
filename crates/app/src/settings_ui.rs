@@ -115,7 +115,7 @@ fn group_matches(name: &str, f: &Filter) -> bool {
         "Clipping" => f.shows(&["clip length", "replay buffer duration", "start clipping when hasteclip opens", "auto start", "memory"]),
         "Video" => f.shows(RESOLUTION_WORDS) || f.shows(SHAPE_WORDS),
         "Motion" => f.shows(FPS_WORDS) || capture::frame_blending() && f.shows(BLEND_WORDS),
-        "File" => f.shows(QUALITY_WORDS) || f.shows(ENCODER_WORDS) || f.shows(FORMAT_WORDS),
+        "File" => f.shows(CODEC_WORDS) || f.shows(QUALITY_WORDS) || f.shows(ENCODER_WORDS) || f.shows(FORMAT_WORDS),
         "Capture" => capture::game_hook_available() && f.shows(GAME_CAPTURE_WORDS) || SCREEN_CAPTURE && f.shows(SCREEN_CAPTURE_WORDS),
         "Streaming" => capture::STREAMING && f.shows(STREAM_WORDS),
         "Clips" => f.shows(&["clips folder", "location", "directory", "folder per game", "name clips after what happened", "game events", "osu", "names", "delete", "trash", "permanently", "output", "titles", "recycle"]),
@@ -477,18 +477,45 @@ impl App {
         self.say_locked(locked_click, lock);
     }
 
-    /// Video's file: how much detail it keeps (and so how big it is), what
+    /// Video's file: codec, how much detail it keeps (and so how big it is), what
     /// encodes it, and its format.
     fn file_group(&mut self, ui: &mut egui::Ui, f: &Filter) {
         let lock = self.lock();
-        let per_min = human_bytes(self.estimated_bytes(60.0));
-        let rec = self.recommended_mbps();
-        let preset = rec.and_then(|r| [("Smaller", round_mbps(r as f64 * 0.5)), ("Balanced", r), ("High", round_mbps(r as f64 * 2.0))].into_iter().position(|(_, m)| m == self.settings.video_bitrate_mbps));
-        let quality_note = format!("{}about {per_min} per minute", if preset.is_some() { "" } else { "Your own bitrate, " });
+        let av1 = capture::av1_support();
         let mut locked_click = false;
         ui_kit::list(ui, "video_file", |l| {
+            if f.shows(CODEC_WORDS) {
+                let effective = if av1.any() { self.settings.codec } else { settings::VideoCodec::H264 };
+                let (note, warn) = codec_note(effective, self.settings.encoder, av1);
+                let row = Row::new("Video codec")
+                    .tip(
+                        "Video codec",
+                        "H.264 plays in every app and browser. AV1 keeps the same detail in smaller files on newer graphics cards (RTX 40-series, RX 7000-series, Intel Arc). Live streams always use H.264.",
+                    )
+                    .note(note)
+                    .warn(warn)
+                    .locked(lock.clone());
+                let (_, c) = l.row(row, |ui| {
+                    let chosen = usize::from(effective == settings::VideoCodec::Av1);
+                    let opts = [Seg::from("H.264"), Seg::from("AV1")];
+                    if let Some(i) = ui_kit::segmented_opts(ui, "video_codec", &opts, chosen, None, ui.is_enabled() && av1.any()) {
+                        let next = if i == 0 { settings::VideoCodec::H264 } else { settings::VideoCodec::Av1 };
+                        if next != self.settings.codec {
+                            let old_rec = self.recommended_mbps();
+                            self.settings.codec = next;
+                            let new_rec = self.recommended_mbps();
+                            self.settings.video_bitrate_mbps = carry_over_preset_mbps(self.settings.video_bitrate_mbps, old_rec, new_rec);
+                        }
+                    }
+                });
+                locked_click |= c;
+            }
             if f.shows(QUALITY_WORDS) {
-                let (_, c) = l.row(Row::new("Quality").tip("Quality", "How much detail each second gets. Fast motion needs more, and files grow with it. Balanced looks good in fast motion at this size and frame rate.").note(quality_note.clone()).locked(lock.clone()), |ui| self.quality_field(ui, rec, preset));
+                let per_min = human_bytes(self.estimated_bytes(60.0));
+                let rec = self.recommended_mbps();
+                let preset = rec.and_then(|r| [("Smaller", round_mbps(r as f64 * 0.5)), ("Balanced", r), ("High", round_mbps(r as f64 * 2.0))].into_iter().position(|(_, m)| m == self.settings.video_bitrate_mbps));
+                let quality_note = format!("{}about {per_min} per minute", if preset.is_some() { "" } else { "Your own bitrate, " });
+                let (_, c) = l.row(Row::new("Quality").tip("Quality", "How much detail each second gets. Fast motion needs more, and files grow with it. Balanced looks good in fast motion at this size and frame rate.").note(quality_note).locked(lock.clone()), |ui| self.quality_field(ui, rec, preset));
                 locked_click |= c;
             }
             if f.shows(ENCODER_WORDS) {
@@ -505,9 +532,17 @@ impl App {
                 locked_click |= c;
             }
             if f.shows(FORMAT_WORDS) {
-                let (_, c) = l.row(Row::new("File format").tip("File format", "MP4 plays everywhere. MOV is for QuickTime and Final Cut.").locked(lock.clone()), |ui| {
-                    let chosen = usize::from(self.settings.container == Container::Mov);
-                    if let Some(i) = ui_kit::segmented_opts(ui, "container", &[Seg::from("MP4"), Seg::from("MOV")], chosen, None, ui.is_enabled()) {
+                let av1_locked = av1.any() && self.settings.codec == settings::VideoCodec::Av1;
+                if av1_locked {
+                    self.settings.container = Container::Mp4;
+                }
+                let mut row = Row::new("File format").tip("File format", "MP4 plays everywhere. MOV is for QuickTime and Final Cut.").locked(lock.clone());
+                if av1_locked {
+                    row = row.note("AV1 recordings are saved as MP4");
+                }
+                let (_, c) = l.row(row, |ui| {
+                    let chosen = if av1_locked { 0 } else { usize::from(self.settings.container == Container::Mov) };
+                    if let Some(i) = ui_kit::segmented_opts(ui, "container", &[Seg::from("MP4"), Seg::from("MOV")], chosen, None, ui.is_enabled() && !av1_locked) {
                         self.settings.container = if i == 0 { Container::Mp4 } else { Container::Mov };
                     }
                 });
@@ -1290,12 +1325,11 @@ impl App {
         capture::frame_size(&self.video_source(), self.settings.video_size())
     }
 
-    /// A bitrate that looks good for the recorded size and frame rate, in
-    /// Mbps (H.264 at about 0.12 bits a pixel each frame, a guess tuned for
-    /// fast game footage), rounded to something readable.
+    /// A bitrate that looks good for the recorded size, frame rate, and codec,
+    /// in Mbps, rounded to something readable.
     fn recommended_mbps(&self) -> Option<u32> {
         let (w, h) = self.recorded_size()?;
-        Some(round_mbps(w as f64 * h as f64 * self.settings.fps as f64 * 0.12 / 1e6))
+        Some(recommended_mbps_for(w, h, self.settings.fps, self.settings.codec))
     }
 
     /// One shortcut: its keys as keycaps (click, then press new ones), and
@@ -1698,6 +1732,8 @@ const RESOLUTION_WORDS: &[&str] = &["resolution", "height", "width", "size", "cu
 const SHAPE_WORDS: &[&str] = &["aspect ratio", "shape", "same as screen", "16:9", "21:9", "9:16", "4:3", "ultrawide", "vertical", "crop", "fill", "fit", "stretched res", "stretch res", "black bars"];
 /// What finds Frame rate in the search.
 const FPS_WORDS: &[&str] = &["frame rate", "fps"];
+/// What finds Video codec in the search.
+const CODEC_WORDS: &[&str] = &["video codec", "codec", "av1", "h.264", "h264", "avc"];
 /// What finds Quality in the search.
 const QUALITY_WORDS: &[&str] = &["quality", "bitrate", "mbps"];
 /// What finds Frame blending in the search.
@@ -1902,6 +1938,41 @@ pub(crate) fn round_mbps(mbps: f64) -> u32 {
     if mbps < 20.0 { (mbps.round() as u32).max(2) } else { ((mbps / 5.0).round() * 5.0) as u32 }
 }
 
+pub(crate) fn recommended_mbps_for(w: u32, h: u32, fps: u32, codec: settings::VideoCodec) -> u32 {
+    let bpp = match codec {
+        settings::VideoCodec::H264 => 0.12,
+        settings::VideoCodec::Av1 => 0.075,
+    };
+    round_mbps(w as f64 * h as f64 * fps as f64 * bpp / 1e6)
+}
+
+fn carry_over_preset_mbps(current: u32, old_rec: Option<u32>, new_rec: Option<u32>) -> u32 {
+    let Some((old, new)) = old_rec.zip(new_rec) else { return current };
+    let presets_for = |r: u32| [round_mbps(r as f64 * 0.5), r, round_mbps(r as f64 * 2.0)];
+    match presets_for(old).iter().position(|&m| m == current) {
+        Some(idx) => presets_for(new)[idx],
+        None => current,
+    }
+}
+
+fn codec_note(codec: settings::VideoCodec, encoder: settings::Encoder, av1: capture::Av1Support) -> (&'static str, bool) {
+    if !av1.any() {
+        if cfg!(target_os = "macos") {
+            return ("Macs don't have a hardware AV1 encoder", false);
+        }
+        return ("No AV1 encoder is available on this computer", false);
+    }
+    match codec {
+        settings::VideoCodec::H264 => ("Plays everywhere", false),
+        settings::VideoCodec::Av1 => match encoder {
+            settings::Encoder::Hardware if !av1.hardware => ("Your graphics card doesn't encode AV1; choose Automatic or Software under Encoder", true),
+            settings::Encoder::Auto if !av1.hardware && av1.software => ("Your graphics card doesn't encode AV1; uses CPU encoding", true),
+            settings::Encoder::Software if !av1.software => ("Software AV1 encoder isn't available; choose Automatic or Hardware", true),
+            _ => ("About 35% smaller files at the same quality", false),
+        },
+    }
+}
+
 #[cfg(test)]
 mod length_tests {
     use super::*;
@@ -1950,12 +2021,25 @@ mod search_tests {
         assert_eq!(found("bitrate"), ["File"]);
         assert_eq!(found("hardware"), ["File"]);
         assert_eq!(found("mp4"), ["File"]);
+        assert_eq!(found("av1"), ["File"]);
+        assert_eq!(found("codec"), ["File"]);
         if capture::frame_blending() {
             assert_eq!(found("motion blur"), ["Motion"]);
         }
         if SCREEN_CAPTURE {
             assert_eq!(found("yellow border"), ["Capture"]);
         }
+    }
+
+    #[test]
+    fn codec_bitrate_scaling_and_carryover() {
+        let h264 = recommended_mbps_for(1920, 1080, 60, settings::VideoCodec::H264);
+        let av1 = recommended_mbps_for(1920, 1080, 60, settings::VideoCodec::Av1);
+        assert_eq!(h264, 15);
+        assert_eq!(av1, 9);
+        assert_eq!(carry_over_preset_mbps(15, Some(h264), Some(av1)), 9);
+        assert_eq!(carry_over_preset_mbps(30, Some(h264), Some(av1)), 18);
+        assert_eq!(carry_over_preset_mbps(42, Some(h264), Some(av1)), 42);
     }
 
     /// Every group is on one pane, and the search finds what moved in with

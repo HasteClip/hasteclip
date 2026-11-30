@@ -28,7 +28,7 @@ use super::gpu::Gpu;
 use super::gpu_frame::{GpuPicture, Nv12Source, Nv12Target};
 use super::screen::{Frame, Order};
 use crate::mp4file::{EncodedFrame, VideoFrame};
-use crate::mp4mux::{AvcConfig, annexb_to_avcc};
+use crate::mp4mux::{AvcConfig, VideoConfig, annexb_to_avcc};
 use crate::writer::{Command as WriterCommand, Media};
 
 /// The pictures' format: NV12.
@@ -1092,7 +1092,7 @@ fn encode_frames(s: &Session, frames: Receiver<(Slot, i64)>, free: Sender<Slot>,
         }
         let key = frame.idr;
         let media = Media::Video {
-            frame: VideoFrame(Arc::new(EncodedFrame { data: Arc::from(frame.data), config: if key { config.clone() } else { None } })),
+            frame: VideoFrame(Arc::new(EncodedFrame { data: Arc::from(frame.data), config: if key { config.clone().map(VideoConfig::Avc) } else { None } })),
             pts: n as f64 / fps as f64,
             key,
         };
@@ -1111,7 +1111,7 @@ mod tests {
         let (mut out, mut frames) = (Vec::new(), Vec::new());
         for command in rx.try_iter() {
             let WriterCommand::Media(Media::Video { frame, pts, key }) = command else { continue };
-            if let Some(c) = &frame.0.config {
+            if let Some(crate::mp4mux::VideoConfig::Avc(c)) = &frame.0.config {
                 for nal in [&c.sps, &c.pps] {
                     out.extend_from_slice(&[0, 0, 0, 1]);
                     out.extend_from_slice(nal);

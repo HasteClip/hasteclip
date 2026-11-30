@@ -24,7 +24,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::EncodeSettings;
 use crate::mixer::RATE;
 use crate::mp4file::{EncodedFrame, VideoFrame};
-use crate::mp4mux::{AvcConfig, annexb_to_avcc};
+use crate::mp4mux::{AvcConfig, VideoConfig, annexb_to_avcc};
 use crate::stream::StreamFrame;
 use crate::writer::{AacPacket, Command as WriterCommand, Media};
 
@@ -51,13 +51,16 @@ pub(crate) fn ffmpeg() -> Command {
 // Picking an H.264 encoder
 // ---------------------------------------------------------------------------
 
-/// An H.264 encoder ffmpeg has, and how to run it.
+/// A video encoder ffmpeg has, and how to run it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     Nvenc,
     Vaapi,
     X264,
     OpenH264,
+    Av1Nvenc,
+    Av1Vaapi,
+    SvtAv1,
 }
 
 impl Codec {
@@ -67,6 +70,9 @@ impl Codec {
             Codec::Vaapi => "h264_vaapi",
             Codec::X264 => "libx264",
             Codec::OpenH264 => "libopenh264",
+            Codec::Av1Nvenc => "av1_nvenc",
+            Codec::Av1Vaapi => "av1_vaapi",
+            Codec::SvtAv1 => "libsvtav1",
         }
     }
 
@@ -77,22 +83,30 @@ impl Codec {
             Codec::Vaapi => "VA-API (GPU)",
             Codec::X264 => "x264 (CPU)",
             Codec::OpenH264 => "OpenH264 (CPU)",
+            Codec::Av1Nvenc => "NVIDIA NVENC (AV1)",
+            Codec::Av1Vaapi => "VA-API (AV1)",
+            Codec::SvtAv1 => "SVT-AV1 (CPU)",
         }
     }
 
     pub fn is_hardware(self) -> bool {
-        matches!(self, Codec::Nvenc | Codec::Vaapi)
+        matches!(self, Codec::Nvenc | Codec::Vaapi | Codec::Av1Nvenc | Codec::Av1Vaapi)
+    }
+
+    fn is_vaapi(self) -> bool {
+        matches!(self, Codec::Vaapi | Codec::Av1Vaapi)
+    }
+
+    fn is_av1(self) -> bool {
+        matches!(self, Codec::Av1Nvenc | Codec::Av1Vaapi | Codec::SvtAv1)
     }
 
     /// ffmpeg's arguments to encode NV12 `input` big from stdin to H.264
-    /// Annex B on stdout, `output` big (made that size here where they
-    /// differ, each pixel the average of what it covers). A stream's
-    /// (`stream`, `crate::stream`): a constant bitrate over a second's
-    /// buffer, as the services ask.
+    /// Annex B or AV1 IVF on stdout, `output` big.
     fn args(self, input: (u32, u32), output: (u32, u32), fps: u32, kbps: u32, gop: u32, stream: bool) -> Vec<String> {
         let mut a: Vec<String> = Vec::new();
         let mut push = |s: &[&str]| a.extend(s.iter().map(|s| s.to_string()));
-        if self == Codec::Vaapi {
+        if self.is_vaapi() {
             let device = render_node().unwrap_or_else(|| "/dev/dri/renderD128".into());
             push(&["-init_hw_device", &format!("vaapi=va:{device}"), "-filter_hw_device", "va"]);
         }
@@ -103,7 +117,7 @@ impl Codec {
         if input != output {
             filters.push(format!("scale={}:{}:flags=area", output.0, output.1));
         }
-        if self == Codec::Vaapi {
+        if self.is_vaapi() {
             filters.push("format=nv12,hwupload".to_owned());
         }
         if !filters.is_empty() {
@@ -114,9 +128,6 @@ impl Codec {
             true => (format!("{kbps}k"), format!("{kbps}k"), format!("{kbps}k")),
             false => (format!("{kbps}k"), format!("{}k", kbps * 3 / 2), format!("{}k", kbps * 2)),
         };
-        // No B-frames, so frames come out in the order they went in: the Nth
-        // packet is the Nth frame. Encoders tuned for low delay, so a clip
-        // saved right after a moment has that moment in it.
         match self {
             Codec::Nvenc => push(&[
                 "-preset", "p4", "-tune", "ll", "-rc", if stream { "cbr" } else { "vbr" }, "-b:v", &rate, "-maxrate", &max, "-bufsize", &buf,
@@ -130,10 +141,19 @@ impl Codec {
                 }
             }
             Codec::OpenH264 => push(&["-rc_mode", "bitrate", "-allow_skip_frames", "0", "-b:v", &rate, "-maxrate", &max]),
+            Codec::Av1Nvenc => push(&[
+                "-preset", "p4", "-tune", "ull", "-rc", "vbr", "-cq", "28", "-b:v", &rate, "-maxrate", &max, "-bufsize", &buf, "-spatial-aq", "1",
+            ]),
+            Codec::Av1Vaapi => push(&["-rc_mode", "VBR", "-b:v", &rate, "-maxrate", &max]),
+            Codec::SvtAv1 => push(&["-preset", "9", "-svtav1-params", "pred-struct=1:rc=2", "-b:v", &rate]),
         }
         push(&["-g", &gop.to_string(), "-bf", "0", "-fps_mode", "passthrough"]);
         push(&["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
-        push(&["-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "pipe:1"]);
+        if self.is_av1() {
+            push(&["-flush_packets", "1", "-f", "ivf", "pipe:1"]);
+        } else {
+            push(&["-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "pipe:1"]);
+        }
         a
     }
 }
@@ -150,38 +170,58 @@ fn render_node() -> Option<String> {
     nodes.first().map(|n| format!("/dev/dri/{n}"))
 }
 
-/// The best encoder that actually works here (tried with a few frames: an
-/// ffmpeg can list NVENC without an NVIDIA card, or VA-API without a driver
-/// that encodes H.264). Found once per run.
-pub fn encoder(hardware: bool) -> Result<Codec> {
-    // What was found, kept: unless the graphics card's encoder was wanted
-    // and only the CPU's worked, which may have been a moment's hiccup (the
-    // card still letting go of an app that just quit): looked for again on
-    // the next start.
-    static FOUND: Mutex<[Option<Codec>; 2]> = Mutex::new([None, None]);
-    if let Some(c) = FOUND.lock().unwrap()[usize::from(hardware)] {
+pub fn av1_support() -> crate::Av1Support {
+    static SUPPORT: std::sync::OnceLock<crate::Av1Support> = std::sync::OnceLock::new();
+    *SUPPORT.get_or_init(|| {
+        let listed = ffmpeg().arg("-encoders").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let has = |c: Codec| listed.split_whitespace().any(|w| w == c.ffmpeg_name()) && works(c);
+        crate::Av1Support {
+            hardware: has(Codec::Av1Nvenc) || has(Codec::Av1Vaapi),
+            software: has(Codec::SvtAv1),
+        }
+    })
+}
+
+/// The best encoder that actually works here for `video_codec` and `mode`.
+pub fn encoder(video_codec: crate::VideoCodec, mode: crate::EncoderMode) -> Result<Codec> {
+    static FOUND: Mutex<[[Option<Codec>; 3]; 2]> = Mutex::new([[None; 3]; 2]);
+    let c_idx = usize::from(video_codec == crate::VideoCodec::Av1);
+    let m_idx = match mode {
+        crate::EncoderMode::Auto => 0,
+        crate::EncoderMode::HardwareOnly => 1,
+        crate::EncoderMode::Software => 2,
+    };
+    if let Some(c) = FOUND.lock().unwrap()[c_idx][m_idx] {
         return Ok(c);
     }
-    let candidates: &[Codec] =
-        if hardware { &[Codec::Nvenc, Codec::Vaapi, Codec::X264, Codec::OpenH264] } else { &[Codec::X264, Codec::OpenH264] };
+    let candidates: &[Codec] = match (video_codec, mode) {
+        (crate::VideoCodec::H264, crate::EncoderMode::Auto) => &[Codec::Nvenc, Codec::Vaapi, Codec::X264, Codec::OpenH264],
+        (crate::VideoCodec::H264, crate::EncoderMode::HardwareOnly) => &[Codec::Nvenc, Codec::Vaapi],
+        (crate::VideoCodec::H264, crate::EncoderMode::Software) => &[Codec::X264, Codec::OpenH264],
+        (crate::VideoCodec::Av1, crate::EncoderMode::Auto) => &[Codec::Av1Nvenc, Codec::Av1Vaapi, Codec::SvtAv1],
+        (crate::VideoCodec::Av1, crate::EncoderMode::HardwareOnly) => &[Codec::Av1Nvenc, Codec::Av1Vaapi],
+        (crate::VideoCodec::Av1, crate::EncoderMode::Software) => &[Codec::SvtAv1],
+    };
     let listed = ffmpeg().arg("-encoders").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    let gpu = |c: &Codec| matches!(c, Codec::Nvenc | Codec::Vaapi);
     let found = candidates.iter().copied().filter(|c| listed.split_whitespace().any(|w| w == c.ffmpeg_name())).find(|c| {
-        // A card's encoder gets a second try a moment later.
-        works(*c) || (gpu(c) && {
+        works(*c) || (c.is_hardware() && {
             thread::sleep(Duration::from_millis(300));
             works(*c)
         })
     });
-    let has_gpu_encoder = candidates.iter().any(|c| gpu(c) && listed.split_whitespace().any(|w| w == c.ffmpeg_name()));
-    if found.is_some_and(|c| !hardware || gpu(&c) || !has_gpu_encoder) {
-        FOUND.lock().unwrap()[usize::from(hardware)] = found;
+    let allow_hw = mode != crate::EncoderMode::Software;
+    let has_gpu_encoder = allow_hw && candidates.iter().any(|c| c.is_hardware() && listed.split_whitespace().any(|w| w == c.ffmpeg_name()));
+    if found.is_some_and(|c| !allow_hw || c.is_hardware() || !has_gpu_encoder) {
+        FOUND.lock().unwrap()[c_idx][m_idx] = found;
     }
-    found.ok_or_else(|| {
-        anyhow!(
+    found.ok_or_else(|| match video_codec {
+        crate::VideoCodec::H264 => anyhow!(
             "ffmpeg can't encode H.264 here: install an ffmpeg with libx264 (on Fedora, RPM Fusion's `ffmpeg`), \
              or the GPU's VA-API or NVENC driver"
-        )
+        ),
+        crate::VideoCodec::Av1 => anyhow!(
+            "ffmpeg can't encode AV1 here: install an ffmpeg with libsvtav1 or a GPU AV1 encoder (av1_nvenc / av1_vaapi)"
+        ),
     })
 }
 
@@ -198,8 +238,6 @@ fn works(codec: Codec) -> bool {
         Ok(c) => c,
         Err(_) => return false,
     };
-    // All of it: the reason is near the top, under lines ffmpeg prints
-    // whatever went wrong.
     let errors = {
         let mut stderr = child.stderr.take().unwrap();
         thread::spawn(move || {
@@ -220,7 +258,20 @@ fn works(codec: Codec) -> bool {
     let mut out = Vec::new();
     let _ = child.stdout.take().unwrap().read_to_end(&mut out);
     let _ = writer.join();
-    let ok = child.wait().is_ok_and(|s| s.success()) && split_access_units(&mut out, true).len() == 5;
+    let frames_ok = if codec.is_av1() {
+        let mut cur = std::io::Cursor::new(&out);
+        let mut pkt = Vec::new();
+        let mut count = 0usize;
+        if crate::av1::read_ivf_header(&mut cur).is_ok() {
+            while crate::av1::read_ivf_frame(&mut cur, &mut pkt).ok().flatten().is_some() {
+                count += 1;
+            }
+        }
+        count == 5
+    } else {
+        split_access_units(&mut out, true).len() == 5
+    };
+    let ok = child.wait().is_ok_and(|s| s.success()) && frames_ok;
     if !ok {
         let why = errors.join().unwrap_or_default();
         eprintln!("video encoder {} didn't work: {}", codec.ffmpeg_name(), why_encoder_failed(&why));
@@ -260,8 +311,8 @@ fn queue_len(fps: u32) -> usize {
     (fps as usize / 4).clamp(4, 60)
 }
 
-/// A running H.264 encoder.
-pub(crate) struct H264 {
+/// A running video encoder (H.264 or AV1) via ffmpeg.
+pub(crate) struct Video {
     tx: Option<SyncSender<(Vec<u8>, i64)>>,
     /// Frame buffers to reuse.
     spare: Receiver<Vec<u8>>,
@@ -271,24 +322,19 @@ pub(crate) struct H264 {
     child: Arc<Mutex<Child>>,
 }
 
-impl H264 {
+impl Video {
     /// Start encoding `width`×`height` frames into `out`.
     pub(crate) fn start(width: u32, height: u32, s: &EncodeSettings, out: Sender<WriterCommand>) -> Result<Self> {
-        let codec = encoder(s.use_hardware)?;
+        let codec = encoder(s.codec, s.encoder)?;
         eprintln!("video encoder: {} ({}x{} at {} fps)", codec.label(), width, height, s.fps);
         let gop = crate::keyframe_every(s.fps);
         let args = codec.args((width, height), (width, height), s.fps, s.video_bitrate_kbps.max(100), gop, false);
         Self::spawn(codec, args, s.fps, None, out)
     }
 
-    /// The encoder of one of a stream's pictures (`crate::stream`, its
-    /// `rendition`): frames `input` big made `output` big (by ffmpeg, where
-    /// they differ), `fps` a second at a constant `kbps`, a keyframe every
-    /// two seconds (where a connection can start), as the services ask; its
-    /// frames go to `out` as the stream's own. The graphics card's encoder
-    /// where ffmpeg has one that works (`hardware`), as a recording's.
     pub(crate) fn stream(input: (u32, u32), output: (u32, u32), fps: u32, kbps: u32, hardware: bool, rendition: usize, out: Sender<WriterCommand>) -> Result<Self> {
-        let codec = encoder(hardware)?;
+        let mode = if hardware { crate::EncoderMode::Auto } else { crate::EncoderMode::Software };
+        let codec = encoder(crate::VideoCodec::H264, mode)?;
         let kbps = kbps.max(100);
         let args = codec.args(input, output, fps, kbps, fps.max(1) * 2, true);
         let encoder = Self::spawn(codec, args, fps, Some(rendition), out)?;
@@ -319,8 +365,8 @@ impl H264 {
             thread::Builder::new().name("h264-in".into()).spawn(move || feed(stdin, rx, sent, spare_tx))?
         };
         let child = Arc::new(Mutex::new(child));
-        let reader = thread::Builder::new().name("h264-out".into()).spawn(move || {
-            if let Err(e) = read_video(stdout, fps, &sent, &out, stream) {
+        let reader = thread::Builder::new().name("video-out".into()).spawn(move || {
+            if let Err(e) = read_video(stdout, codec, fps, &sent, &out, stream) {
                 let detail = errors.join().unwrap_or_default();
                 let what = if stream.is_some() { "the stream's video encoder" } else { "video encoder" };
                 eprintln!("{what} ({}) stopped: {e:#}{}", codec.ffmpeg_name(), detail.map(|d| format!("\n{d}")).unwrap_or_default());
@@ -360,7 +406,7 @@ impl H264 {
     }
 }
 
-impl Drop for H264 {
+impl Drop for Video {
     fn drop(&mut self) {
         if self.tx.is_some() {
             drop(self.tx.take());
@@ -382,10 +428,40 @@ fn feed(mut stdin: ChildStdin, rx: Receiver<(Vec<u8>, i64)>, sent: Arc<Mutex<Vec
     }
 }
 
-/// Read ffmpeg's H.264 output, one access unit per frame, and pass each to
-/// the writer as frame `sent[k]` (`stream`: as a frame of that one of the
-/// stream's pictures).
-fn read_video(mut stdout: impl Read, fps: u32, sent: &Mutex<VecDeque<i64>>, out: &Sender<WriterCommand>, stream: Option<usize>) -> Result<()> {
+/// Read ffmpeg's H.264 Annex B or AV1 IVF output, one frame at a time, and pass
+/// each to the writer as frame `sent[k]`.
+fn read_video(mut stdout: impl Read, codec: Codec, fps: u32, sent: &Mutex<VecDeque<i64>>, out: &Sender<WriterCommand>, stream: Option<usize>) -> Result<()> {
+    if codec.is_av1() {
+        crate::av1::read_ivf_header(&mut stdout).context("reading AV1 IVF header from ffmpeg")?;
+        let mut pkt = Vec::new();
+        let mut config: Option<crate::av1::Av1Config> = None;
+        let mut last = -1i64;
+        while let Some(_ivf_pts) = crate::av1::read_ivf_frame(&mut stdout, &mut pkt).context("reading AV1 IVF frame from ffmpeg")? {
+            let sample = crate::av1::pack_sample(&pkt);
+            if sample.data.is_empty() {
+                continue;
+            }
+            if let Some(c) = sample.config {
+                config = Some(c);
+            }
+            let n = sent.lock().unwrap().pop_front().unwrap_or(last + 1);
+            last = n;
+            let key = sample.key;
+            let pts = n as f64 / fps as f64;
+            let media = Media::Video {
+                frame: VideoFrame(Arc::new(EncodedFrame {
+                    data: Arc::from(sample.data),
+                    config: if key { config.clone().map(VideoConfig::Av1) } else { None },
+                })),
+                pts,
+                key,
+            };
+            if out.send(WriterCommand::Media(media)).is_err() {
+                bail!("the file writer stopped");
+            }
+        }
+        return Ok(());
+    }
     let mut pending = Vec::with_capacity(1 << 20);
     let mut chunk = vec![0u8; 1 << 18];
     let mut config: Option<AvcConfig> = None;
@@ -409,7 +485,7 @@ fn read_video(mut stdout: impl Read, fps: u32, sent: &Mutex<VecDeque<i64>>, out:
             let media = match stream {
                 Some(rendition) => Media::Stream(StreamFrame { rendition, data: Arc::from(frame.data), avcc: config.as_ref().filter(|_| key).map(|c| Arc::from(c.record())), pts, key }),
                 None => Media::Video {
-                    frame: VideoFrame(Arc::new(EncodedFrame { data: Arc::from(frame.data), config: if key { config.clone() } else { None } })),
+                    frame: VideoFrame(Arc::new(EncodedFrame { data: Arc::from(frame.data), config: if key { config.clone().map(VideoConfig::Avc) } else { None } })),
                     pts,
                     key,
                 },

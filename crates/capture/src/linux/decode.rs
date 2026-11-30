@@ -39,7 +39,8 @@ use crate::mp4read::Index;
 
 unsafe extern "C" {
     fn hcav_load(dir: *const c_char, err: *mut c_char, errlen: c_int) -> c_int;
-    fn hcav_open(avcc: *const u8, avcc_len: c_int, threads: c_int, kind: c_int, hw: *mut c_void, err: *mut c_char, errlen: c_int) -> *mut c_void;
+    fn hcav_has_av1() -> c_int;
+    fn hcav_open(codec_id: c_int, extradata: *const u8, extradata_len: c_int, threads: c_int, kind: c_int, hw: *mut c_void, err: *mut c_char, errlen: c_int) -> *mut c_void;
     fn hcav_vaapi_open(node: *const c_char, err: *mut c_char, errlen: c_int) -> *mut c_void;
     fn hcav_vaapi_close(device: *mut c_void);
     fn hcav_vaapi_vendor(device: *mut c_void, out: *mut c_char, len: c_int);
@@ -79,6 +80,11 @@ const BLOCK: usize = 4 << 20;
 /// Decoding threads for playback: more decode faster, but each adds a frame
 /// between a frame going in and coming out (a jump waits for those).
 const THREADS: c_int = 6;
+
+pub(crate) fn av1_decode_available() -> bool {
+    static AVAIL: OnceLock<bool> = OnceLock::new();
+    *AVAIL.get_or_init(|| load().is_ok() && unsafe { hcav_has_av1() != 0 })
+}
 
 /// How decoded frames come out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -824,9 +830,13 @@ impl Decoder {
             Some(Way::Nvidia(cuda)) => (ON_CUDA, unsafe { hccu_context(cuda.0) }),
             Some(Way::Vaapi(va, _)) => (ON_VAAPI, va.raw),
         };
+        let (codec_id, extra) = match &index.codec {
+            crate::mp4read::TrackCodec::H264 { avcc, .. } => (0 as c_int, avcc.as_slice()),
+            crate::mp4read::TrackCodec::Av1 { av1c } => (1 as c_int, crate::av1::av1c_config_obus(av1c)),
+        };
         // SAFETY: the setup bytes and the error buffer are valid for the
         // call; the card's device outlives the decoder (its pool holds it).
-        let dec = unsafe { hcav_open(index.avcc.as_ptr(), index.avcc.len() as c_int, threads, kind, hw, err.as_mut_ptr(), err.len() as c_int) };
+        let dec = unsafe { hcav_open(codec_id, extra.as_ptr(), extra.len() as c_int, threads, kind, hw, err.as_mut_ptr(), err.len() as c_int) };
         ensure!(!dec.is_null(), "{}", text(&err));
         // Frames span about one interval; the caller usually knows the rate better.
         let fps = {
@@ -1244,7 +1254,7 @@ pub(crate) fn decode_h264(avcc: &[u8], frames: &[(&[u8], i64, bool)], (w, h): (u
     load()?;
     let mut err = [0 as c_char; 512];
     // SAFETY: the setup bytes and the error buffer are valid for the call.
-    let dec = unsafe { hcav_open(avcc.as_ptr(), avcc.len() as c_int, 1, ON_CPU, std::ptr::null_mut(), err.as_mut_ptr(), err.len() as c_int) };
+    let dec = unsafe { hcav_open(0 as c_int, avcc.as_ptr(), avcc.len() as c_int, 1, ON_CPU, std::ptr::null_mut(), err.as_mut_ptr(), err.len() as c_int) };
     ensure!(!dec.is_null(), "{}", text(&err));
     struct Open(*mut c_void);
     impl Drop for Open {

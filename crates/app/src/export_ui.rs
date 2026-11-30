@@ -11,7 +11,7 @@
 //! always a number, typed straight in. The resolution and frame rate menus
 //! are shared with Free up space's "Make them smaller" (`free_up.rs`).
 
-use media::{BlendShape, ClipInfo, Crop, Edit, Output};
+use media::{BlendShape, ClipInfo, Crop, Edit, Output, OutputCodec, VideoCodec};
 
 use crate::ui_kit::{self, Choice, ChoiceField, Chosen, Custom, Preset, RATIOS, ValueField, common_ratio};
 
@@ -28,10 +28,11 @@ const MIN_HEIGHT: u32 = 144;
 /// footage). Their name, share, and what they're like.
 pub(crate) const LEVELS: [(&str, f64, &str); 3] = [("High", 2.0, "sharpest"), ("Balanced", 1.0, "good in fast motion"), ("Smaller", 0.5, "softer")];
 
-/// A level's bitrate for a `w`×`h` picture at `fps`, in kbps (rounded as
-/// Settings rounds it).
-pub(crate) fn level_kbps(w: u32, h: u32, fps: f64, share: f64) -> u32 {
-    crate::settings_ui::round_mbps(w as f64 * h as f64 * fps * 0.12 * share / 1e6) * 1000
+/// A level's bitrate for a `w`×`h` picture at `fps` and `codec`, in kbps
+/// (rounded as Settings rounds it).
+pub(crate) fn level_kbps(w: u32, h: u32, fps: f64, codec: VideoCodec, share: f64) -> u32 {
+    let bpp = if codec == VideoCodec::Av1 { 0.075 } else { 0.12 };
+    crate::settings_ui::round_mbps(w as f64 * h as f64 * fps * bpp * share / 1e6) * 1000
 }
 
 /// A one-line summary for the button that opens the settings: "Original",
@@ -39,6 +40,12 @@ pub(crate) fn level_kbps(w: u32, h: u32, fps: f64, share: f64) -> u32 {
 pub fn summary(info: &ClipInfo, edit: &Edit) -> String {
     let o = edit.output;
     let mut parts = Vec::new();
+    if info.codec != VideoCodec::Other && o.resolved_codec(info) != info.codec {
+        parts.push(match o.resolved_codec(info) {
+            VideoCodec::Av1 => "AV1".into(),
+            _ => "H.264".into(),
+        });
+    }
     if let Some(c) = o.crop.and_then(|c| c.within(info.width, info.height)) {
         parts.push(common_ratio(c.w, c.h).map_or("Cropped".into(), |i| format!("{}:{} crop", RATIOS[i].0, RATIOS[i].1)));
     }
@@ -198,9 +205,38 @@ pub(crate) fn rows(ui: &mut egui::Ui, info: &ClipInfo, edit: &mut Edit, form: Fo
     let level_of = |o: &Output| {
         let (w, h) = o.size(info);
         let fps = o.frame_rate(info);
-        o.video_kbps.and_then(|k| LEVELS.iter().position(|l| level_kbps(w, h, fps, l.1) == k))
+        let codec = o.resolved_codec(info);
+        o.video_kbps.and_then(|k| LEVELS.iter().position(|l| level_kbps(w, h, fps, codec, l.1) == k))
     };
     let level = level_of(o);
+    if form.cap_mb.is_none() {
+        let av1_offered = capture::av1_support().any() || info.codec == VideoCodec::Av1;
+        row(ui, "Codec", &mut |ui| {
+            let orig_label = match info.codec {
+                VideoCodec::Av1 => "Original (AV1)",
+                VideoCodec::H264 => "Original (H.264)",
+                VideoCodec::Other => "Original",
+            };
+            let mut choices = vec![Choice::new("Original").shown(orig_label).note("keep clip's codec"), Choice::new("H.264").note("plays everywhere")];
+            if av1_offered {
+                choices.push(Choice::new("AV1").note("smaller files"));
+            }
+            let at = match o.codec {
+                None => Some(0),
+                Some(OutputCodec::H264) => Some(1),
+                Some(OutputCodec::Av1) if av1_offered => Some(2),
+                Some(OutputCodec::Av1) => Some(1),
+            };
+            let field = ChoiceField { id: &id("codec"), choices, custom: None, width: FIELD_W };
+            if let Some(Chosen::Choice(i)) = field.show(ui, at, 0) {
+                o.codec = match i {
+                    0 => None,
+                    1 => Some(OutputCodec::H264),
+                    _ => Some(OutputCodec::Av1),
+                };
+            }
+        });
+    }
     // While a size decides, Auto picks the resolution (for the frame rate as
     // it's set), and Original keeps the clip's own. A size never picks the
     // frame rate: it's the clip's own unless a lower one is chosen.
@@ -254,10 +290,10 @@ pub(crate) fn rows(ui: &mut egui::Ui, info: &ClipInfo, edit: &mut Edit, form: Fo
             });
         }
     }
-    // A level picked follows the new size or rate.
-    if let Some(i) = level.filter(|_| o.height != before.height || o.fps != before.fps) {
+    // A level picked follows the new size, rate, or codec.
+    if let Some(i) = level.filter(|_| o.height != before.height || o.fps != before.fps || o.codec != before.codec) {
         let (w, h) = o.size(info);
-        o.video_kbps = Some(level_kbps(w, h, o.frame_rate(info), LEVELS[i].1));
+        o.video_kbps = Some(level_kbps(w, h, o.frame_rate(info), o.resolved_codec(info), LEVELS[i].1));
     }
 
     // Either the quality decides how big it comes out, or a size does (and
@@ -307,11 +343,12 @@ pub(crate) fn rows(ui: &mut egui::Ui, info: &ClipInfo, edit: &mut Edit, form: Fo
         None => row(ui, "Quality", &mut |ui| {
             let (w, h) = o.size(info);
             let fps = o.frame_rate(info);
+            let codec = o.resolved_codec(info);
             // As the recording, scaled down with a smaller picture.
             dims.output = Output { video_kbps: None, ..*o };
             let own = o.video_kbps_for(info, &dims).or(info.video_kbps);
             // Only levels below what it has.
-            let levels: Vec<(&str, u32)> = LEVELS.iter().map(|&(n, share, _)| (n, level_kbps(w, h, fps, share))).filter(|&(_, k)| own.is_none_or(|s| k < s)).collect();
+            let levels: Vec<(&str, u32)> = LEVELS.iter().map(|&(n, share, _)| (n, level_kbps(w, h, fps, codec, share))).filter(|&(_, k)| own.is_none_or(|s| k < s)).collect();
             if let Some(k) = quality_choice(ui, &id("kbps"), o.video_kbps, own, &levels) {
                 o.video_kbps = k;
             }
@@ -462,9 +499,10 @@ mod tests {
 
     #[test]
     fn levels_follow_the_picture() {
-        // Balanced at 1080p60 is Settings' 15 Mbps; High twice, Smaller half.
-        assert_eq!(level_kbps(1920, 1080, 60.0, 1.0), 15_000);
-        assert_eq!(level_kbps(1920, 1080, 60.0, 2.0), 30_000);
-        assert_eq!(level_kbps(1280, 720, 30.0, 0.5), 2_000);
+        // Balanced at 1080p60 is Settings' 15 Mbps (H.264) or 9 Mbps (AV1).
+        assert_eq!(level_kbps(1920, 1080, 60.0, VideoCodec::H264, 1.0), 15_000);
+        assert_eq!(level_kbps(1920, 1080, 60.0, VideoCodec::H264, 2.0), 30_000);
+        assert_eq!(level_kbps(1280, 720, 30.0, VideoCodec::H264, 0.5), 2_000);
+        assert_eq!(level_kbps(1920, 1080, 60.0, VideoCodec::Av1, 1.0), 9_000);
     }
 }
