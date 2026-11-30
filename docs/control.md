@@ -21,15 +21,16 @@ The code is `crates/app/src/control.rs`.
    seconds:
 
    ```json
-   {"hello":1,"client":"My controller"}
+   {"hello":2,"client":"My controller"}
    ```
 
-   `hello` is the protocol version you speak (1). `client` is optional: a
-   name for your app.
-4. HasteClip says hello back with its own version, then sends its state:
+   `hello` is the protocol version you speak (2, see [Versions](#versions)).
+   `client` is optional: a name for your app.
+4. HasteClip says hello back with its own protocol version and its version,
+   then sends its state:
 
    ```json
-   {"hello":1,"app":"HasteClip","version":"0.14.0"}
+   {"hello":2,"app":"HasteClip","version":"0.14.0"}
    {"state":{"clipping":true,"recording":false,...}}
    ```
 
@@ -101,7 +102,7 @@ see it.
 
 | Request | What it does |
 |---|---|
-| `{"do":"save_clip"}` | Saves a clip while clipping. While recording, it also marks the moment (and only marks it when clipping is off), as the Save clip shortcut does. Add `"secs":30` to save only the last 30 seconds; more than `clip_secs` (or right after clipping started, more than it has yet) saves everything there is, as left out or `0` does. HasteClip 0.8 ignores `secs` and saves everything. |
+| `{"do":"save_clip"}` | Saves a clip while clipping. While recording, it also marks the moment (and only marks it when clipping is off), as the Save clip shortcut does. Add `"secs":30` to save only the last 30 seconds; more than `clip_secs` (or right after clipping started, more than it has yet) saves everything there is, as left out or `0` does. A HasteClip whose hello says 1 (0.8) ignores `secs` and saves everything. |
 | `{"do":"screenshot"}` | Takes a screenshot. |
 | `{"do":"mark"}` | Marks the moment in the recording. |
 | `{"do":"clipping"}` | Starts or stops clipping. Add `"on":true` or `"on":false` to only start or only stop. |
@@ -121,9 +122,17 @@ a game covers its window.
 
 ## Versions
 
-This is version 1. New fields and requests may be added without a new
+This is version 2. New fields and requests may be added without a new
 version, so ignore what you don't know. A request HasteClip doesn't know is
-answered with `"ok":false` and `"why":"Not understood"`.
+answered with `"ok":false` and `"why":"Not understood"`. When an older
+HasteClip would quietly ignore something new, the version goes up instead, so
+a client can tell from HasteClip's hello. A client of an older version is
+still answered.
+
+| Version | HasteClip | What's new |
+|---|---|---|
+| 1 | 0.8 | Everything here but `save_clip`'s `secs`. |
+| 2 | After 0.8 | `save_clip` saves the last `secs` asked for. Version 1 ignores `secs` and saves everything. |
 
 ## Trying it
 
@@ -133,7 +142,7 @@ From Python:
 import json, socket
 
 s = socket.create_connection(("127.0.0.1", 52131))
-s.sendall(b'ctrl{"hello":1,"client":"example"}\n')
+s.sendall(b'ctrl{"hello":2,"client":"example"}\n')
 lines = s.makefile()
 print(lines.readline())  # HasteClip's hello
 print(lines.readline())  # its state

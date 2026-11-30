@@ -32,8 +32,11 @@ use crate::App;
 use crate::settings::{CaptureTarget, LayerKey, RecordSettings, SourceKind, Visual};
 
 /// The protocol's version, in each side's hello. What's new is only ever
-/// added, so a client of an older one is still answered.
-pub const VERSION: u64 = 1;
+/// added, so a client of an older one is still answered. It goes up when
+/// an older app would quietly ignore what's new, so a client can tell from
+/// the hello: 2 saves the length `save_clip` asks for (`secs`), where 1
+/// (HasteClip 0.8) saved all it kept.
+pub const VERSION: u64 = 2;
 
 /// The longest line read: anything longer isn't a request.
 const MAX_LINE: usize = 64 * 1024;
@@ -926,6 +929,19 @@ mod tests {
         assert_eq!(asked(&control).request, Request::Volume { sound: "src-mic".into(), db: Some(12.0), by: None });
         client.send("{\"id\":5,\"do\":\"mute\",\"sound\":\"src-nope\"}\n");
         assert_eq!(client.next()["why"], "No such sound");
+    }
+
+    /// A client speaking either version is answered with this one's, 2: a
+    /// client tells from it that a length it asks for is what's saved
+    /// (HasteClip 0.8, saying 1, saved all it kept).
+    #[test]
+    fn either_version_is_answered_with_this_one() {
+        let (port, _control) = serving(Arc::new(Counted::default()));
+        for speaks in [1, 2] {
+            let mut client = Client::connect(port);
+            client.send(&format!("ctrl{{\"hello\":{speaks},\"client\":\"test\"}}\n"));
+            assert_eq!(client.next()["hello"], 2, "a client of version {speaks}");
+        }
     }
 
     /// A connection that doesn't say hello (a browser's request to the
