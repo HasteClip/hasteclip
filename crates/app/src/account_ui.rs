@@ -243,7 +243,7 @@ impl App {
                 }
             }
             ui.add_space(12.0);
-            ui_kit::dialog_text(ui, "Prices in US dollars: Checkout shows yours, with tax, before you pay. Stripe handles the payment, and you can cancel any time.");
+            ui_kit::dialog_text(ui, "Prices in US dollars, VAT included. Stripe handles the payment, and you can cancel any time.");
             ui_kit::dialog_buttons(ui, |ui| {
                 if ui.add(ui_kit::button("Close", false)).clicked() {
                     close = true;

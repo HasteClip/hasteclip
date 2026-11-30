@@ -327,15 +327,16 @@ impl Account {
         }
     }
 
-    /// The account site, where its page is.
+    /// The web app (app.hasteclip.com), where people sign in and their
+    /// account page is.
     pub(crate) fn account_url(&self) -> String {
         if let Some(me) = &self.me {
             return me.account_url.clone();
         }
-        if let Ok(u) = std::env::var("HASTECLIP_ACCOUNT") {
+        if let Ok(u) = std::env::var("HASTECLIP_APP") {
             return u.trim_end_matches('/').to_owned();
         }
-        "https://account.hasteclip.com".into()
+        "https://app.hasteclip.com".into()
     }
 
     /// Buy `plan`, billed every `interval` (`month` or `year`): Checkout
