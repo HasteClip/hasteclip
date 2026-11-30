@@ -2498,35 +2498,26 @@ impl App {
         }
     }
 
+    /// Above the library: what stops HasteClip from clipping, if anything
+    /// (ffmpeg missing; on macOS, Screen Recording not allowed).
     fn permission_banner(&mut self, ui: &mut egui::Ui) {
         if let Some(Some(problem)) = self.ffmpeg_problem.get() {
             ui.add_space(8.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            let p = theme::pal(ui);
+            egui::Frame::new().fill(p.raise).corner_radius(ui_kit::CARD_RADIUS).inner_margin(egui::Margin::symmetric(16, 14)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.colored_label(ui.visuals().warn_fg_color, problem);
+                ui.horizontal_top(|ui| {
+                    ui.label(theme::text(egui_phosphor::regular::WARNING, 20.0, theme::W::Regular).color(p.warn));
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(theme::text(problem, 13.5, theme::W::Regular).color(p.text)).wrap());
+                });
             });
         }
-        if self.permission != capture::Permission::Denied {
-            return;
+        #[cfg(target_os = "macos")]
+        if self.permission == capture::Permission::Denied {
+            ui.add_space(8.0);
+            self.screen_notice(ui);
         }
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "HasteClip needs Screen Recording permission before it can capture.",
-            );
-            ui.horizontal(|ui| {
-                if ui.button("Grant permission").clicked() {
-                    capture::request_screen_permission();
-                    self.permission = capture::screen_permission();
-                }
-                if ui.button("Open System Settings").clicked() {
-                    open_screen_settings();
-                }
-                ui.weak("Already enabled it? Quit and reopen the app.");
-            });
-        });
     }
 }
 
@@ -3389,16 +3380,6 @@ impl App {
                 Evt::Notice(e) => self.toast_error(e),
             }
         }
-    }
-}
-
-/// Open the macOS Screen Recording privacy pane directly.
-pub(crate) fn open_screen_settings() {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-            .spawn();
     }
 }
 
