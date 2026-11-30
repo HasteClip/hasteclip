@@ -3,12 +3,14 @@
 //!
 //! Nothing here stands in the way of anything else: signed out, the pane
 //! says what an account is for and offers to sign in; the plans say what
-//! they add. Buying happens in the browser, and the app shows it's waiting,
-//! then switches over by itself once the plan's there.
+//! they add. Buying, and changing plan, happen in the browser on Stripe's
+//! pages, and the app switches over by itself once the change is there. A
+//! move down waits for the end of the period: until then the plan they're
+//! on offers to keep it, and nothing else can be chosen.
 
 use egui::{Rect, Sense, Stroke, vec2};
 
-use crate::account::{self, Event, MyPlan, Plan};
+use crate::account::{self, Event, MyPlan, Plan, billed};
 use crate::theme::{self, W, icon};
 use crate::ui_kit::{self, Btn};
 use crate::App;
@@ -18,8 +20,9 @@ use crate::App;
 pub(crate) struct PlansDialog {
     /// Prices a year (else a month).
     yearly: bool,
-    /// A plan bought while it was open: it says so.
-    bought: Option<String>,
+    /// A plan bought or changed while it was open: it says so (a title, and
+    /// what it means).
+    done: Option<(String, String)>,
 }
 
 /// The plans as this version of the app knows them, until the server says
@@ -32,7 +35,7 @@ fn known_plans() -> Vec<Plan> {
 }
 
 /// What finds the Account pane in Settings' search.
-pub(crate) const ACCOUNT_WORDS: &[&str] = &["account", "sign in", "sign out", "log in", "email", "plan", "plans", "subscription", "upgrade", "plus", "pro", "billing", "manage", "card", "cancel", "links", "shared", "price"];
+pub(crate) const ACCOUNT_WORDS: &[&str] = &["account", "sign in", "sign out", "log in", "email", "plan", "plans", "subscription", "upgrade", "downgrade", "switch", "change plan", "monthly", "yearly", "plus", "pro", "billing", "manage", "card", "receipt", "cancel", "links", "shared", "price"];
 
 /// What every plan adds.
 const PLAN_LINES: [&str; 3] = ["Links that never stop working", "Links in original quality", "Free up disk space"];
@@ -55,9 +58,24 @@ impl App {
                 Event::Bought(name) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     match &mut self.plans_dialog {
-                        Some(d) => d.bought = Some(name),
+                        Some(d) => d.done = Some((format!("You're on {name}"), "Thanks for supporting HasteClip. Your share links never stop working now, from every computer you sign in on.".into())),
                         None => self.toast_icon(icon::SEAL_CHECK, format!("You're on {name}. Thanks for supporting HasteClip")),
                     }
+                }
+                Event::Changed { name, interval, from } => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    let every = billed(&interval);
+                    let (title, text, toast) = match from {
+                        None => (format!("You're on {name}, {every}"), "It's yours now, on every computer you sign in on. Stripe emails your receipt.".to_owned(), format!("You're on {name}, {every}")),
+                        Some(day) => (format!("Your plan changes on {day}"), format!("You keep what you have until then, and then you're on {name}, {every}."), format!("Your plan changes to {name}, {every}, on {day}")),
+                    };
+                    match &mut self.plans_dialog {
+                        Some(d) => d.done = Some((title, text)),
+                        None => self.toast_icon(icon::CALENDAR_CHECK, toast),
+                    }
+                }
+                Event::Kept { name, interval } => {
+                    self.toast_icon(icon::SEAL_CHECK, format!("You're staying on {name}, {}", billed(&interval)));
                 }
                 Event::PaymentFailed(name) => {
                     self.toast_error(format!("Your last payment for {name} didn't go through. Check your card under Settings, Account, Manage plan"));
@@ -70,7 +88,7 @@ impl App {
     pub(crate) fn open_plans(&mut self, _ctx: &egui::Context) {
         // Monthly, unless they pay yearly already.
         let yearly = self.account.plan().is_some_and(|p| p.interval == "year");
-        self.plans_dialog = Some(PlansDialog { yearly, bought: None });
+        self.plans_dialog = Some(PlansDialog { yearly, done: None });
     }
 
     /// Settings' Account pane: who's signed in, and their plan.
@@ -154,16 +172,25 @@ impl App {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if plan.is_none() {
-                    if Btn::primary("See plans").show(ui).clicked() {
-                        self.open_plans(&ctx);
+                match &plan {
+                    None => {
+                        if Btn::primary("See plans").show(ui).clicked() {
+                            self.open_plans(&ctx);
+                        }
                     }
-                } else {
-                    if manageable && Btn::normal("Manage plan").tip("Your card, monthly or yearly, or cancelling, on Stripe").enabled(!opening).show(ui).clicked() {
-                        self.account.manage(&ctx);
-                    }
-                    if Btn::ghost("Compare plans").show(ui).clicked() {
-                        self.open_plans(&ctx);
+                    Some(pl) => {
+                        if Btn::normal("Change plan").tip("Another plan, or monthly or yearly").show(ui).clicked() {
+                            self.open_plans(&ctx);
+                        }
+                        if let Some(n) = &pl.next {
+                            let tip = format!("Stay on {}, {}, instead of changing on {}", pl.name, billed(&pl.interval), account::date_of(&n.at).unwrap_or_default());
+                            if Btn::normal(keep_label(pl)).tip(tip).enabled(!opening).show(ui).clicked() {
+                                self.account.keep_plan(&ctx);
+                            }
+                        }
+                        if manageable && Btn::ghost("Manage plan").tip("Your card, receipts or cancelling, on Stripe").enabled(!opening).show(ui).clicked() {
+                            self.account.manage(&ctx);
+                        }
                     }
                 }
             });
@@ -192,22 +219,24 @@ impl App {
     }
 
     /// The Plans dialog: Free, Plus and Pro side by side, monthly or yearly,
-    /// and choosing one (Checkout opens in the browser).
+    /// and choosing one (Checkout opens in the browser), or switching to it
+    /// (Stripe's page confirming the change does).
     pub(crate) fn plans_dialog(&mut self, ctx: &egui::Context) {
         let Some(d) = &self.plans_dialog else { return };
-        let (yearly, bought) = (d.yearly, d.bought.clone());
+        let (yearly, done) = (d.yearly, d.done.clone());
         self.account.want_plans(ctx);
         let plans = self.account.plans.as_ref().map_or_else(known_plans, |p| p.plans.clone());
         let buyable = self.account.plans.as_ref().is_none_or(|p| p.buyable);
-        let current = self.account.plan().map(|p| p.key.clone());
+        let current = self.account.plan().cloned();
+        let interval = if yearly { "year" } else { "month" };
         let opening = self.account.opening();
         let mut close = false;
         let mut pick: Option<Pick> = None;
         let modal = ui_kit::dialog(ctx, "plans", 700.0, |ui| {
             let p = theme::pal(ui);
-            if let Some(name) = &bought {
-                ui_kit::dialog_title(ui, &format!("You're on {name}"));
-                ui_kit::dialog_text(ui, "Thanks for supporting HasteClip. Your share links never stop working now, from every computer you sign in on.");
+            if let Some((title, text)) = &done {
+                ui_kit::dialog_title(ui, title);
+                ui_kit::dialog_text(ui, text);
                 ui_kit::dialog_buttons(ui, |ui| {
                     if ui.add(ui_kit::button("Done", true)).clicked() {
                         close = true;
@@ -250,15 +279,19 @@ impl App {
                         (pl.name.clone(), price, per, note, lines)
                     }
                 };
-                // The plan they're on says so by its name.
-                let theirs = match plan {
-                    None => current.is_none(),
-                    Some(pl) => current.as_deref() == Some(pl.key.as_str()),
+                // What it offers; the plan they're on says so by its name, as
+                // does the one it changes to.
+                let offer = plan.map(|pl| offer(current.as_ref(), pl, interval));
+                let tag = match &offer {
+                    None if current.is_none() => Some("Your plan".to_owned()),
+                    Some(Offer::Theirs | Offer::Keep(_)) => Some("Your plan".to_owned()),
+                    Some(Offer::Coming(day)) => Some(format!("From {day}")),
+                    _ => None,
                 };
                 c.horizontal(|ui| {
                     ui.label(theme::text(&name, 14.5, W::Semibold).color(p.text));
-                    if theirs {
-                        ui.label(theme::text("Your plan", 12.0, W::Medium).color(p.text3));
+                    if let Some(tag) = &tag {
+                        ui.label(theme::text(tag, 12.0, W::Medium).color(p.text3));
                     }
                 });
                 c.add_space(4.0);
@@ -281,26 +314,24 @@ impl App {
                 // Its button, along the bottom.
                 let b = Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 30.0), inner.max);
                 let mut bu = ui.new_child(egui::UiBuilder::new().max_rect(b).layout(egui::Layout::left_to_right(egui::Align::Center)));
-                match plan {
-                    None => {}
-                    Some(pl) => {
-                        let this = current.as_deref() == Some(pl.key.as_str());
-                        let btn = if this {
-                            Btn::normal("Manage plan").small()
-                        } else if current.is_some() {
-                            Btn::normal(format!("Switch to {}", pl.name)).small()
-                        } else {
-                            Btn::primary(format!("Choose {}", pl.name)).small()
-                        };
-                        let why_not = (!buyable).then(|| "Plans can't be bought yet".to_owned());
-                        let btn = btn.exact_width(b.width()).locked(why_not).enabled(!opening);
-                        if btn.show(&mut bu).clicked() {
-                            pick = Some(if current.is_some() { Pick::Manage } else { Pick::Buy(pl.key.clone()) });
-                        }
-                    }
+                let not_yet = (!buyable).then(|| "Plans can't be bought yet".to_owned());
+                let button = match (plan, offer) {
+                    (Some(pl), Some(Offer::Choose)) => Some((Btn::primary(format!("Choose {}", pl.name)).locked(not_yet), Pick::Buy(pl.key.clone()))),
+                    (Some(_), Some(Offer::Theirs)) => Some((Btn::normal("Manage plan").tip("Your card, receipts or cancelling, on Stripe"), Pick::Manage)),
+                    (Some(_), Some(Offer::Keep(label))) => Some((Btn::normal(label), Pick::Keep)),
+                    (Some(pl), Some(Offer::Switch(label, why))) => Some((Btn::normal(label).locked(why.or(not_yet)), Pick::Switch(pl.key.clone()))),
+                    _ => None,
+                };
+                if let Some((btn, then)) = button
+                    && btn.small().exact_width(b.width()).enabled(!opening).show(&mut bu).clicked()
+                {
+                    pick = Some(then);
                 }
             }
             ui.add_space(12.0);
+            if current.as_ref().is_some_and(|c| c.next.is_none()) {
+                ui_kit::dialog_text(ui, "Moving up, you pay only the difference for the rest of this period. Moving down starts when the period ends.");
+            }
             ui_kit::dialog_text(ui, "Prices in US dollars, VAT included. Stripe handles the payment, and you can cancel any time.");
             ui_kit::dialog_buttons(ui, |ui| {
                 if ui.add(ui_kit::button("Close", false)).clicked() {
@@ -314,10 +345,9 @@ impl App {
                     d.yearly = y;
                 }
             }
-            Some(Pick::Buy(key)) => {
-                let interval = if yearly { "year" } else { "month" };
-                self.account.buy(ctx, &key, interval);
-            }
+            Some(Pick::Buy(key)) => self.account.buy(ctx, &key, interval),
+            Some(Pick::Switch(key)) => self.account.switch(ctx, &key, interval),
+            Some(Pick::Keep) => self.account.keep_plan(ctx),
             Some(Pick::Manage) => self.account.manage(ctx),
             None => {}
         }
@@ -330,7 +360,51 @@ impl App {
 enum Pick {
     Yearly(bool),
     Buy(String),
+    Switch(String),
+    Keep,
     Manage,
+}
+
+/// What a plan's card offers in the Plans dialog, for the plan they're on
+/// (if any), billed every `interval` (the tab shown).
+#[derive(Debug, PartialEq)]
+enum Offer {
+    /// No plan yet: "Choose Plus".
+    Choose,
+    /// The plan they're on, as it is.
+    Theirs,
+    /// The plan they're on, changing at the end of the period: the button
+    /// calling that off ("Keep Pro", "Keep yearly").
+    Keep(String),
+    /// What it changes to then, from that day: nothing to press.
+    Coming(String),
+    /// Another plan, or theirs billed the other way ("Switch to Pro",
+    /// "Switch to yearly"), held back while a change waits (`Some(why)`).
+    Switch(String, Option<String>),
+}
+
+fn offer(current: Option<&MyPlan>, plan: &Plan, interval: &str) -> Offer {
+    let Some(c) = current else { return Offer::Choose };
+    let theirs = c.key == plan.key && c.interval == interval;
+    match &c.next {
+        Some(_) if theirs => Offer::Keep(keep_label(c)),
+        Some(n) if n.key == plan.key && n.interval == interval => Offer::Coming(account::date_of(&n.at).unwrap_or_default()),
+        None if theirs => Offer::Theirs,
+        next => {
+            let label = if c.key == plan.key { format!("Switch to {}", billed(interval)) } else { format!("Switch to {}", plan.name) };
+            let why = next.as_ref().map(|n| format!("Your plan changes on {}. Keep it first to choose another", account::date_of(&n.at).unwrap_or_default()));
+            Offer::Switch(label, why)
+        }
+    }
+}
+
+/// The button calling off a change that waits: "Keep Pro", or "Keep yearly"
+/// when only how often it's billed changes.
+fn keep_label(p: &MyPlan) -> String {
+    match &p.next {
+        Some(n) if n.key == p.key => format!("Keep {}", billed(&p.interval)),
+        _ => format!("Keep {}", p.name),
+    }
 }
 
 /// How much less a year costs than twelve months, in percent: the most any
@@ -349,10 +423,11 @@ fn plan_note(plan: Option<&MyPlan>) -> (String, bool) {
         return ("Your last payment didn't go through. Stripe will try again: check your card under Manage plan.".into(), true);
     }
     let what = format!("{} of cloud storage, and links that never stop working.", account::storage(p.storage));
-    match p.period_end.as_deref().and_then(account::date_of) {
-        Some(d) if p.cancels => (format!("{what} It ends on {d}."), false),
-        Some(d) => (format!("{what} Renews on {d}."), false),
-        None => (what, false),
+    match (p.period_end.as_deref().and_then(account::date_of), &p.next) {
+        (Some(d), _) if p.cancels => (format!("{what} It ends on {d}."), false),
+        (_, Some(n)) => (format!("{what} Changes to {}, {}, on {}.", n.name, billed(&n.interval), account::date_of(&n.at).unwrap_or_default()), false),
+        (Some(d), None) => (format!("{what} Renews on {d}."), false),
+        (None, None) => (what, false),
     }
 }
 
@@ -375,7 +450,15 @@ mod tests {
             period_end: period_end.map(str::to_owned),
             cancels,
             past_due,
+            next: None,
         }
+    }
+
+    /// Changing to `key`, billed every `interval`, at the end of the period.
+    fn changing(mut p: MyPlan, key: &str, interval: &str) -> MyPlan {
+        let name = if key == "pro" { "Pro" } else { "Plus" };
+        p.next = Some(account::NextPlan { key: key.into(), name: name.into(), interval: interval.into(), at: "2027-11-30T12:00:00Z".into() });
+        p
     }
 
     #[test]
@@ -386,6 +469,33 @@ mod tests {
         assert!(plan_note(Some(&plus(Some("2027-11-30T10:00:00Z"), true, false))).0.contains("It ends on"));
         let (late, warn) = plan_note(Some(&plus(None, false, true)));
         assert!(warn && late.contains("didn't go through"));
+        // A change that waits says what to, and when, instead of renewing.
+        let changes = plan_note(Some(&changing(plus(Some("2027-11-30T12:00:00Z"), false, false), "plus", "month"))).0;
+        assert!(changes.contains("Changes to Plus, monthly, on 30 November 2027.") && !changes.contains("Renews"), "{changes}");
+    }
+
+    #[test]
+    fn each_plan_offers_what_can_be_done_with_it() {
+        let [plus_plan, pro_plan] = [&known_plans()[0], &known_plans()[1]];
+        // No plan: choose one.
+        assert_eq!(offer(None, pro_plan, "month"), Offer::Choose);
+        // On Plus, yearly: it's theirs on the yearly tab, the other way on
+        // the monthly one, and Pro is a switch either way.
+        let on = plus(None, false, false);
+        assert_eq!(offer(Some(&on), plus_plan, "year"), Offer::Theirs);
+        assert_eq!(offer(Some(&on), plus_plan, "month"), Offer::Switch("Switch to monthly".into(), None));
+        assert_eq!(offer(Some(&on), pro_plan, "year"), Offer::Switch("Switch to Pro".into(), None));
+        // Changing to Plus, monthly at the end of the period: theirs offers
+        // to keep it, the change says when, the rest wait.
+        let down = changing(on.clone(), "plus", "month");
+        assert_eq!(offer(Some(&down), plus_plan, "year"), Offer::Keep("Keep yearly".into()));
+        assert_eq!(offer(Some(&down), plus_plan, "month"), Offer::Coming("30 November 2027".into()));
+        match offer(Some(&down), pro_plan, "month") {
+            Offer::Switch(label, Some(why)) => assert!(label == "Switch to Pro" && why.contains("Keep it first"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        // To another plan: keep that plan, by name.
+        assert_eq!(offer(Some(&changing(on, "pro", "month")), plus_plan, "year"), Offer::Keep("Keep Plus".into()));
     }
 
     #[test]

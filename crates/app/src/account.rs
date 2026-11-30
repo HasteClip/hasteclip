@@ -20,7 +20,10 @@
 //!
 //! Plans are bought in the browser too, on Stripe's Checkout: the app asks
 //! the server for a Checkout page, opens it, and looks at the account every
-//! few seconds until the plan shows up.
+//! few seconds until the plan shows up. Changing plan works the same way, on
+//! Stripe's page confirming the change (with what's due now): a move up
+//! shows up at once, a move down as what the plan changes to at the end of
+//! its period, which can be called off until then ([`Account::keep_plan`]).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -125,6 +128,20 @@ pub(crate) struct MyPlan {
     pub period_end: Option<String>,
     pub cancels: bool,
     pub past_due: bool,
+    /// A change waiting for the end of what's paid for (a move down).
+    #[serde(default)]
+    pub next: Option<NextPlan>,
+}
+
+/// What a plan changes to at the end of its period.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct NextPlan {
+    pub key: String,
+    pub name: String,
+    /// `month` or `year`.
+    pub interval: String,
+    /// When (RFC 3339).
+    pub at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -153,12 +170,24 @@ impl SignIn {
     }
 }
 
-/// A Checkout page open in the browser, for this plan: the account is
-/// looked at every few seconds until the plan shows up (nothing's shown
-/// meanwhile; the app just switches over).
+/// A Stripe page open in the browser: Checkout for a plan, or the page
+/// confirming a change to one. The account is looked at every few seconds
+/// until it shows (nothing's shown meanwhile; the app just switches over).
 pub(crate) struct Buying {
     pub plan: String,
+    /// `month` or `year`.
+    pub interval: String,
+    /// A change to the plan they have (else buying one).
+    pub change: bool,
     pub since: Instant,
+}
+
+/// What a Stripe page is asked for: a plan, how often it's billed, and
+/// whether it changes the plan they have.
+struct Wanted {
+    plan: String,
+    interval: String,
+    change: bool,
 }
 
 /// Something for the app to say or do, from [`Account::pump`].
@@ -168,6 +197,12 @@ pub(crate) enum Event {
     SignedOut,
     /// A plan bought here showed up.
     Bought(String),
+    /// A change made here showed up: the plan, how often it's billed, and
+    /// the day it starts if it waits for the end of the period.
+    Changed { name: String, interval: String, from: Option<String> },
+    /// The change that waited was called off: the plan, and how often it's
+    /// billed, as they stay.
+    Kept { name: String, interval: String },
     /// The plan's last payment didn't go through (said once, as it's found).
     PaymentFailed(String),
     Error(String),
@@ -177,8 +212,11 @@ pub(crate) enum Event {
 enum Reply {
     Me(Result<Me, Fail>),
     Plans(Result<Plans, String>),
-    /// A Stripe page to open: Checkout (for a plan), or the portal.
-    Page(Result<String, String>, Option<String>),
+    /// A Stripe page to open: Checkout or the page confirming a change (for
+    /// what's wanted), or the portal.
+    Page(Result<String, String>, Option<Wanted>),
+    /// The change that waited, called off.
+    Kept(Result<(), String>),
 }
 
 enum Fail {
@@ -204,6 +242,7 @@ pub(crate) struct Account {
     me_job: Option<Receiver<Reply>>,
     plans_job: Option<Receiver<Reply>>,
     page_job: Option<Receiver<Reply>>,
+    keep_job: Option<Receiver<Reply>>,
     /// When the account was last looked at.
     looked: Option<Instant>,
     /// Said at the next [`Account::pump`].
@@ -238,6 +277,7 @@ impl Account {
             me_job: None,
             plans_job: None,
             page_job: None,
+            keep_job: None,
             looked: None,
             events: Vec::new(),
             focused: true,
@@ -355,18 +395,51 @@ impl Account {
         }
         let Some(token) = self.session.as_ref().map(|s| s.token.clone()) else { return };
         let body = serde_json::json!({ "plan": plan, "interval": interval });
-        self.page_job = Some(request(ctx, Some(plan.to_owned()), move |a| a.post(format!("{}/v1/billing/checkout", api())).header("Authorization", format!("Bearer {token}")).send_json(body)));
+        let wanted = Wanted { plan: plan.to_owned(), interval: interval.to_owned(), change: false };
+        self.page_job = Some(request(ctx, Some(wanted), move |a| a.post(format!("{}/v1/billing/checkout", api())).header("Authorization", format!("Bearer {token}")).send_json(body)));
     }
 
-    /// Stripe's page for their plan: change it, their card, cancel.
+    /// Change their plan to `plan`, billed every `interval`: Stripe's page
+    /// confirming it opens in the browser, with what's due now (a move up:
+    /// the difference for the rest of the period), or when it starts (a move
+    /// down waits for the end of the period).
+    pub(crate) fn switch(&mut self, ctx: &egui::Context, plan: &str, interval: &str) {
+        let Some(token) = self.session.as_ref().map(|s| s.token.clone()) else { return };
+        let body = serde_json::json!({ "plan": plan, "interval": interval });
+        let wanted = Wanted { plan: plan.to_owned(), interval: interval.to_owned(), change: true };
+        self.page_job = Some(request(ctx, Some(wanted), move |a| a.post(format!("{}/v1/billing/switch", api())).header("Authorization", format!("Bearer {token}")).send_json(body)));
+    }
+
+    /// Call off the change waiting for the end of the period: the plan goes
+    /// on as it is.
+    pub(crate) fn keep_plan(&mut self, ctx: &egui::Context) {
+        let Some(token) = self.session.as_ref().map(|s| s.token.clone()) else { return };
+        if self.keep_job.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let got = match agent().post(format!("{}/v1/billing/keep", api())).header("Authorization", format!("Bearer {token}")).send_empty() {
+                Err(_) => Err(OFFLINE.to_owned()),
+                Ok(r) if r.status().is_success() => Ok(()),
+                Ok(mut r) => Err(error_of(&mut r)),
+            };
+            let _ = tx.send(Reply::Kept(got));
+            ctx.request_repaint();
+        });
+        self.keep_job = Some(rx);
+    }
+
+    /// Stripe's page for their plan: their card, receipts, cancelling.
     pub(crate) fn manage(&mut self, ctx: &egui::Context) {
         let Some(token) = self.session.as_ref().map(|s| s.token.clone()) else { return };
         self.page_job = Some(request(ctx, None, move |a| a.post(format!("{}/v1/billing/manage", api())).header("Authorization", format!("Bearer {token}")).send_empty()));
     }
 
-    /// A Stripe page is being asked for.
+    /// A Stripe page is being asked for, or a change called off.
     pub(crate) fn opening(&self) -> bool {
-        self.page_job.is_some()
+        self.page_job.is_some() || self.keep_job.is_some()
     }
 
     /// Look at the account soon: the window came back to the front (from
@@ -437,10 +510,8 @@ impl Account {
                     match r {
                         Ok(me) => {
                             self.offline = false;
-                            if let Some(b) = &self.buying
-                                && me.plan.as_ref().is_some_and(|p| p.key == b.plan)
-                            {
-                                events.push(Event::Bought(me.plan.as_ref().map(|p| p.name.clone()).unwrap_or_default()));
+                            if let Some(e) = self.buying.as_ref().and_then(|b| arrived(b, me.plan.as_ref())) {
+                                events.push(e);
                                 self.buying = None;
                             }
                             let was_late = self.me.as_ref().and_then(|m| m.plan.as_ref()).is_some_and(|p| p.past_due);
@@ -477,11 +548,11 @@ impl Account {
         if let Some(rx) = &self.page_job {
             match rx.try_recv() {
                 Err(TryRecvError::Empty) => {}
-                Ok(Reply::Page(Ok(url), plan)) => {
+                Ok(Reply::Page(Ok(url), wanted)) => {
                     self.page_job = None;
                     open(ctx, url);
-                    if let Some(plan) = plan {
-                        self.buying = Some(Buying { plan, since: Instant::now() });
+                    if let Some(w) = wanted {
+                        self.buying = Some(Buying { plan: w.plan, interval: w.interval, change: w.change, since: Instant::now() });
                         self.looked = None;
                     }
                 }
@@ -490,6 +561,28 @@ impl Account {
                     events.push(Event::Error(e));
                 }
                 Ok(_) | Err(TryRecvError::Disconnected) => self.page_job = None,
+            }
+        }
+        if let Some(rx) = &self.keep_job {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                Ok(Reply::Kept(Ok(()))) => {
+                    self.keep_job = None;
+                    // The server wrote it down before it answered: shown at
+                    // once, and the account looked at again (not trusting a
+                    // look that was already on its way).
+                    if let Some(p) = self.me.as_mut().and_then(|m| m.plan.as_mut()) {
+                        p.next = None;
+                        events.push(Event::Kept { name: p.name.clone(), interval: p.interval.clone() });
+                    }
+                    self.me_job = None;
+                    self.looked = None;
+                }
+                Ok(Reply::Kept(Err(e))) => {
+                    self.keep_job = None;
+                    events.push(Event::Error(e));
+                }
+                Ok(_) | Err(TryRecvError::Disconnected) => self.keep_job = None,
             }
         }
         if self.buying.as_ref().is_some_and(|b| b.since.elapsed() > BUYING_FOR) {
@@ -590,7 +683,7 @@ fn error_of(res: &mut ureq::http::Response<ureq::Body>) -> String {
 const OFFLINE: &str = "HasteClip's server can't be reached. Check your connection";
 
 /// Ask for a Stripe page (`{"url": …}`) in the background.
-fn request(ctx: &egui::Context, plan: Option<String>, send: impl FnOnce(&ureq::Agent) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> + Send + 'static) -> Receiver<Reply> {
+fn request(ctx: &egui::Context, wanted: Option<Wanted>, send: impl FnOnce(&ureq::Agent) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> + Send + 'static) -> Receiver<Reply> {
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -603,10 +696,22 @@ fn request(ctx: &egui::Context, plan: Option<String>, send: impl FnOnce(&ureq::A
             Ok(mut r) if r.status().is_success() => r.body_mut().read_json::<Page>().map(|p| p.url).map_err(|e| e.to_string()),
             Ok(mut r) => Err(error_of(&mut r)),
         };
-        let _ = tx.send(Reply::Page(got, plan));
+        let _ = tx.send(Reply::Page(got, wanted));
         ctx.request_repaint();
     });
     rx
+}
+
+/// What a plan bought or changed here coming through says, if `plan` (as
+/// the server says it is now) has it: on it now, or changing to it at the
+/// end of the period.
+fn arrived(b: &Buying, plan: Option<&MyPlan>) -> Option<Event> {
+    let p = plan?;
+    if p.key == b.plan && p.interval == b.interval {
+        return Some(if b.change { Event::Changed { name: p.name.clone(), interval: p.interval.clone(), from: None } } else { Event::Bought(p.name.clone()) });
+    }
+    let n = p.next.as_ref().filter(|n| b.change && n.key == b.plan && n.interval == b.interval)?;
+    Some(Event::Changed { name: n.name.clone(), interval: n.interval.clone(), from: Some(date_of(&n.at).unwrap_or_default()) })
 }
 
 fn fetch_me(token: &str) -> Result<Me, Fail> {
@@ -843,6 +948,11 @@ pub(crate) fn open(ctx: &egui::Context, url: String) {
     ctx.open_url(egui::OpenUrl::new_tab(url));
 }
 
+/// `monthly` or `yearly`: how often a plan's billed.
+pub(crate) fn billed(interval: &str) -> &'static str {
+    if interval == "year" { "yearly" } else { "monthly" }
+}
+
 /// When a plan renews or ends, as a date: "30 November 2027".
 pub(crate) fn date_of(rfc3339: &str) -> Option<String> {
     let t = chrono::DateTime::parse_from_rfc3339(rfc3339).ok()?;
@@ -1049,5 +1159,30 @@ mod tests {
         assert_eq!(storage(500_000_000_000), "500 GB");
         assert_eq!(storage(1_000_000_000_000), "1 TB");
         assert_eq!(date_of("2027-11-30T10:00:00Z").map(|d| d.ends_with("2027")), Some(true));
+    }
+
+    #[test]
+    fn a_plan_bought_or_changed_here_is_seen_when_it_arrives() {
+        let plan = |key: &str, interval: &str, next: Option<(&str, &str)>| MyPlan {
+            key: key.into(),
+            name: if key == "pro" { "Pro".into() } else { "Plus".into() },
+            interval: interval.into(),
+            storage: 0,
+            period_end: None,
+            cancels: false,
+            past_due: false,
+            next: next.map(|(k, i)| NextPlan { key: k.into(), name: "Plus".into(), interval: i.into(), at: "2027-11-30T12:00:00Z".into() }),
+        };
+        let wanting = |key: &str, interval: &str, change: bool| Buying { plan: key.into(), interval: interval.into(), change, since: Instant::now() };
+        // Bought: the plan, billed as chosen.
+        assert!(matches!(arrived(&wanting("plus", "year", false), Some(&plan("plus", "year", None))), Some(Event::Bought(n)) if n == "Plus"));
+        assert!(arrived(&wanting("plus", "year", false), Some(&plan("plus", "month", None))).is_none(), "billed the other way");
+        assert!(arrived(&wanting("plus", "year", false), None).is_none());
+        // Changed now (a move up), or at the end of the period (a move down).
+        assert!(matches!(arrived(&wanting("pro", "month", true), Some(&plan("pro", "month", None))), Some(Event::Changed { from: None, .. })));
+        let later = arrived(&wanting("plus", "month", true), Some(&plan("pro", "month", Some(("plus", "month")))));
+        assert!(matches!(later, Some(Event::Changed { from: Some(d), .. }) if d.ends_with("2027")));
+        // Not yet.
+        assert!(arrived(&wanting("plus", "month", true), Some(&plan("pro", "month", None))).is_none());
     }
 }
