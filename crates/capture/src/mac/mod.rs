@@ -28,6 +28,10 @@ pub fn probe_encoder(width: usize, height: usize) -> String {
     crate::sck::probe_encoder(width, height)
 }
 
+pub fn av1_decode_available() -> bool {
+    decode::av1_decode_available()
+}
+
 /// A display's current mode, by id (`None`: the main display), else the
 /// main display's.
 fn display_mode(id: Option<&str>) -> Option<objc2_core_foundation::CFRetained<objc2_core_graphics::CGDisplayMode>> {

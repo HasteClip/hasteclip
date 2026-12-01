@@ -51,13 +51,16 @@ use super::decode::{Decoder, Output};
 use super::gpu::{FramePool, kernels, plane_texture};
 use super::video::Buffer;
 use crate::export::{Job, Timeline, lanczos};
-use crate::mp4mux::{AvcConfig, Muxer, Spec};
+use crate::mp4mux::{AvcConfig, Muxer, Spec, VideoConfig};
 use crate::shutter::Shutter;
 
 /// Make `job`'s picture (no sound) at `dest`, an MP4. `Ok(false)` where it
 /// can't be made here (a clip VideoToolbox can't decode): ffmpeg makes it
 /// then.
 pub(crate) fn render_video(job: &Job, dest: &Path, progress: &dyn Fn(f32)) -> Result<bool> {
+    if job.codec == crate::VideoCodec::Av1 {
+        return Ok(false);
+    }
     if job.out_fps == 0 || job.size.0 < 2 || job.size.1 < 2 || job.parts.is_empty() || job.fps <= 0.0 {
         return Ok(false);
     }
@@ -819,7 +822,7 @@ impl Writer {
                 ensure!(e.frame == frames as i64, "the encoder gave frame {} where {frames} was next", e.frame);
                 if mux.is_none() {
                     ensure!(e.key, "the encoder's first frame isn't a keyframe");
-                    mux = Some(Muxer::create(&path, &spec, e.config.clone().context("no parameter sets")?, true)?);
+                    mux = Some(Muxer::create(&path, &spec, VideoConfig::Avc(e.config.clone().context("no parameter sets")?), true)?);
                 }
                 let mux = mux.as_mut().context("no file")?;
                 mux.video(Arc::from(e.data), e.frame as f64 / spec.fps as f64, e.key)?;

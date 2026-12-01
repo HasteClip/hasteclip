@@ -547,14 +547,15 @@ impl Player {
 
         let (still_tx, still_rx) = still_worker(ctx, source, nv12_size(&info));
 
-        let video = open_video(ctx, source, info.fps);
+        let use_proxy = crate::proxy::needs_proxy(&info);
+        let video = if use_proxy { None } else { open_video(ctx, source, info.fps) };
         // Played from the cloud: no proxy (it would read the whole clip again
         // while its copy comes down; the player moves onto that).
         let proxy = (video.is_none() && !media::is_url(source)).then(|| Proxy::build(ctx, source, info.fps, total_frames(&info)));
         // `HASTECLIP_SCRUB_ENGINE=0`: scrub through the playback decoder
         // instead, to compare (as it does where the engine can't start).
         #[cfg(hw_decode)]
-        let scrub_opening = video.as_ref().filter(|_| scrubs && std::env::var_os("HASTECLIP_SCRUB_ENGINE").is_none_or(|v| v != "0")).map(|_| open_engine(ctx, source, &info));
+        let scrub_opening = video.as_ref().filter(|_| scrubs && !use_proxy && std::env::var_os("HASTECLIP_SCRUB_ENGINE").is_none_or(|v| v != "0")).map(|_| open_engine(ctx, source, &info));
         #[cfg(not(hw_decode))]
         let _ = scrubs;
         Self {
@@ -2373,7 +2374,7 @@ mod tests {
     #[test]
     fn seeking_to_a_frame_lands_on_it() {
         for fps in [60.0, 107760.0 / 1799.0, 43128.0 / 719.0, 30000.0 / 1001.0, 144.0] {
-            let info = ClipInfo { duration: 120.0, fps, width: 2, height: 2, video_kbps: None, audio: Vec::new(), id: None, bt601: false };
+            let info = ClipInfo { duration: 120.0, fps, width: 2, height: 2, codec: media::VideoCodec::H264, video_kbps: None, audio: Vec::new(), id: None, bt601: false };
             for k in 0..(120.0 * fps) as u64 - 1 {
                 let t = info.snap(k as f64 / fps + 1e-9) + 1e-6;
                 let back = to_samples(t) as f64 / PREVIEW_RATE as f64;

@@ -29,7 +29,7 @@ use windows::core::{Interface, PCSTR, s};
 
 use super::d3d::Gpu;
 use super::decode::{Decoder, Surface};
-use super::h264::{self, Setup};
+use super::encode::{self, Setup};
 use crate::export::{Job, Timeline, lanczos};
 use crate::mp4file::Layout;
 use crate::mp4mux::Spec;
@@ -42,6 +42,11 @@ use crate::writer::Writer;
 pub(crate) fn render_video(job: &Job, dest: &Path, progress: &dyn Fn(f32)) -> Result<bool> {
     let (w, h) = job.size;
     if job.out_fps == 0 || w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 || job.parts.is_empty() || job.fps <= 0.0 {
+        return Ok(false);
+    }
+    if job.codec == crate::VideoCodec::Av1
+        && (job.fit || !crate::av1_support().hardware || std::env::var("HASTECLIP_ENCODER").ok().is_some_and(|o| o != "mf"))
+    {
         return Ok(false);
     }
     let mut decoder = match Decoder::open_nv12(job.source) {
@@ -820,7 +825,7 @@ impl Readback {
 /// Where the frames go: the card's encoder into our MP4 writer, or x264
 /// (through ffmpeg) writing the file itself.
 enum Encoder {
-    Card { encoder: h264::Encoder, writer: Writer, targets: Vec<[ID3D11RenderTargetView; 2]> },
+    Card { encoder: encode::Encoder, writer: Writer, targets: Vec<[ID3D11RenderTargetView; 2]> },
     X264 { child: Child, stdin: ChildStdin, readback: Readback, buf: Vec<u8>, holds: Option<u64> },
 }
 
@@ -833,8 +838,8 @@ impl Encoder {
         if !job.fit && card {
             let spec = Spec { width: w, height: h, fps: job.out_fps, audio_titles: Vec::new(), audio_bitrate: 0, comment: String::new(), mov: false, reorder: 0 };
             let writer = Writer::record(partial.to_path_buf(), Layout { spec }, job.out_fps);
-            let setup = Setup { fps: job.out_fps, kbps: job.kbps.max(100), hardware: true, export: true, stream: None };
-            let started = h264::Encoder::start_with(gpu, w, h, setup, writer.tx.clone()).and_then(|encoder| {
+            let setup = Setup { codec: job.codec, mode: crate::EncoderMode::HardwareOnly, fps: job.out_fps, kbps: job.kbps.max(100), export: true, stream: None };
+            let started = encode::Encoder::start_with(gpu, w, h, setup, writer.tx.clone()).and_then(|encoder| {
                 let targets = encoder.pool.textures.iter().map(|t| planes_drawn(gpu, t)).collect::<Result<Vec<_>>>()?;
                 Ok((encoder, targets))
             });
@@ -843,8 +848,12 @@ impl Encoder {
                     eprintln!("export: encoding with {} ({w}x{h} at {} fps, {} kb/s)", encoder.name, job.out_fps, job.kbps);
                     return Ok(Self::Card { encoder, writer, targets });
                 }
+                Err(e) if job.codec == crate::VideoCodec::Av1 => return Err(e),
                 Err(e) => eprintln!("export: the graphics card's encoder didn't start: {e:#}"),
             }
+        }
+        if job.codec == crate::VideoCodec::Av1 {
+            bail!("hardware AV1 export not available");
         }
         // x264: the best in few bits (a size to fit), or where the card
         // has no encoder. B-frames and all, ffmpeg writing the file.

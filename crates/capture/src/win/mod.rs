@@ -31,7 +31,7 @@ pub(crate) mod export;
 pub mod decode;
 pub(crate) mod direct;
 pub mod gpu;
-mod h264;
+mod encode;
 pub mod hook;
 mod layers;
 mod loopback;
@@ -54,6 +54,14 @@ pub use camera::{keep_open as keep_camera_open, list_cameras, open_camera_settin
 pub(crate) use camera::{controls as camera_controls, picture as camera_picture, set_control as set_camera_control};
 pub use system::{app_window_size, cursor_state, display_bounds, foreground_app_path, foreground_exe, list_apps, list_screens, list_windowed_apps};
 pub(crate) use system::display_pixels;
+
+pub fn av1_support() -> crate::Av1Support {
+    encode::av1_support()
+}
+
+pub fn av1_decode_available() -> bool {
+    direct::av1_decode_available()
+}
 
 use crate::mixer::{self, Clock, LiveAudio, MixChange, MixInput};
 use crate::mp4mux::Spec;
@@ -86,8 +94,8 @@ impl Recorder for WinRecorder {
         self.outputs.start(mode, settings, |s, mov| Session::start(s, &live, mov))
     }
 
-    fn save_clip(&mut self, dir: &Path) -> Result<crate::PendingClip> {
-        self.outputs.save_clip(dir)
+    fn save_clip_of(&mut self, dir: &Path, seconds: Option<u32>) -> Result<crate::PendingClip> {
+        self.outputs.save_clip(dir, seconds)
     }
 
     fn stop(&mut self, mode: Mode, dir: Option<&Path>) -> Result<Option<PathBuf>> {
@@ -221,7 +229,7 @@ struct StreamOut {
     /// At a fraction of the frame rate, with frame blending on: the frames
     /// in its own time averaged (`StreamBlend`), and converted from that.
     blended: Option<(StreamBlend, d3d::Converter)>,
-    encoder: h264::Encoder,
+    encoder: encode::Encoder,
     size: (u32, u32),
     every: i64,
     /// Frames its encoder couldn't take.
@@ -343,8 +351,15 @@ impl Capture for Session {
         for (i, r) in renditions.iter().enumerate() {
             let every = (self.fps / r.fps.max(1)).max(1) as i64;
             let (width, height) = crate::output_size(self.size.0, self.size.1, r.short_side);
-            let setup = h264::Setup { fps: r.fps, kbps: r.kbps, hardware: from.hardware, export: false, stream: Some(i) };
-            let encoder = h264::Encoder::start_with(&from.gpu, width, height, setup, self.writer_tx.clone())?;
+            let setup = encode::Setup {
+                codec: crate::VideoCodec::H264,
+                mode: if from.hardware { crate::EncoderMode::Auto } else { crate::EncoderMode::Software },
+                fps: r.fps,
+                kbps: r.kbps,
+                export: false,
+                stream: Some(i),
+            };
+            let encoder = encode::Encoder::start_with(&from.gpu, width, height, setup, self.writer_tx.clone())?;
             let direct = d3d::Converter::new(&from.gpu, &from.average, camera(), true, &encoder.pool.textures, true, width, height, r.fps, from.screen.clone())?;
             let blended = if every > 1 {
                 let b = StreamBlend::new(&from.gpu, &from.average)?;
@@ -431,7 +446,7 @@ impl Session {
             );
             session.mixer = Some((stop, mixer));
 
-            let encoder = h264::Encoder::start(&gpu, width, height, s, session.writer_tx.clone())?;
+            let encoder = encode::Encoder::start(&gpu, width, height, s, session.writer_tx.clone())?;
             session.apps = picture_source.apps();
             // The screen is captured fast enough for every look to find a new
             // picture: without blending, four times the frame rate; with
@@ -468,7 +483,7 @@ impl Session {
                 average: blend.average.clone(),
                 feeds: feeds.clone(),
                 screen: s.screen.clone(),
-                hardware: s.use_hardware,
+                hardware: s.encoder != crate::EncoderMode::Software,
             });
             let ctl = PacerCtl { blend: session.blend_ctl.clone(), stream: session.stream_ctl.clone() };
             session.pacer = Some(spawn_blend_pacer(s.fps, (width, height), looks, shutter, latest, blend, converter, encoder, preview, Some(feeds), s.screen.clone(), clock, ctl)?);
@@ -2289,7 +2304,7 @@ struct BlendPacer {
     /// How late pictures come in, lately.
     lateness: Lateness,
     converter: d3d::Converter,
-    encoder: h264::Encoder,
+    encoder: encode::Encoder,
     preview: d3d::Previewer,
     /// The other layers' pictures, followed each frame.
     feeds: Option<Arc<layers::Feeds>>,
@@ -2416,9 +2431,9 @@ impl EncodeDiag {
             return;
         }
         use std::sync::atomic::Ordering::Relaxed;
-        let held_max = h264::HELD_MAX_US.swap(0, Relaxed) as f64 / 1000.0;
-        let held_n = h264::HELD_N.swap(0, Relaxed).max(1);
-        let held_avg = h264::HELD_SUM_US.swap(0, Relaxed) as f64 / 1000.0 / held_n as f64;
+        let held_max = encode::HELD_MAX_US.swap(0, Relaxed) as f64 / 1000.0;
+        let held_n = encode::HELD_N.swap(0, Relaxed).max(1);
+        let held_avg = encode::HELD_SUM_US.swap(0, Relaxed) as f64 / 1000.0 / held_n as f64;
         if self.verbose || self.pool_empty + self.queue_full + self.caught_up > 0 {
             self.gpu_ms.sort_by(f64::total_cmp);
             let pct = |p: f64| self.gpu_ms.get(((self.gpu_ms.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(f64::NAN);
@@ -3007,7 +3022,7 @@ fn spawn_blend_pacer(
     latest: Arc<d3d::Latest>,
     blend: FrameBlend,
     converter: d3d::Converter,
-    encoder: h264::Encoder,
+    encoder: encode::Encoder,
     preview: d3d::Previewer,
     feeds: Option<Arc<layers::Feeds>>,
     screen: crate::SharedScreen,
@@ -3389,7 +3404,8 @@ mod tests {
             blend_shape: crate::BlendShape::Even,
             video_bitrate_kbps: 12000,
             size: crate::VideoSize { short_side: Some(1080), shape: None, exact: None },
-            use_hardware: true,
+            codec: crate::VideoCodec::H264,
+            encoder: crate::EncoderMode::Auto,
             replay_seconds: 10,
             video: VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() },
             away_screen: None,
@@ -3465,7 +3481,8 @@ mod tests {
             blend_shape: crate::BlendShape::Even,
             video_bitrate_kbps: 4000,
             size: crate::VideoSize { short_side: Some(720), shape: Some(crate::Shape { w: 1, h: 1, framing: crate::Framing::Fill }), exact: None },
-            use_hardware: true,
+            codec: crate::VideoCodec::H264,
+            encoder: crate::EncoderMode::Auto,
             replay_seconds: 5,
             video: video.clone(),
             away_screen: None,
@@ -3600,7 +3617,8 @@ mod tests {
             blend_shape: crate::BlendShape::Even,
             video_bitrate_kbps: 2000,
             size: crate::VideoSize { short_side: Some(360), shape: None, exact: None },
-            use_hardware: true,
+            codec: crate::VideoCodec::H264,
+            encoder: crate::EncoderMode::Auto,
             replay_seconds: 5,
             video: VideoSource::Screen { id: id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method },
             away_screen: None,
@@ -3684,7 +3702,8 @@ mod tests {
             blend_shape: crate::BlendShape::Even,
             video_bitrate_kbps: 2000,
             size: crate::VideoSize { short_side: Some(360), shape: None, exact: None },
-            use_hardware: true,
+            codec: crate::VideoCodec::H264,
+            encoder: crate::EncoderMode::Auto,
             replay_seconds: 5,
             video: VideoSource::Screen { id: id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method },
             away_screen: None,
@@ -3764,7 +3783,8 @@ mod tests {
             blend_shape: crate::BlendShape::Even,
             video_bitrate_kbps: 2000,
             size: crate::VideoSize { short_side: Some(360), shape: None, exact: None },
-            use_hardware: true,
+            codec: crate::VideoCodec::H264,
+            encoder: crate::EncoderMode::Auto,
             replay_seconds: 5,
             video: VideoSource::Screen { id: id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method },
             away_screen: None,
