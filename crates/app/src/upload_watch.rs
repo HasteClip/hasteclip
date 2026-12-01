@@ -415,6 +415,47 @@ pub(crate) mod tests {
         TcpListener::bind("127.0.0.1:0").unwrap()
     }
 
+    /// The same small buffer on a connection the listener took: macOS 15
+    /// grows a taken connection's own (as fast as the test sends) unless it's
+    /// set there too, and then confirms in fits of hundreds of kB (macOS 26
+    /// 27, here, keeps the listener's).
+    #[cfg(unix)]
+    pub(crate) fn small_buffer(stream: &std::net::TcpStream) {
+        use std::os::fd::AsRawFd;
+        let size: libc::c_int = 64 * 1024;
+        // SAFETY: an int option on a socket we own.
+        unsafe { libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, (&raw const size).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+    }
+    #[cfg(not(unix))]
+    pub(crate) fn small_buffer(_: &std::net::TcpStream) {}
+
+    /// `go` on `lane`, and what its connections said meanwhile, every 50 ms
+    /// as it changed, for a failure to show: when (ms), confirmed / waiting
+    /// (kB), and the resend wait (ms).
+    fn traced<T: Send>(lane: &Lane, go: impl FnOnce() -> T + Send) -> (T, String) {
+        let done = AtomicBool::new(false);
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            let tracer = s.spawn(|| {
+                let (mut out, mut last) = (Vec::new(), None);
+                while !done.load(Ordering::Relaxed) {
+                    for (_, st) in lane.sockets.stats() {
+                        let now = (st.acked / 1000, st.waiting / 1000, st.rto.as_millis());
+                        if last != Some(now) {
+                            out.push(format!("{}:{}/{}/{}", t0.elapsed().as_millis(), now.0, now.1, now.2));
+                            last = Some(now);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                out.join(" ")
+            });
+            let r = go();
+            done.store(true, Ordering::Relaxed);
+            (r, tracer.join().unwrap())
+        })
+    }
+
     /// A plain HTTP server for one PUT: reads the headers, then the body at
     /// `rate` bytes a second, stopping for good at `stop_at` bytes (it stays
     /// connected, reading nothing), and answers 200 once it has it all.
@@ -423,6 +464,7 @@ pub(crate) mod tests {
         let url = format!("http://{}/part", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
             let (mut c, _) = listener.accept().unwrap();
+            small_buffer(&c);
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
             while !head.ends_with(b"\r\n\r\n") && c.read(&mut byte).unwrap_or(0) == 1 {
@@ -461,9 +503,9 @@ pub(crate) mod tests {
         let body = vec![7u8; 1_000_000];
         let seen = Mutex::new(Vec::new());
         let t0 = Instant::now();
-        let (res, stalled) = lane.watch(1, |n| seen.lock().unwrap().push((t0.elapsed(), n)), |agent| agent.put(&url).send(&body[..]));
+        let ((res, stalled), raw) = traced(&lane, || lane.watch(1, |n| seen.lock().unwrap().push((t0.elapsed(), n)), |agent| agent.put(&url).send(&body[..])));
         let _ = server.join();
-        assert!(!stalled, "a slow upload taken for a stall");
+        assert!(!stalled, "a slow upload taken for a stall ({raw})");
         assert_eq!(res.unwrap().status(), 200);
         let seen = seen.into_inner().unwrap();
         // It moves all the way through, a little at a time, as the server
@@ -488,11 +530,11 @@ pub(crate) mod tests {
         let lane = Lane::new();
         let body = vec![7u8; 1_000_000];
         let t0 = Instant::now();
-        let (res, stalled) = lane.watch(1, |_| {}, |agent| agent.put(&url).send(&body[..]));
+        let ((res, stalled), raw) = traced(&lane, || lane.watch(1, |_| {}, |agent| agent.put(&url).send(&body[..])));
         let took = t0.elapsed();
-        assert!(stalled, "the stop wasn't seen");
+        assert!(stalled, "the stop wasn't seen ({raw})");
         assert!(res.is_err());
         // About 1 s to stop, then a few of its normal pauses.
-        assert!(took < Duration::from_secs(10), "seen after {took:?}");
+        assert!(took < Duration::from_secs(10), "seen after {took:?} ({raw})");
     }
 }
