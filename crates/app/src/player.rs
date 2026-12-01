@@ -26,6 +26,7 @@ use media::pcm::Pcm;
 use media::{ClipInfo, PREVIEW_RATE, TrackEdit};
 
 use crate::proxy::Proxy;
+use capture::sound_output::{Heard, Kept};
 #[cfg(hw_decode)]
 use capture::decode::Picture;
 #[cfg(hw_decode)]
@@ -235,9 +236,9 @@ struct Shared {
     /// those steps, so this says when the next frame can come up.
     moved_at_us: AtomicU64,
     step_us: AtomicU64,
-    /// When the sound output last called back, playing or not ([`uptime`],
-    /// µs): one that stops calling back is opened again ([`Output`]).
-    heard_at_us: AtomicU64,
+    /// When the sound output last called back, playing or not: one that
+    /// stops calling back is opened again ([`Output`]).
+    heard: Arc<Heard>,
     /// Why there's no sound output, while there's none ([`Output`]).
     output_error: Mutex<Option<String>>,
     /// How fast it plays (1.0 = as recorded), as `f32` bits.
@@ -292,7 +293,7 @@ impl Shared {
             pcm: Mutex::new(pcm),
             moved_at_us: AtomicU64::new(0),
             step_us: AtomicU64::new(0),
-            heard_at_us: AtomicU64::new(0),
+            heard: Arc::default(),
             output_error: Mutex::new(None),
             speed: AtomicU32::new(1.0f32.to_bits()),
             listen: AtomicU32::new(1.0f32.to_bits()),
@@ -2149,28 +2150,15 @@ fn shared_for(pcm: Arc<Pcm>, gains: Vec<TrackEdit>) -> Arc<Shared> {
     Arc::new(Shared::new(Mix { tracks: gains, track_levels: vec![(0.0, 0.0); n], master_level: (0.0, 0.0), master_stereo: Default::default() }, pcm))
 }
 
-/// What a sound output's stream tells its keeper ([`keep_output`]).
-enum Wake {
-    /// The stream opened `n`th reported this (cpal says it from the
-    /// stream's own thread, which mustn't wait on the log).
-    Error(u64, cpal::Error),
-    /// Let go of the stream, and end.
-    Stop,
-}
-
 /// The sound output a player plays through: a stream on the default output
-/// device, kept by a thread of its own ([`keep_output`]). The stream stops
-/// when its device goes away (Bluetooth headphones drop their stereo
-/// endpoint when something opens their mic, or go to another device), or
-/// has to be opened again when another device becomes the default: either
-/// way it's opened again, on the default, and while that fails, tried again
-/// now and then. The clock runs on by itself meanwhile
-/// ([`Shared::ran_on`]): it ran on the sound alone, so a player whose
+/// device, kept open through device changes by a thread of its own
+/// ([`capture::sound_output`]). The clock runs on by itself while there's
+/// none ([`Shared::ran_on`]): it ran on the sound alone, so a player whose
 /// device had gone stood on its first frame when play was pressed.
 /// Dropped, it's silent at once, and its thread lets go of the stream.
 struct Output {
     shared: Arc<Shared>,
-    tell: Sender<Wake>,
+    _kept: Option<Kept>,
 }
 
 impl Output {
@@ -2178,27 +2166,22 @@ impl Output {
     /// is woken when whether there's sound changes (for the words saying
     /// there's none).
     fn start(shared: Arc<Shared>, repaint: Option<egui::Context>) -> Self {
-        let (tell, wake) = mpsc::channel();
-        let errors = tell.clone();
-        let kept = shared.clone();
-        let started = std::thread::Builder::new().name("sound output".into()).spawn(move || {
-            let changed = || {
+        let (playing, told) = (shared.clone(), shared.clone());
+        let kept = Kept::start(
+            "sound output",
+            shared.heard.clone(),
+            move |_, errors| start_audio(playing.clone(), errors),
+            move |why| {
+                told.set_output_error(why.map(str::to_owned));
                 if let Some(ctx) = &repaint {
                     ctx.request_repaint();
                 }
-            };
-            let open = |n: u64| {
-                let errors = errors.clone();
-                start_audio(kept.clone(), move |e| {
-                    let _ = errors.send(Wake::Error(n, e));
-                })
-            };
-            keep_output(&kept, &wake, KEEPING, open, changed);
-        });
-        if let Err(e) = started {
+            },
+        );
+        let kept = kept.inspect_err(|e| {
             shared.set_output_error(Some(format!("couldn't start its thread: {e}")));
-        }
-        Self { shared, tell }
+        });
+        Self { shared, _kept: kept.ok() }
     }
 }
 
@@ -2206,151 +2189,7 @@ impl Drop for Output {
     fn drop(&mut self) {
         self.shared.playing.store(false, Ordering::Relaxed);
         self.shared.scrubbing.store(false, Ordering::Relaxed);
-        let _ = self.tell.send(Wake::Stop);
     }
-}
-
-/// How [`keep_output`] goes about it.
-#[derive(Debug, Clone, Copy)]
-struct Keeping {
-    /// How often it looks at the stream.
-    look: std::time::Duration,
-    /// A stream that hasn't called back for this long has stopped (cpal
-    /// doesn't always say: a WASAPI stream whose device went away can wait
-    /// for its next buffer forever). Callbacks come every 10-100 ms on
-    /// every system, playing or not.
-    silent: std::time::Duration,
-    /// After an output that wouldn't open (or opened and never called
-    /// back): the first wait before the next try, doubling up to `most`.
-    retry: std::time::Duration,
-    most: std::time::Duration,
-    /// An output that has opened before says why it won't open again only
-    /// once it's failed this long: a device changing over opens again in a
-    /// moment, without the words saying there's no sound flashing up (and
-    /// what's under them jumping). One that never opened says it at once.
-    quiet: std::time::Duration,
-}
-
-const KEEPING: Keeping = Keeping {
-    look: std::time::Duration::from_millis(250),
-    silent: std::time::Duration::from_secs(3),
-    retry: std::time::Duration::from_millis(250),
-    most: std::time::Duration::from_secs(5),
-    quiet: std::time::Duration::from_secs(1),
-};
-
-/// Keep `shared`'s sound output open until told to stop: open it with
-/// `open(n)` (the `n`th stream; its errors come back on `wake` as
-/// [`Wake::Error`]`(n, ..)`), and open it again when it stops working.
-/// `changed`: whether there's sound changed ([`Shared::output_error`]).
-///
-/// Every error cpal reports has it opened again but a dropout (`Xrun`),
-/// the default device changing with the stream following it
-/// (`DeviceChanged`, macOS) and real-time priority refused: the others end
-/// the stream, or say it must be opened again. Windows says the latter
-/// whenever the default device changes, as it does when AirPods' mic opens:
-/// their stereo endpoint goes, and a stream on it stops calling back.
-/// Linux (ALSA) and macOS say "not available" when the device is gone (on
-/// macOS, the default, with none to take its place).
-fn keep_output<S>(shared: &Shared, wake: &Receiver<Wake>, keeping: Keeping, mut open: impl FnMut(u64) -> Result<(S, String), String>, changed: impl Fn()) {
-    use std::time::{Duration, Instant};
-    // The stream, which it is, and when it opened (µs).
-    let mut stream: Option<(u64, S, f64)> = None;
-    let mut opened = 0u64;
-    let mut next_try = Instant::now();
-    // Before the try after one that fails: 0 while the output works.
-    let mut wait = Duration::ZERO;
-    // The last stream was let go of: say so when one's open again.
-    let mut lost = false;
-    // The last failure to open logged, to log each once.
-    let mut said = String::new();
-    // A stream has opened; since when opening has failed, if it is.
-    let mut ever = false;
-    let mut failing_since: Option<Instant> = None;
-    let mut dropouts = 0u32;
-    let backoff = |wait: &mut Duration| {
-        *wait = (*wait * 2).clamp(keeping.retry, keeping.most);
-        *wait
-    };
-    loop {
-        if stream.is_none() && Instant::now() >= next_try {
-            opened += 1;
-            match open(opened) {
-                Ok((s, what)) => {
-                    if std::mem::take(&mut lost) {
-                        eprintln!("{} sound output: open again, on {what}", clock_time());
-                    } else {
-                        trace!("sound output: {what}");
-                    }
-                    said.clear();
-                    (ever, failing_since) = (true, None);
-                    stream = Some((opened, s, uptime_us()));
-                    if shared.set_output_error(None) {
-                        changed();
-                    }
-                }
-                Err(e) => {
-                    if e != said {
-                        eprintln!("{} sound output: {e}", clock_time());
-                        said = e.clone();
-                    }
-                    next_try = Instant::now() + backoff(&mut wait);
-                    let since = *failing_since.get_or_insert_with(Instant::now);
-                    if (!ever || since.elapsed() >= keeping.quiet) && shared.set_output_error(Some(e)) {
-                        changed();
-                    }
-                }
-            }
-        }
-        let timeout = match stream {
-            Some(_) => keeping.look,
-            None => next_try.saturating_duration_since(Instant::now()).min(keeping.look),
-        };
-        let why = match wake.recv_timeout(timeout) {
-            Ok(Wake::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Ok(Wake::Error(n, e)) if stream.as_ref().is_some_and(|(m, ..)| *m == n) => match e.kind() {
-                cpal::ErrorKind::Xrun => {
-                    dropouts += 1;
-                    trace!("sound output: dropout ({dropouts} so far)");
-                    continue;
-                }
-                cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {
-                    eprintln!("{} sound output: {e}", clock_time());
-                    continue;
-                }
-                _ => format!("stopped ({e})"),
-            },
-            // An earlier stream's, let go of already.
-            Ok(Wake::Error(..)) => continue,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let Some((_, _, at)) = &stream else { continue };
-                let heard = (shared.heard_at_us.load(Ordering::Relaxed) as f64).max(*at);
-                if uptime_us() - heard < keeping.silent.as_secs_f64() * 1e6 {
-                    continue;
-                }
-                format!("stopped calling back for {} s", keeping.silent.as_secs_f64())
-            }
-        };
-        // Let go of it here (cpal waits for its thread: never from its
-        // own callbacks), and open it again on the default device: at once
-        // if it worked, later and later if it never called back (one that
-        // stops as it opens isn't opened over and over without a pause).
-        let worked = stream.take().is_some_and(|(_, _, at)| shared.heard_at_us.load(Ordering::Relaxed) as f64 > at);
-        next_try = Instant::now()
-            + if worked {
-                wait = Duration::ZERO;
-                wait
-            } else {
-                backoff(&mut wait)
-            };
-        eprintln!("{} sound output {why}. Opening it again on the default device.", clock_time());
-        lost = true;
-    }
-}
-
-/// The time of day, for the log.
-fn clock_time() -> impl std::fmt::Display {
-    chrono::Local::now().format("%H:%M:%S")
 }
 
 /// Opens the default output device and mixes the tracks into it; cpal's
@@ -2392,7 +2231,7 @@ fn start_audio(shared: Arc<Shared>, errors: impl FnMut(cpal::Error) + Send + 'st
             // Windows waits for the device's activation with no limit
             // otherwise, and a device in the middle of changing could hold
             // the opening thread for good. Given up on, it's tried again
-            // ([`keep_output`]). (macOS waits this long for a device's rate
+            // ([`capture::sound_output::keep`]). (macOS waits this long for a device's rate
             // to change; ALSA's stream thread looks at the device at least
             // this often.)
             Some(std::time::Duration::from_secs(5)),
@@ -2414,7 +2253,7 @@ fn mixer(shared: Arc<Shared>, out_rate: f64, channels: usize) -> impl FnMut(&mut
     let mut scrub = Scrub::new(out_rate);
     move |out: &mut [f32], heard_in: std::time::Duration| {
         out.fill(0.0);
-        shared.heard_at_us.store(uptime_us() as u64, Ordering::Relaxed);
+        shared.heard.now();
         let pcm = match shared.pcm.lock() {
             Ok(p) => p.clone(),
             Err(_) => return,
@@ -2845,9 +2684,9 @@ mod tests {
         let pcm = Pcm::from_tracks(vec![tone(440.0, 3.0)]);
         // Whether its sound output called back in the 0.4 s after.
         let heard = |p: &Player| {
-            let before = p.shared.heard_at_us.load(Ordering::Relaxed);
+            let before = p.shared.heard.at();
             std::thread::sleep(std::time::Duration::from_millis(400));
-            p.shared.heard_at_us.load(Ordering::Relaxed) > before
+            p.shared.heard.at() > before
         };
         let player = Player::new(&ctx, &clip, info.clone(), pcm.clone(), Vec::new());
         let (mut player, _, taken) = Player::handed_over(&ctx, &clip, &info, pcm.clone(), Vec::new(), Some(player));
@@ -2863,46 +2702,11 @@ mod tests {
         std::fs::remove_file(&clip).unwrap();
     }
 
-    /// A real sound output told its stream stopped (as cpal tells it when
-    /// the device goes away, or the default changes on Windows) lets go of
-    /// it and opens another on the default device, which calls back; the
-    /// clock plays on all along. Silent: the clip has no sound.
-    #[test]
-    #[ignore = "needs a sound output"]
-    fn a_real_output_opens_again_and_the_clock_plays_on() {
-        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
-        let output = Output::start(shared.clone(), None);
-        wait_until("it calls back", || shared.heard_at_us.load(Ordering::Relaxed) > 0);
-        shared.start();
-        let (t0, started) = (shared.now(), std::time::Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        output.tell.send(Wake::Error(1, cpal::Error::new(cpal::ErrorKind::StreamInvalidated))).unwrap();
-        // Let go of at once, on its thread: what calls back from here on is
-        // the stream opened in its place.
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let since = shared.heard_at_us.load(Ordering::Relaxed);
-        wait_until("the new stream calls back", || shared.heard_at_us.load(Ordering::Relaxed) > since);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let (moved, took) = (shared.now() - t0, started.elapsed().as_secs_f64());
-        // Held while it opened, no longer than the clock waits (60 ms).
-        assert!(moved > took - 0.15 && moved <= took + 0.01, "the clock moved {moved:.3} s in {took:.3} s");
-        assert_eq!(shared.output_error.lock().unwrap().clone(), None);
-    }
-
     /// The clock ([`uptime`]) counts from its first use: wait until half a
     /// second and more has gone, for tests that go back that far before now.
     fn settled() {
         while uptime() < 0.6 {
             std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
-
-    /// Wait (up to 2 s) until `done`.
-    fn wait_until(what: &str, done: impl Fn() -> bool) {
-        let t = std::time::Instant::now();
-        while !done() {
-            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{what}: not after 2 s");
-            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
@@ -2992,148 +2796,6 @@ mod tests {
         let t2 = uptime_us();
         let came_in = shared.pos.load(Ordering::Relaxed) as f64 - 480.0;
         assert!(came_in >= picture - 1.0 && came_in <= picture + (t2 - t1) * per_us + 1.0, "the sound came in at {came_in}, the picture was at {picture}");
-    }
-
-    /// Stands in for a sound output's stream for [`keep_output`]: counts
-    /// those let go of.
-    struct FakeStream(Arc<AtomicU32>);
-
-    impl Drop for FakeStream {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    const QUICK: Keeping = Keeping {
-        look: std::time::Duration::from_millis(5),
-        silent: std::time::Duration::from_secs(60),
-        retry: std::time::Duration::from_millis(20),
-        most: std::time::Duration::from_millis(80),
-        quiet: std::time::Duration::from_millis(150),
-    };
-
-    /// [`keep_output`] on a thread, opening [`FakeStream`]s on the tries
-    /// (counted from 1) that `opens` says do, failing on the others: its
-    /// wake, and the streams opened and let go of.
-    fn keeper(
-        shared: &Arc<Shared>,
-        keeping: Keeping,
-        opens: impl Fn(u32) -> bool + Send + 'static,
-    ) -> (Sender<Wake>, std::thread::JoinHandle<()>, Arc<AtomicU32>, Arc<AtomicU32>) {
-        let (tell, wake) = mpsc::channel();
-        let (opened, closed) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
-        let thread = {
-            let (shared, opened, closed) = (shared.clone(), opened.clone(), closed.clone());
-            let mut tries = 0;
-            std::thread::spawn(move || {
-                let open = |_: u64| {
-                    tries += 1;
-                    if !opens(tries) {
-                        return Err("no audio output device".to_owned());
-                    }
-                    opened.fetch_add(1, Ordering::SeqCst);
-                    Ok((FakeStream(closed.clone()), "a fake output".to_owned()))
-                };
-                keep_output(&shared, &wake, keeping, open, || {});
-            })
-        };
-        (tell, thread, opened, closed)
-    }
-
-    /// A stream that says it's stopped (its device gone) or must be opened
-    /// again (the default device changed) is let go of and opened again; a
-    /// dropout, the default changing with the stream following it, or an
-    /// error from a stream let go of already changes nothing. Told to stop,
-    /// it lets go of the stream.
-    #[test]
-    fn a_stream_that_stops_is_opened_again() {
-        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
-        let (tell, thread, opened, closed) = keeper(&shared, QUICK, |_| true);
-        let error = |n: u64, kind: cpal::ErrorKind| tell.send(Wake::Error(n, cpal::Error::new(kind))).unwrap();
-        wait_until("opened", || opened.load(Ordering::SeqCst) == 1);
-        error(1, cpal::ErrorKind::Xrun);
-        error(1, cpal::ErrorKind::DeviceChanged);
-        error(1, cpal::ErrorKind::RealtimeDenied);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert_eq!((opened.load(Ordering::SeqCst), closed.load(Ordering::SeqCst)), (1, 0), "plays on through those");
-        error(1, cpal::ErrorKind::StreamInvalidated);
-        wait_until("opened again", || opened.load(Ordering::SeqCst) == 2);
-        assert_eq!(closed.load(Ordering::SeqCst), 1);
-        error(1, cpal::ErrorKind::DeviceNotAvailable);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert_eq!(opened.load(Ordering::SeqCst), 2, "the first stream's error, after it was let go of");
-        error(2, cpal::ErrorKind::DeviceNotAvailable);
-        wait_until("opened a third time", || opened.load(Ordering::SeqCst) == 3);
-        assert_eq!(shared.output_error.lock().unwrap().clone(), None);
-        tell.send(Wake::Stop).unwrap();
-        thread.join().unwrap();
-        assert_eq!(closed.load(Ordering::SeqCst), 3, "every stream let go of");
-    }
-
-    /// An output that won't open (no device) is tried again, later and
-    /// later, and says why meanwhile; once it opens, it says nothing.
-    #[test]
-    fn an_output_that_wont_open_is_tried_again() {
-        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
-        let started = std::time::Instant::now();
-        let (tell, thread, opened, _) = keeper(&shared, QUICK, |n| n > 3);
-        wait_until("says why", || shared.output_error.lock().unwrap().is_some());
-        assert_eq!(shared.output_error.lock().unwrap().as_deref(), Some("no audio output device"));
-        wait_until("opened", || opened.load(Ordering::SeqCst) == 1);
-        // Tried again after 20, 40 and 80 ms.
-        assert!(started.elapsed() >= std::time::Duration::from_millis(140), "after {:?}", started.elapsed());
-        wait_until("says nothing", || shared.output_error.lock().unwrap().is_none());
-        tell.send(Wake::Stop).unwrap();
-        thread.join().unwrap();
-    }
-
-    /// A stream that stops calling back without a word (cpal doesn't always
-    /// say) is opened again; one that keeps calling back isn't.
-    #[test]
-    fn a_stream_that_stops_calling_back_is_opened_again() {
-        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
-        let keeping = Keeping { silent: std::time::Duration::from_millis(150), ..QUICK };
-        let (tell, thread, opened, closed) = keeper(&shared, keeping, |_| true);
-        wait_until("opened", || opened.load(Ordering::SeqCst) == 1);
-        // Its callbacks, every 10 ms for 0.4 s.
-        for _ in 0..40 {
-            shared.heard_at_us.store(uptime_us() as u64, Ordering::Relaxed);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(opened.load(Ordering::SeqCst), 1, "called back all along");
-        wait_until("opened again", || opened.load(Ordering::SeqCst) == 2);
-        assert_eq!(closed.load(Ordering::SeqCst), 1);
-        tell.send(Wake::Stop).unwrap();
-        thread.join().unwrap();
-    }
-
-    /// An output that worked and won't open again for a moment (a device
-    /// changing over) says nothing; one that keeps failing longer than
-    /// `quiet` (150 ms here) says why.
-    #[test]
-    fn a_reopen_that_fails_a_moment_says_nothing() {
-        let error = |shared: &Shared| shared.output_error.lock().unwrap().clone();
-        // Fails twice, 20 and 60 ms after it stopped; opens at 140 ms.
-        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
-        let (tell, thread, opened, _) = keeper(&shared, QUICK, |n| n == 1 || n >= 4);
-        wait_until("opened", || opened.load(Ordering::SeqCst) == 1);
-        tell.send(Wake::Error(1, cpal::Error::new(cpal::ErrorKind::StreamInvalidated))).unwrap();
-        wait_until("opened again", || {
-            assert_eq!(error(&shared), None, "said why for a moment's failure");
-            opened.load(Ordering::SeqCst) == 2
-        });
-        tell.send(Wake::Stop).unwrap();
-        thread.join().unwrap();
-        // Never opens again.
-        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
-        let (tell, thread, opened, _) = keeper(&shared, QUICK, |n| n == 1);
-        wait_until("opened", || opened.load(Ordering::SeqCst) == 1);
-        let lost = std::time::Instant::now();
-        tell.send(Wake::Error(1, cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable))).unwrap();
-        wait_until("says why", || error(&shared).is_some());
-        assert!(lost.elapsed() >= std::time::Duration::from_millis(150), "said after {:?}", lost.elapsed());
-        tell.send(Wake::Stop).unwrap();
-        thread.join().unwrap();
     }
 
     /// Noise (like game sound: no two slices alike), stereo, at the source rate.
