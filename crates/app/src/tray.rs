@@ -470,16 +470,18 @@ fn from_build_folder() -> bool {
 }
 
 /// The Cargo build folder (`target`) this copy runs from, if it's a build of
-/// your own: the folder Cargo tagged as its own (`CACHEDIR.TAG`), or the one
-/// holding a build's bookkeeping (`debug/.fingerprint`). Cargo tags only a
-/// folder it makes, not one that was there already (a mounted volume, or
-/// CI's cache put back before the build).
+/// your own: the folder it's in that Cargo tagged as its own (`CACHEDIR.TAG`)
+/// or keeps its note of the compiler in (`.rustc_info.json`), or failing
+/// those, the one holding a build's bookkeeping (`debug/.fingerprint`).
+/// Cargo tags only a folder it makes, not one that was there (a mounted
+/// volume, CI's cache put back before the build); and tests run from deeper
+/// in it than the app (`debug/build/<package>/<hash>/out` in newer Cargo).
 pub(crate) fn build_folder() -> Option<std::path::PathBuf> {
     use std::path::Path;
     let exe = std::env::current_exe().ok()?;
-    let mut up = exe.ancestors().skip(1).take(3);
-    let tagged = up.clone().find(|dir| dir.join("CACHEDIR.TAG").is_file());
-    tagged.or_else(|| up.find(|dir| dir.join(".fingerprint").is_dir()).and_then(Path::parent)).map(Path::to_path_buf)
+    let up = || exe.ancestors().skip(1);
+    let cargos = |dir: &Path| std::fs::read_to_string(dir.join("CACHEDIR.TAG")).is_ok_and(|t| t.contains("cargo")) || dir.join(".rustc_info.json").is_file();
+    up().find(|dir| cargos(dir)).or_else(|| up().find(|dir| dir.join(".fingerprint").is_dir()).and_then(Path::parent)).map(Path::to_path_buf)
 }
 
 /// A build of your own, started while another HasteClip runs (the installed
