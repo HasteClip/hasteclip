@@ -703,9 +703,11 @@ pub fn rate_cost(fps: f64) -> f64 {
 /// about 0.025 (0.015 at 720p). Between them, either loses at most about 2
 /// VMAF points to the better picture.
 const LEAST_BPP_H264: f64 = 0.05;
+/// AV1's: H.264's scaled as Balanced is (0.075 for 0.12), not measured.
 const LEAST_BPP_AV1: f64 = 0.032;
 
-/// Whether `kbps` carries a `w`×`h` picture at `fps`.
+/// Whether `kbps` carries a `w`×`h` picture at `fps` in `codec`
+/// ([`LEAST_BPP_H264`], [`LEAST_BPP_AV1`]).
 fn carries(kbps: f64, (w, h): (u32, u32), fps: f64, codec: VideoCodec) -> bool {
     let bpp = if codec == VideoCodec::Av1 { LEAST_BPP_AV1 } else { LEAST_BPP_H264 };
     kbps * 1000.0 >= bpp * w as f64 * h as f64 * 60.0 * rate_cost(fps)
@@ -734,6 +736,17 @@ impl Output {
             Some(OutputCodec::Av1) => VideoCodec::Av1,
             None => if info.codec == VideoCodec::Av1 { VideoCodec::Av1 } else { VideoCodec::H264 },
         }
+    }
+
+    /// This output as it can be made here, into a MOV file (`mov`) or an
+    /// MP4: AV1 where an encoder makes it ([`can_export_av1`]) and the file
+    /// holds it (ffmpeg writes no AV1 into MOV), else H.264, as every export
+    /// was before AV1, a bitrate chosen carried over to keep the same detail.
+    pub fn made_here(&self, info: &ClipInfo, mov: bool) -> Self {
+        if self.resolved_codec(info) != VideoCodec::Av1 || (!mov && av1_encoder().is_some()) {
+            return *self;
+        }
+        Self { codec: Some(OutputCodec::H264), video_kbps: self.video_kbps.map(|k| equivalent_kbps(k, VideoCodec::Av1, VideoCodec::H264)), ..*self }
     }
 
     /// The settings that actually change something for `info` (a height or
@@ -766,6 +779,15 @@ impl Output {
         e
     }
 
+    /// With a size to fit under and the resolution left to it (neither
+    /// chosen nor kept as the source's, `keep_height`): the biggest picture
+    /// the bitrate [`carries`] at the rate it comes out at. A starved
+    /// picture looks worse than a smaller one, and an encoder can't make a
+    /// big picture small enough anyway: a minute of 3600×2338 asked for
+    /// 10 MB came out at 14. The frame rate is never lowered to fit: it's
+    /// the clip's own unless a lower one is chosen, and the picture gives
+    /// way instead (a clip recorded at 240 fps to show 240 frames a second
+    /// still does).
     fn fit_picture(&mut self, info: &ClipInfo, keep_height: bool) {
         let Some(mb) = self.max_mb else { return };
         if self.height.is_some() || keep_height {
@@ -1282,6 +1304,16 @@ pub fn render_with_progress(
     progress: impl Fn(f32),
 ) -> Result<()> {
     let ext = dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or("mp4".into());
+    // AV1 asked for, or kept from an AV1 clip, where it can't be made: H.264.
+    let output = edit.output.made_here(info, ext.eq_ignore_ascii_case("mov"));
+    let instead;
+    let edit = if output == edit.output {
+        edit
+    } else {
+        eprintln!("export: {}, so H.264", if ext.eq_ignore_ascii_case("mov") { "a MOV file can't hold AV1" } else { "no AV1 encoder works here" });
+        instead = Edit { output, ..edit.clone() };
+        &instead
+    };
     // One scratch dir per render: several can run at once (an edit and a "save as
     // new" of the same clip), and they must never share intermediate files.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1511,7 +1543,7 @@ fn render_video(source: &Path, info: &ClipInfo, edit: &Edit, pieces: &[Piece], w
     // to make as it does best.
     let out_codec = edit.output.resolved_codec(info);
     let in_order: &[&str] = if edit.output.changes_video(info) { &[] } else { &["-bf", "0"] };
-    let encoder = video_encoder(out_codec);
+    let encoder = video_encoder(out_codec).context("no AV1 encoder works here")?;
     // VA-API encodes from GPU memory: the frames go up last.
     if encoder.ends_with("_vaapi") {
         filters.push("format=nv12,hwupload".to_owned());
@@ -1536,7 +1568,14 @@ fn render_video(source: &Path, info: &ClipInfo, edit: &Edit, pieces: &[Piece], w
             let graph = std::iter::once(format!("{inputs}concat=n={}:v=1:a=0", parts.len())).chain(filters.iter().cloned()).collect::<Vec<_>>().join(",");
             cmd.args(["-filter_complex", &graph]);
         }
-        cmd.args(["-an", "-c:v", encoder, "-b:v", &format!("{kbps}k")]).args(&cap);
+        cmd.args(["-an", "-c:v", encoder, "-b:v", &format!("{kbps}k")]);
+        // Not SVT-AV1's: a peak with the mean is CBR with a peak to its ffmpeg
+        // wrapper, which SVT-AV1 refuses ("Max Bitrate only supported with
+        // CRF mode"). Its VBR keeps under the mean by itself (a 10 s 1080p60
+        // clip asked for 2 Mb/s came out at 1.5).
+        if encoder != "libsvtav1" {
+            cmd.args(&cap);
+        }
         match out_codec {
             VideoCodec::Av1 => {
                 if encoder == "libsvtav1" {
@@ -1815,20 +1854,13 @@ fn is_h264(source: &Path) -> bool {
 /// else Media Foundation on Windows, or on Linux the GPU's (NVENC, VA-API)
 /// or OpenH264 — whichever really works (an ffmpeg lists NVENC without an
 /// NVIDIA card).
-fn video_encoder(codec: VideoCodec) -> &'static str {
+/// AV1's: [`av1_encoder`], none where there's no AV1 encoder.
+fn video_encoder(codec: VideoCodec) -> Option<&'static str> {
     if codec == VideoCodec::Av1 {
-        static AV1: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-        return AV1.get_or_init(|| {
-            let listed = ffmpeg_list("-encoders");
-            let has = |name: &str| listed.split_whitespace().any(|w| w == name);
-            if let Some(e) = ["av1_nvenc", "av1_amf", "av1_qsv", "av1_vaapi", "libsvtav1"].into_iter().find(|e| has(e) && encodes(e)) {
-                return e;
-            }
-            "libsvtav1"
-        });
+        return av1_encoder();
     }
     static H264: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    H264.get_or_init(|| {
+    Some(H264.get_or_init(|| {
         if cfg!(target_os = "macos") {
             return "h264_videotoolbox";
         }
@@ -1846,7 +1878,33 @@ fn video_encoder(codec: VideoCodec) -> &'static str {
             }
         }
         "libx264"
+    }))
+}
+
+static AV1_ENCODER: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+
+/// The AV1 encoder for exports that really works here, best first: the
+/// graphics card's (NVENC, AMF, Quick Sync, VA-API), else SVT-AV1 on the
+/// CPU. None where this ffmpeg has neither: the one shipped on Windows
+/// (Gyan's essentials build) has no SVT-AV1. Found once; takes a moment.
+fn av1_encoder() -> Option<&'static str> {
+    *AV1_ENCODER.get_or_init(|| {
+        let listed = ffmpeg_list("-encoders");
+        let has = |name: &str| listed.split_whitespace().any(|w| w == name);
+        ["av1_nvenc", "av1_amf", "av1_qsv", "av1_vaapi", "libsvtav1"].into_iter().find(|e| has(e) && encodes(e))
     })
+}
+
+/// Whether an export can be AV1 here: `None` until [`check_av1`] has found
+/// out, so a window showing it never waits for ffmpeg.
+pub fn can_export_av1() -> Option<bool> {
+    AV1_ENCODER.get().map(Option::is_some)
+}
+
+/// Find out whether exports can be AV1 here ([`can_export_av1`]): a few
+/// trial encodes the first time, so off the UI thread.
+pub fn check_av1() -> bool {
+    av1_encoder().is_some()
 }
 
 /// `-encoders` / `-decoders` output of the ffmpeg in use.
@@ -1908,7 +1966,7 @@ pub fn problem() -> Option<String> {
     let usable = decodes
         && ffmpeg()
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:r=30", "-frames:v", "2"])
-            .args(["-c:v", video_encoder(VideoCodec::H264), "-f", "h264", "-"])
+            .args(["-c:v", video_encoder(VideoCodec::H264).unwrap_or("libx264"), "-f", "h264", "-"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -2261,6 +2319,22 @@ mod tests {
         // Tight, the size is what decides.
         let tight = Output { max_mb: Some(5), ..o };
         assert!(tight.video_kbps_for(&info, &edit(tight)).unwrap() < k);
+    }
+
+    /// ffmpeg writes no AV1 into MOV: AV1 made into a MOV file (a MOV clip
+    /// edited in place) is H.264 instead, a bitrate chosen carried over to
+    /// the same detail. H.264 asked for is as it is.
+    #[test]
+    fn av1_into_mov_is_h264() {
+        let info = ClipInfo { duration: 10.0, fps: 60.0, width: 1920, height: 1080, codec: VideoCodec::Av1, video_kbps: Some(9_000), audio: Vec::new(), id: None, bt601: false };
+        let av1 = Output { codec: Some(OutputCodec::Av1), video_kbps: Some(9_000), ..Default::default() };
+        let made = av1.made_here(&info, true);
+        assert_eq!((made.codec, made.video_kbps), (Some(OutputCodec::H264), Some(14_400)));
+        // The clip's own codec, AV1, into MOV: H.264 too.
+        assert_eq!(Output::default().made_here(&info, true).codec, Some(OutputCodec::H264));
+        let h264 = Output { codec: Some(OutputCodec::H264), ..av1 };
+        assert_eq!(h264.made_here(&info, true), h264);
+        assert_eq!(h264.made_here(&info, false), h264);
     }
 
     #[test]
