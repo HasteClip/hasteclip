@@ -197,20 +197,35 @@ fn error_of(res: &mut ureq::http::Response<ureq::Body>) -> String {
 /// account's).
 pub(crate) const NOT_THERE: &str = "it isn't in your cloud storage now";
 
+/// A request the server turned away for coming too fast (429) goes again
+/// when it says (`Retry-After`; a second if it doesn't), a few times, so a
+/// burst (a computer signing in to a big library) is slowed, not failed.
+/// Off the UI thread, as every call here is.
+fn patiently(mut send: impl FnMut() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<ureq::http::Response<ureq::Body>, String> {
+    for _ in 0..4 {
+        let res = send().map_err(|_| OFFLINE.to_owned())?;
+        if res.status() != 429 {
+            return Ok(res);
+        }
+        let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok()).unwrap_or(1);
+        std::thread::sleep(Duration::from_secs(wait.clamp(1, 10)));
+    }
+    send().map_err(|_| OFFLINE.to_owned())
+}
+
 fn call<T: serde::de::DeserializeOwned>(method: &str, path: &str, body: Option<serde_json::Value>) -> Result<T, String> {
     let token = token()?;
     let url = format!("{}{path}", api());
     let a = agent(60);
     let auth = format!("Bearer {token}");
-    let res = match (method, body) {
+    let mut res = patiently(|| match (method, &body) {
         ("GET", _) => a.get(&url).header("Authorization", &auth).call(),
         ("DELETE", _) => a.delete(&url).header("Authorization", &auth).call(),
         ("PATCH", Some(b)) => a.patch(&url).header("Authorization", &auth).send_json(b),
         ("PUT", Some(b)) => a.put(&url).header("Authorization", &auth).send_json(b),
         (_, Some(b)) => a.post(&url).header("Authorization", &auth).send_json(b),
         (_, None) => a.post(&url).header("Authorization", &auth).send_empty(),
-    };
-    let mut res = res.map_err(|_| OFFLINE.to_owned())?;
+    })?;
     if res.status() == 401 {
         crate::account::lost(&token);
         return Err("you're signed out".into());
@@ -259,6 +274,11 @@ pub(crate) struct Storage {
     pub writable: bool,
     /// Its plan ended: its clips go then.
     pub kept_until: Option<String>,
+    /// The account's change count when the server answered (see
+    /// [`changes`]): a look that asks for this first, then the list, has
+    /// every change up to it (none from an older server).
+    #[serde(default)]
+    pub version: Option<i64>,
 }
 
 /// A clip in the cloud, as the server lists it.
@@ -351,11 +371,8 @@ pub(crate) fn list() -> Result<Vec<Remote>, String> {
 /// A clip's picture, decrypted by the server (for the Cloud view).
 pub(crate) fn picture(id: &str) -> Result<Vec<u8>, String> {
     let token = token()?;
-    let mut res = agent(30)
-        .get(format!("{}/v1/cloud/clips/{id}/thumb", api()))
-        .header("Authorization", format!("Bearer {token}"))
-        .call()
-        .map_err(|_| OFFLINE.to_owned())?;
+    let (a, url, auth) = (agent(30), format!("{}/v1/cloud/clips/{id}/thumb", api()), format!("Bearer {token}"));
+    let mut res = patiently(|| a.get(&url).header("Authorization", &auth).call())?;
     if !res.status().is_success() {
         return Err(error_of(&mut res));
     }
@@ -650,12 +667,8 @@ pub(crate) fn wave_of(path: &Path) -> Result<Vec<u8>, String> {
 /// Send cloud clip `id`'s waveform up (it's kept with the clip).
 pub(crate) fn send_wave(id: &str, wave: &[u8]) -> Result<(), String> {
     let token = token()?;
-    let res = agent(60)
-        .put(format!("{}/v1/cloud/clips/{id}/wave", api()))
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Content-Type", "application/octet-stream")
-        .send(wave);
-    let mut res = res.map_err(|_| OFFLINE.to_owned())?;
+    let (a, url, auth) = (agent(60), format!("{}/v1/cloud/clips/{id}/wave", api()), format!("Bearer {token}"));
+    let mut res = patiently(|| a.put(&url).header("Authorization", &auth).header("Content-Type", "application/octet-stream").send(wave))?;
     match res.status().as_u16() {
         200..=299 => Ok(()),
         401 => {

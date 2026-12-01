@@ -104,8 +104,9 @@ struct Removing {
 
 /// What the thread waiting for the cloud's changes says.
 enum Watched {
-    /// Something changed: the list is fetched now.
-    Changed,
+    /// Something changed (the account's change count is this now): the list
+    /// is fetched, unless a look had it already.
+    Changed(i64),
     /// Connected, nothing changed.
     Live,
     /// The server can't be reached: asked again in a while.
@@ -114,6 +115,22 @@ enum Watched {
     /// is fetched every few minutes, as before.
     Unsupported,
 }
+
+/// Changes heard of that no look has had yet: the newest change count, and
+/// when the first and the last of them came. They're looked at together,
+/// once they settle: a backup's or a delete's few steps (each a change) are
+/// one look, not one each.
+struct Heard {
+    version: i64,
+    first: Instant,
+    last: Instant,
+}
+
+/// How long changes settle before they're looked at (a moment: a rename on
+/// another computer still shows here at once), and the longest the first of
+/// them waits while more keep coming.
+const SETTLE: Duration = Duration::from_millis(300);
+const SETTLE_AT_MOST: Duration = Duration::from_secs(2);
 
 /// The thread waiting for word of the cloud's changes (`cloud::changes`),
 /// and whether that's coming now. Let go of, it stops.
@@ -146,7 +163,7 @@ impl Watch {
                         pause = 2;
                         let moved = since != Some(v);
                         since = Some(v);
-                        if moved { Watched::Changed } else { Watched::Live }
+                        if moved { Watched::Changed(v) } else { Watched::Live }
                     }
                     Err(e) if e == cloud::NOT_THERE => Watched::Unsupported,
                     Err(e) if e == "you're signed out" => break,
@@ -255,6 +272,10 @@ pub(crate) struct CloudState {
     /// signed out), and whether the server doesn't give it (an older one).
     watch: Option<Watch>,
     unwatched: bool,
+    /// The change count the last look had every change up to (see
+    /// `Storage::version`), and changes heard of since, not looked at yet.
+    seen: Option<i64>,
+    heard: Option<Heard>,
     /// Clips asked to be backed up before the list was in.
     back_up_waiting: Vec<PathBuf>,
     /// Files of clips in the cloud that went from this computer without the
@@ -304,6 +325,8 @@ impl CloudState {
             held_checked: None,
             watch: None,
             unwatched: false,
+            seen: None,
+            heard: None,
             back_up_waiting: Vec::new(),
             missing: HashMap::new(),
             missing_checked: None,
@@ -382,8 +405,11 @@ impl App {
         }
         if !self.account.signed_in() {
             // Signed out: the clips only in the cloud leave the library, and
-            // nothing waits for the cloud's changes.
+            // nothing waits for the cloud's changes (the next account counts
+            // its own).
             self.cloud.watch = None;
+            self.cloud.seen = None;
+            self.cloud.heard = None;
             if self.cloud.remote.take().is_some() {
                 self.cloud.storage = None;
                 self.refresh_clips();
@@ -440,7 +466,27 @@ impl App {
             if s.writable && s.used < s.quota {
                 self.cloud.full = false;
             }
+            // The plan changed (more room, or none): the account's looked at
+            // again, whatever brought this look.
+            if self.cloud.storage.as_ref().is_some_and(|old| (old.quota, old.writable, &old.kept_until) != (s.quota, s.writable, &s.kept_until)) {
+                self.account.look_now();
+            }
+            if let Some(v) = s.version {
+                self.cloud.seen = Some(self.cloud.seen.map_or(v, |seen| seen.max(v)));
+            }
             self.cloud.storage = Some(s);
+        }
+        // Changes heard of: this look has them if it started after the last
+        // came, or the server says it has them. Ones that came while it was
+        // on its way are looked at once they settle.
+        if list.is_ok()
+            && let Some(h) = &mut self.cloud.heard
+        {
+            if started >= h.last || self.cloud.seen.is_some_and(|seen| seen >= h.version) {
+                self.cloud.heard = None;
+            } else {
+                h.first = Instant::now();
+            }
         }
         let fresh = self.cloud.removing.as_ref().is_some_and(|r| started >= r.asked);
         match list {
@@ -498,12 +544,12 @@ impl App {
             self.cloud.watch = Some(Watch::start(ctx));
         }
         let Some(w) = &mut self.cloud.watch else { return };
-        let mut changed = false;
+        let mut counts = Vec::new();
         while let Ok(said) = w.rx.try_recv() {
             match said {
-                Watched::Changed => {
+                Watched::Changed(v) => {
                     w.live = true;
-                    changed = true;
+                    counts.push(v);
                 }
                 Watched::Live => w.live = true,
                 Watched::Down => w.live = false,
@@ -516,10 +562,29 @@ impl App {
         if self.cloud.unwatched {
             self.cloud.watch = None;
         }
-        if changed {
-            self.cloud.look_soon();
-            // A plan change is one too: the account's looked at again.
-            self.account.look_now();
+        let now = Instant::now();
+        for v in counts {
+            // A look had it already: this computer's own change, mostly
+            // (a backup, its waveform, which clips it has), looked at as it
+            // was made.
+            if self.cloud.seen.is_some_and(|seen| v <= seen) {
+                continue;
+            }
+            let h = self.cloud.heard.get_or_insert(Heard { version: v, first: now, last: now });
+            h.version = h.version.max(v);
+            h.last = now;
+        }
+        if let Some(h) = &self.cloud.heard
+            && self.cloud.looking.is_none()
+        {
+            let wait = SETTLE.saturating_sub(h.last.elapsed()).min(SETTLE_AT_MOST.saturating_sub(h.first.elapsed()));
+            if wait.is_zero() {
+                self.cloud.look_soon();
+                // A plan change is one too: the account's looked at again.
+                self.account.look_now();
+            } else {
+                ctx.request_repaint_after(wait);
+            }
         }
     }
 
