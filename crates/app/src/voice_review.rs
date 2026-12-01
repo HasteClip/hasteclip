@@ -431,7 +431,7 @@ impl App {
                     }
                 });
             });
-            if let Some(e) = &sound.error {
+            if let Some(e) = sound.error() {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("Can't play: {e}"));
             }
         } else {

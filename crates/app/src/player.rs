@@ -235,6 +235,11 @@ struct Shared {
     /// those steps, so this says when the next frame can come up.
     moved_at_us: AtomicU64,
     step_us: AtomicU64,
+    /// When the sound output last called back, playing or not ([`uptime`],
+    /// µs): one that stops calling back is opened again ([`Output`]).
+    heard_at_us: AtomicU64,
+    /// Why there's no sound output, while there's none ([`Output`]).
+    output_error: Mutex<Option<String>>,
     /// How fast it plays (1.0 = as recorded), as `f32` bits.
     speed: AtomicU32,
     /// How loud you listen (the volume and mute shared by the player and the
@@ -287,6 +292,8 @@ impl Shared {
             pcm: Mutex::new(pcm),
             moved_at_us: AtomicU64::new(0),
             step_us: AtomicU64::new(0),
+            heard_at_us: AtomicU64::new(0),
+            output_error: Mutex::new(None),
             speed: AtomicU32::new(1.0f32.to_bits()),
             listen: AtomicU32::new(1.0f32.to_bits()),
             skips: Mutex::new(Vec::new()),
@@ -303,21 +310,111 @@ impl Shared {
     /// instead of every 16.7 (a stutter frame blending shows up). So between
     /// steps it's carried on by the time since the last one, from a step
     /// behind: it gets where the callback put it just as the next one comes,
-    /// and never jumps or goes back. A late callback holds it there.
+    /// and never jumps or goes back. A late callback holds it there, a
+    /// while; then it runs on by itself ([`Self::ran_on`]).
     fn now(&self) -> f64 {
+        self.at(uptime_us()) / PREVIEW_RATE as f64
+    }
+
+    /// [`Self::now`] at `now_us` ([`uptime`], µs), in stereo frames.
+    fn at(&self, now_us: f64) -> f64 {
         let pos = self.pos.load(Ordering::Relaxed) as f64;
-        let step_us = self.step_us.load(Ordering::Relaxed) as f64;
-        if !self.playing.load(Ordering::Relaxed) || step_us <= 0.0 {
-            return pos / PREVIEW_RATE as f64;
+        if !self.playing.load(Ordering::Relaxed) {
+            return pos;
         }
-        let since = (uptime() * 1e6 - self.moved_at_us.load(Ordering::Relaxed) as f64).clamp(0.0, step_us);
+        if let Some(on) = self.ran_on(now_us) {
+            return on;
+        }
+        let step_us = self.step();
+        let since = (now_us - self.moved_at_us.load(Ordering::Relaxed) as f64).clamp(0.0, step_us);
         // Source frames per µs.
         let rate = PREVIEW_RATE as f64 * self.speed() / 1e6;
         let behind = (pos - (step_us - since) * rate).max(0.0);
         // A step behind a jump over a cut lands in what's cut out: it's at
         // the frame after the cut by then.
         let cut = self.skips.lock().ok().and_then(|s| s.iter().find(|s| (s.from as f64..s.to as f64).contains(&behind)).copied());
-        cut.map_or(behind, |s| s.to as f64) / PREVIEW_RATE as f64
+        cut.map_or(behind, |s| s.to as f64)
+    }
+
+    /// How much sound a callback plays (µs): as much as the last one did,
+    /// or 10 ms before there's been one.
+    fn step(&self) -> f64 {
+        match self.step_us.load(Ordering::Relaxed) {
+            0 => 10_000.0,
+            us => us as f64,
+        }
+    }
+
+    /// Playing, with no callback for longer than the clock waits for one
+    /// ([`hold_us`]): where the playhead has run on to by the wall clock
+    /// since (stereo frames), over the cuts, up to where it stops. The
+    /// sound output has stopped calling back (its device went away, and
+    /// it's being opened on another, see [`Output`]), or there's none: the
+    /// picture plays on regardless, silent, and the sound comes in where
+    /// it is. (It ran on the sound alone, so it stood on the frame it was
+    /// at for as long as there was no sound: the first, when play was
+    /// pressed after the device had gone.)
+    fn ran_on(&self, now_us: f64) -> Option<f64> {
+        if !self.playing.load(Ordering::Relaxed) {
+            return None;
+        }
+        let step_us = self.step();
+        let over = now_us - self.moved_at_us.load(Ordering::Relaxed) as f64 - step_us - hold_us(step_us);
+        if over <= 0.0 {
+            return None;
+        }
+        let rate = PREVIEW_RATE as f64 * self.speed() / 1e6;
+        let skips = self.skips.lock().map(|s| s.clone()).unwrap_or_default();
+        let on = past_cuts(&skips, self.pos.load(Ordering::Relaxed) as f64, over * rate);
+        Some(on.min(self.end.load(Ordering::Relaxed) as f64))
+    }
+
+    /// Playing. Run on by itself to where it stops ([`Self::ran_on`]),
+    /// it's stopped there, as the callback stops it.
+    fn is_playing(&self) -> bool {
+        self.playing_at(uptime_us())
+    }
+
+    /// [`Self::is_playing`] at `now_us` ([`uptime`], µs).
+    fn playing_at(&self, now_us: f64) -> bool {
+        if !self.playing.load(Ordering::Relaxed) {
+            return false;
+        }
+        let end = self.end.load(Ordering::Relaxed);
+        if self.ran_on(now_us).is_some_and(|on| on >= end as f64) {
+            self.pos.store(end, Ordering::Relaxed);
+            self.playing.store(false, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Play from `pos`: the clock starts from there now, carried on by the
+    /// first callback (or by itself, if none comes: [`Self::ran_on`]).
+    fn start(&self) {
+        self.started_at_pos();
+        self.playing.store(true, Ordering::Relaxed);
+    }
+
+    /// Jump to stereo frame `to`: playing, the clock goes on from there now.
+    fn set_pos(&self, to: u64) {
+        self.started_at_pos();
+        self.pos.store(to, Ordering::Relaxed);
+    }
+
+    /// The clock reads `pos` now, as if a callback had just moved it there:
+    /// from a step ago, not from when one last did (paused a minute, it
+    /// would have run on a minute at once).
+    fn started_at_pos(&self) {
+        self.moved_at_us.store((uptime_us() - self.step()).max(0.0) as u64, Ordering::Relaxed);
+    }
+
+    /// Why there's no sound output (`None`: there is one).
+    fn set_output_error(&self, why: Option<String>) -> bool {
+        let Ok(mut error) = self.output_error.lock() else { return false };
+        let changed = *error != why;
+        *error = why;
+        changed
     }
 
     /// How long until the playhead ([`Self::now`]) shows `t` seconds.
@@ -328,12 +425,37 @@ impl Shared {
     }
 }
 
+/// How long the clock waits for a late callback, past its step, before it
+/// runs on by itself (µs): long enough for a busy PC's late callbacks (the
+/// sound would skip ahead to where the picture went), short enough that a
+/// sound output that's stopped holds the picture only a few frames.
+fn hold_us(step_us: f64) -> f64 {
+    (2.0 * step_us).max(50_000.0)
+}
+
+/// `by` stereo frames on from frame `from`, playing: past each cut it
+/// reaches, as the callback jumps them (`skips` in order).
+fn past_cuts(skips: &[Skip], from: f64, by: f64) -> f64 {
+    let mut at = from + by;
+    for s in skips {
+        if s.to as f64 > from && at >= s.from as f64 {
+            at += (s.to - s.from) as f64;
+        }
+    }
+    at
+}
+
+/// [`uptime`] in µs.
+fn uptime_us() -> f64 {
+    uptime() * 1e6
+}
+
 pub struct Player {
     source: PathBuf,
     info: ClipInfo,
     shared: Arc<Shared>,
-    _stream: Option<cpal::Stream>,
-    pub audio_error: Option<String>,
+    /// The sound output, but in a curtain ([`Self::hush`]).
+    output: Option<Output>,
     /// Latest frame for display.
     texture: Option<egui::TextureHandle>,
     /// That frame's colours, blurred wide: the stage's light (a frame on the
@@ -543,7 +665,8 @@ impl Player {
     }
 
     fn with_pcm(ctx: &egui::Context, source: &Path, info: ClipInfo, pcm: Arc<Pcm>, gains: Vec<TrackEdit>, scrubs: bool) -> Self {
-        let (shared, stream, audio_error) = sound(pcm, gains);
+        let shared = shared_for(pcm, gains);
+        let output = Output::start(shared.clone(), Some(ctx.clone()));
 
         let (still_tx, still_rx) = still_worker(ctx, source, nv12_size(&info));
 
@@ -560,8 +683,7 @@ impl Player {
             source: source.to_path_buf(),
             info,
             shared,
-            _stream: stream,
-            audio_error,
+            output: Some(output),
             texture: None,
             glow: None,
             display: None,
@@ -635,7 +757,7 @@ impl Player {
     /// same file): it plays on, with `pcm`'s tracks mixed by `gains`; speed,
     /// scrubbing and cuts start afresh. Its file is as it was: the handoff is
     /// dropped when the clip's files change.
-    pub fn adopt(&mut self, source: &Path, pcm: Arc<Pcm>, gains: Vec<TrackEdit>) -> bool {
+    pub fn adopt(&mut self, ctx: &egui::Context, source: &Path, pcm: Arc<Pcm>, gains: Vec<TrackEdit>) -> bool {
         if self.source != source {
             return false;
         }
@@ -652,13 +774,9 @@ impl Player {
         self.stepping = false;
         self.set_cuts(&[]);
         // Hushed for a curtain and handed straight back (a quick switch
-        // back): its sound comes back. The sound is what moves the clock;
-        // without it, it would stand still, saying it plays.
-        if self._stream.is_none() {
-            (self._stream, self.audio_error) = match start_audio(self.shared.clone()) {
-                Ok(s) => (Some(s), None),
-                Err(e) => (None, Some(e)),
-            };
+        // back): its sound comes back.
+        if self.output.is_none() {
+            self.output = Some(Output::start(self.shared.clone(), Some(ctx.clone())));
         }
         true
     }
@@ -667,8 +785,15 @@ impl Player {
     /// picture, while the player taking its place starts.
     pub fn hush(&mut self) {
         self.pause();
-        self._stream = None;
+        self.output = None;
         self.stepping = false;
+    }
+
+    /// Why there's no sound, while there's none: no output device, or the
+    /// one there is wouldn't open (it's tried again now and then, and the
+    /// picture plays on meanwhile).
+    pub fn audio_error(&self) -> Option<String> {
+        self.output.as_ref().and(self.shared.output_error.lock().ok()?.clone())
     }
 
     /// What the window is doing ([`Window`]), each frame. While it isn't
@@ -830,7 +955,7 @@ impl Player {
         handoff: Option<Self>,
     ) -> (Self, Option<Self>, bool) {
         let mut handoff = handoff;
-        let taken = handoff.as_mut().is_some_and(|p| p.adopt(source, pcm.clone(), gains.clone()));
+        let taken = handoff.as_mut().is_some_and(|p| p.adopt(ctx, source, pcm.clone(), gains.clone()));
         if taken {
             return (handoff.expect("just taken over"), None, true);
         }
@@ -856,7 +981,7 @@ impl Player {
     }
 
     fn sound_playing(&self) -> bool {
-        self.shared.playing.load(Ordering::Relaxed)
+        self.shared.is_playing()
     }
 
     /// The hardware decoder, unless it's failed (then the ffmpeg path runs).
@@ -867,7 +992,7 @@ impl Player {
     /// Jump to `t` (seconds). Keeps playing if it was.
     pub fn seek(&mut self, t: f64) {
         let t = t.clamp(0.0, self.info.duration);
-        self.shared.pos.store(to_samples(t), Ordering::Relaxed);
+        self.shared.set_pos(to_samples(t));
         self.decoder = None; // restarts from the new position if playing
         self.after_cut = None;
         if self.is_playing() {
@@ -914,7 +1039,7 @@ impl Player {
             self.pending_start = Some(std::time::Instant::now());
             return;
         }
-        self.shared.playing.store(true, Ordering::Relaxed);
+        self.shared.start();
     }
 
     /// Play until `until` seconds: playing already (taken over from the
@@ -1115,7 +1240,7 @@ impl Player {
                 if ready || since.elapsed() >= FFMPEG_START_WAIT {
                     trace!("sound starts after {:.0} ms (frame ready: {ready})", since.elapsed().as_secs_f64() * 1000.0);
                     self.pending_start = None;
-                    self.shared.playing.store(true, Ordering::Relaxed);
+                    self.shared.start();
                 }
             }
             if let Some(dec) = &mut self.decoder {
@@ -1284,7 +1409,7 @@ impl Player {
             if v.has(want) || waited >= self.pending_wait || since.elapsed() >= std::time::Duration::from_millis(1500) {
                 trace!("sound starts after {:.0} ms (frame ready: {})", since.elapsed().as_secs_f64() * 1000.0, v.has(want));
                 self.pending_start = None;
-                self.shared.playing.store(true, Ordering::Relaxed);
+                self.shared.start();
             }
             if let Some(p) = v.take_upto(want) {
                 self.show_picture(ctx, p);
@@ -2018,35 +2143,278 @@ impl Scrub {
 }
 
 /// What the audio callback and the player share, for `pcm`'s tracks mixed
-/// by `gains`, and the sound output playing it (or why there's none).
-fn sound(pcm: Arc<Pcm>, gains: Vec<TrackEdit>) -> (Arc<Shared>, Option<cpal::Stream>, Option<String>) {
+/// by `gains`.
+fn shared_for(pcm: Arc<Pcm>, gains: Vec<TrackEdit>) -> Arc<Shared> {
     let n = pcm.len();
-    let shared = Arc::new(Shared::new(Mix { tracks: gains, track_levels: vec![(0.0, 0.0); n], master_level: (0.0, 0.0), master_stereo: Default::default() }, pcm));
-    let (stream, audio_error) = match start_audio(shared.clone()) {
-        Ok(s) => (Some(s), None),
-        Err(e) => (None, Some(e)),
-    };
-    (shared, stream, audio_error)
+    Arc::new(Shared::new(Mix { tracks: gains, track_levels: vec![(0.0, 0.0); n], master_level: (0.0, 0.0), master_stereo: Default::default() }, pcm))
 }
 
-/// Opens the default output device and mixes the tracks into it.
-fn start_audio(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
+/// What a sound output's stream tells its keeper ([`keep_output`]).
+enum Wake {
+    /// The stream opened `n`th reported this (cpal says it from the
+    /// stream's own thread, which mustn't wait on the log).
+    Error(u64, cpal::Error),
+    /// Let go of the stream, and end.
+    Stop,
+}
+
+/// The sound output a player plays through: a stream on the default output
+/// device, kept by a thread of its own ([`keep_output`]). The stream stops
+/// when its device goes away (Bluetooth headphones drop their stereo
+/// endpoint when something opens their mic, or go to another device), or
+/// has to be opened again when another device becomes the default: either
+/// way it's opened again, on the default, and while that fails, tried again
+/// now and then. The clock runs on by itself meanwhile
+/// ([`Shared::ran_on`]): it ran on the sound alone, so a player whose
+/// device had gone stood on its first frame when play was pressed.
+/// Dropped, it's silent at once, and its thread lets go of the stream.
+struct Output {
+    shared: Arc<Shared>,
+    tell: Sender<Wake>,
+}
+
+impl Output {
+    /// Open the default output for `shared`, on its own thread: `repaint`
+    /// is woken when whether there's sound changes (for the words saying
+    /// there's none).
+    fn start(shared: Arc<Shared>, repaint: Option<egui::Context>) -> Self {
+        let (tell, wake) = mpsc::channel();
+        let errors = tell.clone();
+        let kept = shared.clone();
+        let started = std::thread::Builder::new().name("sound output".into()).spawn(move || {
+            let changed = || {
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
+            };
+            let open = |n: u64| {
+                let errors = errors.clone();
+                start_audio(kept.clone(), move |e| {
+                    let _ = errors.send(Wake::Error(n, e));
+                })
+            };
+            keep_output(&kept, &wake, KEEPING, open, changed);
+        });
+        if let Err(e) = started {
+            shared.set_output_error(Some(format!("couldn't start its thread: {e}")));
+        }
+        Self { shared, tell }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.scrubbing.store(false, Ordering::Relaxed);
+        let _ = self.tell.send(Wake::Stop);
+    }
+}
+
+/// How [`keep_output`] goes about it.
+#[derive(Debug, Clone, Copy)]
+struct Keeping {
+    /// How often it looks at the stream.
+    look: std::time::Duration,
+    /// A stream that hasn't called back for this long has stopped (cpal
+    /// doesn't always say: a WASAPI stream whose device went away can wait
+    /// for its next buffer forever). Callbacks come every 10-100 ms on
+    /// every system, playing or not.
+    silent: std::time::Duration,
+    /// After an output that wouldn't open (or opened and never called
+    /// back): the first wait before the next try, doubling up to `most`.
+    retry: std::time::Duration,
+    most: std::time::Duration,
+    /// An output that has opened before says why it won't open again only
+    /// once it's failed this long: a device changing over opens again in a
+    /// moment, without the words saying there's no sound flashing up (and
+    /// what's under them jumping). One that never opened says it at once.
+    quiet: std::time::Duration,
+}
+
+const KEEPING: Keeping = Keeping {
+    look: std::time::Duration::from_millis(250),
+    silent: std::time::Duration::from_secs(3),
+    retry: std::time::Duration::from_millis(250),
+    most: std::time::Duration::from_secs(5),
+    quiet: std::time::Duration::from_secs(1),
+};
+
+/// Keep `shared`'s sound output open until told to stop: open it with
+/// `open(n)` (the `n`th stream; its errors come back on `wake` as
+/// [`Wake::Error`]`(n, ..)`), and open it again when it stops working.
+/// `changed`: whether there's sound changed ([`Shared::output_error`]).
+///
+/// Every error cpal reports has it opened again but a dropout (`Xrun`),
+/// the default device changing with the stream following it
+/// (`DeviceChanged`, macOS) and real-time priority refused: the others end
+/// the stream, or say it must be opened again. Windows says the latter
+/// whenever the default device changes, as it does when AirPods' mic opens:
+/// their stereo endpoint goes, and a stream on it stops calling back.
+/// Linux (ALSA) and macOS say "not available" when the device is gone (on
+/// macOS, the default, with none to take its place).
+fn keep_output<S>(shared: &Shared, wake: &Receiver<Wake>, keeping: Keeping, mut open: impl FnMut(u64) -> Result<(S, String), String>, changed: impl Fn()) {
+    use std::time::{Duration, Instant};
+    // The stream, which it is, and when it opened (µs).
+    let mut stream: Option<(u64, S, f64)> = None;
+    let mut opened = 0u64;
+    let mut next_try = Instant::now();
+    // Before the try after one that fails: 0 while the output works.
+    let mut wait = Duration::ZERO;
+    // The last stream was let go of: say so when one's open again.
+    let mut lost = false;
+    // The last failure to open logged, to log each once.
+    let mut said = String::new();
+    // A stream has opened; since when opening has failed, if it is.
+    let mut ever = false;
+    let mut failing_since: Option<Instant> = None;
+    let mut dropouts = 0u32;
+    let backoff = |wait: &mut Duration| {
+        *wait = (*wait * 2).clamp(keeping.retry, keeping.most);
+        *wait
+    };
+    loop {
+        if stream.is_none() && Instant::now() >= next_try {
+            opened += 1;
+            match open(opened) {
+                Ok((s, what)) => {
+                    if std::mem::take(&mut lost) {
+                        eprintln!("{} sound output: open again, on {what}", clock_time());
+                    } else {
+                        trace!("sound output: {what}");
+                    }
+                    said.clear();
+                    (ever, failing_since) = (true, None);
+                    stream = Some((opened, s, uptime_us()));
+                    if shared.set_output_error(None) {
+                        changed();
+                    }
+                }
+                Err(e) => {
+                    if e != said {
+                        eprintln!("{} sound output: {e}", clock_time());
+                        said = e.clone();
+                    }
+                    next_try = Instant::now() + backoff(&mut wait);
+                    let since = *failing_since.get_or_insert_with(Instant::now);
+                    if (!ever || since.elapsed() >= keeping.quiet) && shared.set_output_error(Some(e)) {
+                        changed();
+                    }
+                }
+            }
+        }
+        let timeout = match stream {
+            Some(_) => keeping.look,
+            None => next_try.saturating_duration_since(Instant::now()).min(keeping.look),
+        };
+        let why = match wake.recv_timeout(timeout) {
+            Ok(Wake::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Wake::Error(n, e)) if stream.as_ref().is_some_and(|(m, ..)| *m == n) => match e.kind() {
+                cpal::ErrorKind::Xrun => {
+                    dropouts += 1;
+                    trace!("sound output: dropout ({dropouts} so far)");
+                    continue;
+                }
+                cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {
+                    eprintln!("{} sound output: {e}", clock_time());
+                    continue;
+                }
+                _ => format!("stopped ({e})"),
+            },
+            // An earlier stream's, let go of already.
+            Ok(Wake::Error(..)) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let Some((_, _, at)) = &stream else { continue };
+                let heard = (shared.heard_at_us.load(Ordering::Relaxed) as f64).max(*at);
+                if uptime_us() - heard < keeping.silent.as_secs_f64() * 1e6 {
+                    continue;
+                }
+                format!("stopped calling back for {} s", keeping.silent.as_secs_f64())
+            }
+        };
+        // Let go of it here (cpal waits for its thread: never from its
+        // own callbacks), and open it again on the default device: at once
+        // if it worked, later and later if it never called back (one that
+        // stops as it opens isn't opened over and over without a pause).
+        let worked = stream.take().is_some_and(|(_, _, at)| shared.heard_at_us.load(Ordering::Relaxed) as f64 > at);
+        next_try = Instant::now()
+            + if worked {
+                wait = Duration::ZERO;
+                wait
+            } else {
+                backoff(&mut wait)
+            };
+        eprintln!("{} sound output {why}. Opening it again on the default device.", clock_time());
+        lost = true;
+    }
+}
+
+/// The time of day, for the log.
+fn clock_time() -> impl std::fmt::Display {
+    chrono::Local::now().format("%H:%M:%S")
+}
+
+/// Opens the default output device and mixes the tracks into it; cpal's
+/// errors go to `errors`. With what it opened, for the log.
+fn start_audio(shared: Arc<Shared>, errors: impl FnMut(cpal::Error) + Send + 'static) -> Result<(cpal::Stream, String), String> {
     let device = cpal::default_host().default_output_device().ok_or("no audio output device")?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let channels = supported.channels() as usize;
     let out_rate = supported.sample_rate() as f64;
     let config = cpal::StreamConfig { channels: supported.channels(), sample_rate: supported.sample_rate(), buffer_size: cpal::BufferSize::Default };
+    let name = device.description().map_or_else(|_| "the default output".to_owned(), |d| d.name().to_owned());
+    let what = format!("{name} ({} Hz, {channels} channel{})", out_rate as u32, if channels == 1 { "" } else { "s" });
+    let listen = shared.clone();
+    trace!("audio output: {} Hz, {} channels, buffer {:?}", out_rate, channels, supported.buffer_size());
+    let mut mix = mixer(shared, out_rate, channels);
+    let muted = dev_muted();
+    // Recorded like any other app's sound (desktop capture leaves HasteClip
+    // out, see `capture::sources::own_sound`).
+    let mut recorded = capture::sources::own_sound::Playing::at(out_rate as u32);
+    let stream = device
+        .build_output_stream::<f32, _, _>(
+            config,
+            move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                let ts = info.timestamp();
+                let heard_in = ts.playback.duration_since(ts.callback);
+                mix(out, heard_in);
+                let gain = f32::from_bits(listen.listen.load(Ordering::Relaxed));
+                if muted || gain == 0.0 {
+                    out.fill(0.0);
+                } else if gain < 1.0 {
+                    out.iter_mut().for_each(|x| *x *= gain);
+                }
+                // Silence needn't be handed over: a gap is silent.
+                if out.iter().any(|&x| x != 0.0) {
+                    recorded.push_frames(out, channels, heard_in.as_secs_f64().min(0.5));
+                }
+            },
+            errors,
+            // Windows waits for the device's activation with no limit
+            // otherwise, and a device in the middle of changing could hold
+            // the opening thread for good. Given up on, it's tried again
+            // ([`keep_output`]). (macOS waits this long for a device's rate
+            // to change; ALSA's stream thread looks at the device at least
+            // this often.)
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .map_err(|e| format!("{name}: {e}"))?;
+    stream.play().map_err(|e| format!("{name}: {e}"))?;
+    Ok((stream, what))
+}
+
+/// The audio callback: `out` (`channels` samples a frame, `out_rate`
+/// frames a second) filled with the mix at the playhead, which it moves on
+/// (heard `heard_in` from now, for the debug log).
+fn mixer(shared: Arc<Shared>, out_rate: f64, channels: usize) -> impl FnMut(&mut [f32], std::time::Duration) + Send + 'static {
     // Source frames advanced per output frame at normal speed (1.0 when the
     // device runs at 48 kHz).
     let base_step = PREVIEW_RATE as f64 / out_rate;
     let mut frac = 0.0f64;
     let mut was_playing = false;
     let mut scrub = Scrub::new(out_rate);
-    let listen = shared.clone();
-    trace!("audio output: {} Hz, {} channels, buffer {:?}", out_rate, channels, supported.buffer_size());
-
-    let mut mix = move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
+    move |out: &mut [f32], heard_in: std::time::Duration| {
         out.fill(0.0);
+        shared.heard_at_us.store(uptime_us() as u64, Ordering::Relaxed);
         let pcm = match shared.pcm.lock() {
             Ok(p) => p.clone(),
             Err(_) => return,
@@ -2056,9 +2424,7 @@ fn start_audio(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
         if playing != was_playing {
             was_playing = playing;
             if playing {
-                let ts = info.timestamp();
-                let latency = ts.playback.duration_since(ts.callback);
-                trace!("audio callback plays ({} frames per callback, heard {:?} later)", out.len() / channels.max(1), latency);
+                trace!("audio callback plays ({} frames per callback, heard {:?} later)", out.len() / channels.max(1), heard_in);
             }
         }
         if !playing && scrub.sounding(shared.scrubbing.load(Ordering::Relaxed)) {
@@ -2096,7 +2462,14 @@ fn start_audio(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
         let mut gains: Vec<f32> = Vec::new();
         let mut next_eval = 0u64;
         let end = shared.end.load(Ordering::Relaxed);
-        let mut pos = shared.pos.load(Ordering::Relaxed);
+        // The first callback after a while without one (this stream just
+        // opened in place of one that stopped, or it was held up): the
+        // clock ran on by itself meanwhile, and the sound comes in where
+        // the picture is.
+        let mut pos = match shared.ran_on(uptime_us()) {
+            Some(on) => on as u64,
+            None => shared.pos.load(Ordering::Relaxed),
+        };
         let mut track_peak = vec![0.0f32; n_tracks];
         let mut track_sq = vec![0.0f64; n_tracks];
         let (mut m_peak, mut m_sq, mut count) = (0.0f32, 0.0f64, 0usize);
@@ -2171,7 +2544,7 @@ fn start_audio(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
             frac -= whole;
         }
         shared.pos.store(pos, Ordering::Relaxed);
-        shared.moved_at_us.store((uptime() * 1e6) as u64, Ordering::Relaxed);
+        shared.moved_at_us.store(uptime_us() as u64, Ordering::Relaxed);
         shared.step_us.store((out.len() / channels.max(1)) as u64 * 1_000_000 / out_rate.max(1.0) as u64, Ordering::Relaxed);
 
         if count > 0 {
@@ -2182,35 +2555,7 @@ fn start_audio(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
                 m.master_stereo = capture::mixer::Levels { peak: lr_peak, rms: [rms(lr_sq[0]), rms(lr_sq[1])] };
             }
         }
-    };
-    let muted = dev_muted();
-    // Recorded like any other app's sound (desktop capture leaves HasteClip
-    // out, see `capture::sources::own_sound`).
-    let mut recorded = capture::sources::own_sound::Playing::at(out_rate as u32);
-    let stream = device
-        .build_output_stream::<f32, _, _>(
-            config,
-            move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
-                mix(out, info);
-                let gain = f32::from_bits(listen.listen.load(Ordering::Relaxed));
-                if muted || gain == 0.0 {
-                    out.fill(0.0);
-                } else if gain < 1.0 {
-                    out.iter_mut().for_each(|x| *x *= gain);
-                }
-                // Silence needn't be handed over: a gap is silent.
-                if out.iter().any(|&x| x != 0.0) {
-                    let ts = info.timestamp();
-                    let delay = ts.playback.duration_since(ts.callback).as_secs_f64().min(0.5);
-                    recorded.push_frames(out, channels, delay);
-                }
-            },
-            |e| eprintln!("audio output error: {e}"),
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
-    Ok(stream)
+    }
 }
 
 /// Whether the dev aid `name` (an environment variable) is set, read once.
@@ -2239,8 +2584,7 @@ pub(crate) fn dev_muted() -> bool {
 /// for listening to the voice samples.
 pub struct SoundPlayer {
     shared: Arc<Shared>,
-    _stream: Option<cpal::Stream>,
-    pub error: Option<String>,
+    _output: Output,
     duration: f64,
 }
 
@@ -2249,34 +2593,42 @@ impl SoundPlayer {
     pub fn new(pcm: Arc<Pcm>, duration: f64) -> Self {
         let tracks = vec![TrackEdit { index: 0, gain: 1.0, muted: false, points: Vec::new() }];
         let shared = Arc::new(Shared::new(Mix { tracks, track_levels: vec![(0.0, 0.0)], master_level: (0.0, 0.0), master_stereo: Default::default() }, pcm));
-        let (stream, error) = match start_audio(shared.clone()) {
-            Ok(s) => (Some(s), None),
-            Err(e) => (None, Some(e)),
-        };
-        Self { shared, _stream: stream, error, duration }
+        let output = Output::start(shared.clone(), None);
+        Self { shared, _output: output, duration }
+    }
+
+    /// Why there's no sound, while there's none.
+    pub fn error(&self) -> Option<String> {
+        self.shared.output_error.lock().ok()?.clone()
     }
 
     pub fn time(&self) -> f64 {
-        self.shared.pos.load(Ordering::Relaxed) as f64 / PREVIEW_RATE as f64
+        self.shared.now()
     }
 
     pub fn is_playing(&self) -> bool {
-        self.shared.playing.load(Ordering::Relaxed)
+        self.shared.is_playing()
     }
 
     pub fn seek(&self, t: f64) {
-        self.shared.pos.store(to_samples(t.clamp(0.0, self.duration)), Ordering::Relaxed);
+        self.shared.set_pos(to_samples(t.clamp(0.0, self.duration)));
     }
 
     /// Play from where it is until `until` seconds.
     pub fn play(&self, until: f64) {
         self.shared.end.store(to_samples(until), Ordering::Relaxed);
         self.shared.scrubbing.store(false, Ordering::Relaxed);
-        self.shared.playing.store(true, Ordering::Relaxed);
+        self.shared.start();
     }
 
+    /// Stop where the playhead is ([`Shared::now`], not up to a buffer
+    /// ahead where the callback last put it).
     pub fn pause(&self) {
+        let at = self.is_playing().then(|| self.shared.at(uptime_us()) as u64);
         self.shared.playing.store(false, Ordering::Relaxed);
+        if let Some(at) = at {
+            self.shared.pos.store(at, Ordering::Relaxed);
+        }
     }
 
     /// The playhead is being dragged: the sound follows it.
@@ -2475,7 +2827,8 @@ mod tests {
 
     /// A player hushed into a curtain and handed straight back (switching
     /// back before the new screen's picture came up) is taken over with its
-    /// sound back: its clock moves, as a player handed over as it is does.
+    /// sound back: its output calls back again, as a player handed over as
+    /// it is does. (Its clock moves either way: [`Shared::ran_on`].)
     #[test]
     #[ignore = "needs a sound output"]
     fn a_curtain_handed_back_plays() {
@@ -2490,26 +2843,297 @@ mod tests {
         let ctx = egui::Context::default();
         let info = media::probe(&clip).unwrap();
         let pcm = Pcm::from_tracks(vec![tone(440.0, 3.0)]);
-        // What `update` does once the first frame is there: the sound starts.
-        let moves = |p: &Player| {
-            p.shared.playing.store(true, Ordering::Relaxed);
-            let t0 = p.time();
+        // Whether its sound output called back in the 0.4 s after.
+        let heard = |p: &Player| {
+            let before = p.shared.heard_at_us.load(Ordering::Relaxed);
             std::thread::sleep(std::time::Duration::from_millis(400));
-            let moved = p.time() - t0;
-            p.shared.playing.store(false, Ordering::Relaxed);
-            moved
+            p.shared.heard_at_us.load(Ordering::Relaxed) > before
         };
         let player = Player::new(&ctx, &clip, info.clone(), pcm.clone(), Vec::new());
         let (mut player, _, taken) = Player::handed_over(&ctx, &clip, &info, pcm.clone(), Vec::new(), Some(player));
         assert!(taken, "the same file is taken over");
-        let moved = moves(&player);
-        assert!(moved > 0.2, "handed over as it is, its clock moved {moved:.3} s in 0.4 s");
+        assert!(heard(&player), "handed over as it is, its sound output calls back");
         player.hush();
+        // Let go of on its own thread, at once.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!heard(&player), "hushed, its sound output was let go of");
         let (player, _, taken) = Player::handed_over(&ctx, &clip, &info, pcm, Vec::new(), Some(player));
         assert!(taken, "a curtain on the same file is taken over");
-        let moved = moves(&player);
-        assert!(moved > 0.2, "handed back from a curtain, its clock moved {moved:.3} s in 0.4 s");
+        assert!(heard(&player), "handed back from a curtain, its sound output calls back again");
         std::fs::remove_file(&clip).unwrap();
+    }
+
+    /// A real sound output told its stream stopped (as cpal tells it when
+    /// the device goes away, or the default changes on Windows) lets go of
+    /// it and opens another on the default device, which calls back; the
+    /// clock plays on all along. Silent: the clip has no sound.
+    #[test]
+    #[ignore = "needs a sound output"]
+    fn a_real_output_opens_again_and_the_clock_plays_on() {
+        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
+        let output = Output::start(shared.clone(), None);
+        wait_until("it calls back", || shared.heard_at_us.load(Ordering::Relaxed) > 0);
+        shared.start();
+        let (t0, started) = (shared.now(), std::time::Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        output.tell.send(Wake::Error(1, cpal::Error::new(cpal::ErrorKind::StreamInvalidated))).unwrap();
+        // Let go of at once, on its thread: what calls back from here on is
+        // the stream opened in its place.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let since = shared.heard_at_us.load(Ordering::Relaxed);
+        wait_until("the new stream calls back", || shared.heard_at_us.load(Ordering::Relaxed) > since);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (moved, took) = (shared.now() - t0, started.elapsed().as_secs_f64());
+        // Held while it opened, no longer than the clock waits (60 ms).
+        assert!(moved > took - 0.15 && moved <= took + 0.01, "the clock moved {moved:.3} s in {took:.3} s");
+        assert_eq!(shared.output_error.lock().unwrap().clone(), None);
+    }
+
+    /// The clock ([`uptime`]) counts from its first use: wait until half a
+    /// second and more has gone, for tests that go back that far before now.
+    fn settled() {
+        while uptime() < 0.6 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Wait (up to 2 s) until `done`.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let t = std::time::Instant::now();
+        while !done() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{what}: not after 2 s");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// While the sound output calls back the clock moves with it; a late
+    /// callback holds it where the last one put it, a while; then it runs
+    /// on by itself, over the cuts it reaches, up to where it stops. (Its
+    /// device gone, the clock stood still: the picture stayed on the frame
+    /// play was pressed on.)
+    #[test]
+    fn the_clock_runs_on_without_callbacks() {
+        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
+        let per_us = PREVIEW_RATE as f64 / 1e6;
+        let t0 = 1e9;
+        shared.pos.store(48_000, Ordering::Relaxed);
+        shared.step_us.store(10_000, Ordering::Relaxed);
+        shared.moved_at_us.store(t0 as u64, Ordering::Relaxed);
+        assert_eq!(shared.at(t0 + 1e6), 48_000.0, "paused, it's where it is");
+        shared.playing.store(true, Ordering::Relaxed);
+        // Between callbacks: from a step behind, on.
+        assert_eq!(shared.at(t0), 48_000.0 - 10_000.0 * per_us);
+        assert_eq!(shared.at(t0 + 5_000.0), 48_000.0 - 5_000.0 * per_us);
+        // The next callback late: held.
+        assert_eq!(shared.at(t0 + 10_000.0), 48_000.0);
+        assert_eq!(shared.at(t0 + 60_000.0), 48_000.0);
+        // None for longer: on by itself, from there.
+        let on = |us: f64| shared.at(t0 + 60_000.0 + us);
+        assert!((on(500_000.0) - 72_000.0).abs() < 1e-6, "{}", on(500_000.0));
+        // Over a cut, as playing does.
+        *shared.skips.lock().unwrap() = vec![Skip { from: 60_000, to: 96_000, fade: 0 }];
+        assert!((on(500_000.0) - 108_000.0).abs() < 1e-6, "{}", on(500_000.0));
+        // Up to where it stops.
+        shared.end.store(100_000, Ordering::Relaxed);
+        assert_eq!(on(500_000.0), 100_000.0);
+        // At half speed, half as far.
+        shared.skips.lock().unwrap().clear();
+        shared.end.store(u64::MAX, Ordering::Relaxed);
+        shared.speed.store(0.5f32.to_bits(), Ordering::Relaxed);
+        assert!((on(500_000.0) - 60_000.0).abs() < 1e-6, "{}", on(500_000.0));
+    }
+
+    /// Run on by itself past where it stops, it has stopped there; started
+    /// again a minute later, it starts where it is, not a minute on.
+    #[test]
+    fn running_on_stops_where_playing_stops() {
+        settled();
+        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
+        shared.end.store(48_000, Ordering::Relaxed);
+        shared.set_pos(24_000);
+        shared.start();
+        let now = uptime_us();
+        assert!(shared.playing_at(now));
+        // No callback in the 2 s since.
+        assert!(!shared.playing_at(now + 2e6), "ran on past its end: stopped");
+        assert_eq!(shared.pos.load(Ordering::Relaxed), 48_000);
+        assert_eq!(shared.now(), 1.0);
+        shared.end.store(u64::MAX, Ordering::Relaxed);
+        shared.start();
+        assert!((shared.now() - 1.0).abs() < 1e-9, "started at {}", shared.now());
+    }
+
+    /// The first callback after none for a while (a stream opened in place
+    /// of one that stopped, or one held up) plays from where the picture
+    /// went meanwhile, not from where the last callback left off.
+    #[test]
+    fn the_sound_comes_back_in_where_the_picture_is() {
+        settled();
+        let tracks = vec![TrackEdit { index: 0, gain: 1.0, muted: false, points: Vec::new() }];
+        let shared = shared_for(Pcm::from_tracks(vec![tone(440.0, 10.0)]), tracks);
+        let mut mix = mixer(shared.clone(), 48_000.0, 2);
+        let mut out = vec![0.0f32; 960];
+        let per_us = PREVIEW_RATE as f64 / 1e6;
+        shared.set_pos(48_000);
+        shared.start();
+        mix(&mut out, std::time::Duration::ZERO);
+        // (More only if this test was held up over 60 ms just then.)
+        assert!(shared.pos.load(Ordering::Relaxed) >= 48_480, "a callback of 480 frames");
+        assert!(out.iter().any(|&x| x != 0.0), "it plays");
+        // No callback for half a second: the clock ran on from where the
+        // last left it, once it had waited a step and the hold (60 ms).
+        let pos = shared.pos.load(Ordering::Relaxed) as f64;
+        let last = uptime_us() - 500_000.0;
+        shared.moved_at_us.store(last as u64, Ordering::Relaxed);
+        let t1 = uptime_us();
+        let picture = shared.at(t1);
+        assert!((picture - (pos + (t1 - last - 60_000.0) * per_us)).abs() < 1.0, "the clock ran on to {picture}, from {pos}");
+        mix(&mut out, std::time::Duration::ZERO);
+        let t2 = uptime_us();
+        let came_in = shared.pos.load(Ordering::Relaxed) as f64 - 480.0;
+        assert!(came_in >= picture - 1.0 && came_in <= picture + (t2 - t1) * per_us + 1.0, "the sound came in at {came_in}, the picture was at {picture}");
+    }
+
+    /// Stands in for a sound output's stream for [`keep_output`]: counts
+    /// those let go of.
+    struct FakeStream(Arc<AtomicU32>);
+
+    impl Drop for FakeStream {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    const QUICK: Keeping = Keeping {
+        look: std::time::Duration::from_millis(5),
+        silent: std::time::Duration::from_secs(60),
+        retry: std::time::Duration::from_millis(20),
+        most: std::time::Duration::from_millis(80),
+        quiet: std::time::Duration::from_millis(150),
+    };
+
+    /// [`keep_output`] on a thread, opening [`FakeStream`]s on the tries
+    /// (counted from 1) that `opens` says do, failing on the others: its
+    /// wake, and the streams opened and let go of.
+    fn keeper(
+        shared: &Arc<Shared>,
+        keeping: Keeping,
+        opens: impl Fn(u32) -> bool + Send + 'static,
+    ) -> (Sender<Wake>, std::thread::JoinHandle<()>, Arc<AtomicU32>, Arc<AtomicU32>) {
+        let (tell, wake) = mpsc::channel();
+        let (opened, closed) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let thread = {
+            let (shared, opened, closed) = (shared.clone(), opened.clone(), closed.clone());
+            let mut tries = 0;
+            std::thread::spawn(move || {
+                let open = |_: u64| {
+                    tries += 1;
+                    if !opens(tries) {
+                        return Err("no audio output device".to_owned());
+                    }
+                    opened.fetch_add(1, Ordering::SeqCst);
+                    Ok((FakeStream(closed.clone()), "a fake output".to_owned()))
+                };
+                keep_output(&shared, &wake, keeping, open, || {});
+            })
+        };
+        (tell, thread, opened, closed)
+    }
+
+    /// A stream that says it's stopped (its device gone) or must be opened
+    /// again (the default device changed) is let go of and opened again; a
+    /// dropout, the default changing with the stream following it, or an
+    /// error from a stream let go of already changes nothing. Told to stop,
+    /// it lets go of the stream.
+    #[test]
+    fn a_stream_that_stops_is_opened_again() {
+        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
+        let (tell, thread, opened, closed) = keeper(&shared, QUICK, |_| true);
+        let error = |n: u64, kind: cpal::ErrorKind| tell.send(Wake::Error(n, cpal::Error::new(kind))).unwrap();
+        wait_until("opened", || opened.load(Ordering::SeqCst) == 1);
+        error(1, cpal::ErrorKind::Xrun);
+        error(1, cpal::ErrorKind::DeviceChanged);
+        error(1, cpal::ErrorKind::RealtimeDenied);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!((opened.load(Ordering::SeqCst), closed.load(Ordering::SeqCst)), (1, 0), "plays on through those");
+        error(1, cpal::ErrorKind::StreamInvalidated);
+        wait_until("opened again", || opened.load(Ordering::SeqCst) == 2);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        error(1, cpal::ErrorKind::DeviceNotAvailable);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(opened.load(Ordering::SeqCst), 2, "the first stream's error, after it was let go of");
+        error(2, cpal::ErrorKind::DeviceNotAvailable);
+        wait_until("opened a third time", || opened.load(Ordering::SeqCst) == 3);
+        assert_eq!(shared.output_error.lock().unwrap().clone(), None);
+        tell.send(Wake::Stop).unwrap();
+        thread.join().unwrap();
+        assert_eq!(closed.load(Ordering::SeqCst), 3, "every stream let go of");
+    }
+
+    /// An output that won't open (no device) is tried again, later and
+    /// later, and says why meanwhile; once it opens, it says nothing.
+    #[test]
+    fn an_output_that_wont_open_is_tried_again() {
+        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
+        let started = std::time::Instant::now();
+        let (tell, thread, opened, _) = keeper(&shared, QUICK, |n| n > 3);
+        wait_until("says why", || shared.output_error.lock().unwrap().is_some());
+        assert_eq!(shared.output_error.lock().unwrap().as_deref(), Some("no audio output device"));
+        wait_until("opened", || opened.load(Ordering::SeqCst) == 1);
+        // Tried again after 20, 40 and 80 ms.
+        assert!(started.elapsed() >= std::time::Duration::from_millis(140), "after {:?}", started.elapsed());
+        wait_until("says nothing", || shared.output_error.lock().unwrap().is_none());
+        tell.send(Wake::Stop).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// A stream that stops calling back without a word (cpal doesn't always
+    /// say) is opened again; one that keeps calling back isn't.
+    #[test]
+    fn a_stream_that_stops_calling_back_is_opened_again() {
+        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
+        let keeping = Keeping { silent: std::time::Duration::from_millis(150), ..QUICK };
+        let (tell, thread, opened, closed) = keeper(&shared, keeping, |_| true);
+        wait_until("opened", || opened.load(Ordering::SeqCst) == 1);
+        // Its callbacks, every 10 ms for 0.4 s.
+        for _ in 0..40 {
+            shared.heard_at_us.store(uptime_us() as u64, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(opened.load(Ordering::SeqCst), 1, "called back all along");
+        wait_until("opened again", || opened.load(Ordering::SeqCst) == 2);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        tell.send(Wake::Stop).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// An output that worked and won't open again for a moment (a device
+    /// changing over) says nothing; one that keeps failing longer than
+    /// `quiet` (150 ms here) says why.
+    #[test]
+    fn a_reopen_that_fails_a_moment_says_nothing() {
+        let error = |shared: &Shared| shared.output_error.lock().unwrap().clone();
+        // Fails twice, 20 and 60 ms after it stopped; opens at 140 ms.
+        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
+        let (tell, thread, opened, _) = keeper(&shared, QUICK, |n| n == 1 || n >= 4);
+        wait_until("opened", || opened.load(Ordering::SeqCst) == 1);
+        tell.send(Wake::Error(1, cpal::Error::new(cpal::ErrorKind::StreamInvalidated))).unwrap();
+        wait_until("opened again", || {
+            assert_eq!(error(&shared), None, "said why for a moment's failure");
+            opened.load(Ordering::SeqCst) == 2
+        });
+        tell.send(Wake::Stop).unwrap();
+        thread.join().unwrap();
+        // Never opens again.
+        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
+        let (tell, thread, opened, _) = keeper(&shared, QUICK, |n| n == 1);
+        wait_until("opened", || opened.load(Ordering::SeqCst) == 1);
+        let lost = std::time::Instant::now();
+        tell.send(Wake::Error(1, cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable))).unwrap();
+        wait_until("says why", || error(&shared).is_some());
+        assert!(lost.elapsed() >= std::time::Duration::from_millis(150), "said after {:?}", lost.elapsed());
+        tell.send(Wake::Stop).unwrap();
+        thread.join().unwrap();
     }
 
     /// Noise (like game sound: no two slices alike), stereo, at the source rate.

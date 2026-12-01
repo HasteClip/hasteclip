@@ -28,10 +28,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, ERROR_TIMEOUT, RPC_E_CHANGED_MODE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
-use windows::Win32::System::Com::{BLOB, CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Com::{
+    APTTYPE, APTTYPE_MAINSTA, APTTYPE_STA, APTTYPEQUALIFIER, BLOB, CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoGetApartmentType,
+    CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
@@ -113,6 +116,11 @@ fn open(target: &Target) -> Result<(IAudioClient, IAudioCaptureClient)> {
             device.Activate::<IAudioClient>(CLSCTX_ALL, None)?
         },
     };
+    initialize(client)
+}
+
+/// Set up an activated loopback `client` to capture, and its reader.
+fn initialize(client: IAudioClient) -> Result<(IAudioClient, IAudioCaptureClient)> {
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
         nChannels: 2,
@@ -137,7 +145,100 @@ fn open(target: &Target) -> Result<(IAudioClient, IAudioCaptureClient)> {
 }
 
 /// A process-loopback client of `pid`'s tree, activated (not initialized).
+///
+/// While audio devices were changing (Bluetooth headphones moving to their
+/// hands-free endpoint), Windows refused to start one, a few times running,
+/// with "Cannot change thread mode after it is set" (RPC_E_CHANGED_MODE):
+/// a COM apartment error, though the thread asking is in the multithreaded
+/// apartment as always, and asking from a thread in either kind works
+/// (`activation_works_from_either_apartment`). Then it's asked again at once
+/// from a new thread in the other kind, rather than leaving the source
+/// silent until its next try, a second or more later. (Not reproduced on
+/// purpose: that takes changing the audio devices.)
 fn process_client(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IAudioClient> {
+    let here = Apartment::of_this_thread();
+    let refused = match activate(pid, mode) {
+        Ok(client) => return Ok(client),
+        Err(e) if e.code() == RPC_E_CHANGED_MODE => e,
+        Err(e) => return Err(not_started(&e)),
+    };
+    let there = here.other();
+    let again = thread::spawn(move || there.enter(|| activate(pid, mode).map(|c| SendUnknown(c.into()))))
+        .join()
+        .map_err(|_| anyhow!("starting process audio capture from a {there} COM thread panicked"))?;
+    match again {
+        Ok(client) => {
+            eprintln!("audio capture: Windows started process audio capture from a {there} COM thread, having refused from a {here} one: {refused}");
+            Ok(client.0.cast()?)
+        }
+        Err(e) => Err(anyhow!("{} (asked from a {here} COM thread), nor from a {there} one: {e}", not_started(&refused))),
+    }
+}
+
+/// Why process audio capture didn't start, for the log: what Windows said,
+/// and on a Windows too old to have it (before Windows 10 version 2004),
+/// that first.
+fn not_started(e: &windows::core::Error) -> anyhow::Error {
+    match super::dupl::windows_build() {
+        Some(build) if build < 19041 => anyhow!("process audio capture needs Windows 10 version 2004 or later (this is build {build}): {e}"),
+        _ => anyhow!("Windows didn't start process audio capture: {e}"),
+    }
+}
+
+/// Which kind of COM apartment a thread is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Apartment {
+    Single,
+    Multi,
+}
+
+impl Apartment {
+    fn of_this_thread() -> Self {
+        let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
+        match unsafe { CoGetApartmentType(&mut kind, &mut qualifier) } {
+            Ok(()) if kind == APTTYPE_STA || kind == APTTYPE_MAINSTA => Self::Single,
+            _ => Self::Multi,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Single => Self::Multi,
+            Self::Multi => Self::Single,
+        }
+    }
+
+    /// Run `f` on this thread (a new one) in this kind of apartment.
+    fn enter<T>(self, f: impl FnOnce() -> T) -> T {
+        match self {
+            Self::Multi => {
+                com_init();
+                f()
+            }
+            Self::Single => {
+                let joined = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+                let out = f();
+                if joined {
+                    unsafe { CoUninitialize() };
+                }
+                out
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Apartment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Single => "single-threaded",
+            Self::Multi => "multithreaded",
+        })
+    }
+}
+
+/// Ask Windows for a process-loopback client of `pid`'s tree, from this
+/// thread, and wait for it.
+fn activate(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> windows::core::Result<IAudioClient> {
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -154,15 +255,11 @@ fn process_client(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IAudioClient>
     }
     let (tx, rx) = mpsc::channel();
     let handler: IActivateAudioInterfaceCompletionHandler = Activated { tx: Mutex::new(Some(tx)) }.into();
-    let _op = unsafe { ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*prop), &handler) }
-        .context("process audio capture isn't available (needs Windows 10 version 2004 or later)")?;
-    let client: IAudioClient = rx
+    let _op = unsafe { ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*prop), &handler) }?;
+    let activated = rx
         .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| anyhow!("audio activation timed out"))?
-        .map_err(|e| anyhow!("audio activation failed: {e}"))?
-        .0
-        .cast()?;
-    Ok(client)
+        .map_err(|_| windows::core::Error::new(ERROR_TIMEOUT.to_hresult(), "it took over 5 s"))??;
+    activated.0.cast()
 }
 
 /// Read packets until stopped, pushing each at its capture time.
@@ -217,18 +314,18 @@ unsafe impl Send for SendUnknown {}
 // windows-rs objects are agile already, as this callback must be.
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct Activated {
-    tx: Mutex<Option<mpsc::Sender<Result<SendUnknown, String>>>>,
+    tx: Mutex<Option<mpsc::Sender<windows::core::Result<SendUnknown>>>>,
 }
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
     fn ActivateCompleted(&self, op: windows::core::Ref<IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
-        let result = (|| -> Result<SendUnknown, String> {
-            let op = op.ok().map_err(|e| e.message())?;
+        let result = (|| -> windows::core::Result<SendUnknown> {
+            let op = op.ok()?;
             let mut hr = windows::core::HRESULT(0);
             let mut unknown = None;
-            unsafe { op.GetActivateResult(&mut hr, &mut unknown) }.map_err(|e| e.message())?;
-            hr.ok().map_err(|e| e.message())?;
-            unknown.map(SendUnknown).ok_or_else(|| "no interface".to_owned())
+            unsafe { op.GetActivateResult(&mut hr, &mut unknown) }?;
+            hr.ok()?;
+            unknown.map(SendUnknown).ok_or_else(|| windows::core::Error::new(E_NOINTERFACE, "no interface came back"))
         })();
         if let Some(tx) = self.tx.lock().unwrap().take() {
             let _ = tx.send(result);
@@ -830,6 +927,36 @@ mod tests {
         let took = until(SourceStatus::Off);
         assert!(took < Duration::from_millis(500), "taken out: Off after {took:?}");
         system.stop();
+    }
+
+    /// Process loopback starts from a thread in either kind of COM
+    /// apartment (here, 2026-12-01: 2.5 ms from a multithreaded one, 4 ms
+    /// from a single-threaded one), and a client started from a thread
+    /// that's gone since is set up and read on another, as `process_client`
+    /// does when it asks from a thread of the other kind. Nothing is kept.
+    #[test]
+    #[ignore = "starts real process-loopback clients; run with --ignored"]
+    fn activation_works_from_either_apartment() {
+        com_init();
+        for apartment in [Apartment::Multi, Apartment::Single] {
+            let started = thread::spawn(move || {
+                apartment.enter(|| {
+                    assert_eq!(Apartment::of_this_thread(), apartment);
+                    activate(std::process::id(), PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE).map(|c| SendUnknown(c.into()))
+                })
+            })
+            .join()
+            .unwrap();
+            let client: IAudioClient = started.unwrap_or_else(|e| panic!("from a {apartment} thread: {e}")).0.cast().unwrap();
+            let (client, capture) = initialize(client).unwrap();
+            unsafe {
+                client.Start().unwrap();
+                thread::sleep(Duration::from_millis(300));
+                capture.GetNextPacketSize().unwrap();
+                client.Stop().unwrap();
+            }
+        }
+        assert_eq!(Apartment::of_this_thread(), Apartment::Multi);
     }
 
     #[test]
