@@ -2475,6 +2475,17 @@ mod tests {
 mod cut_render_tests {
     use super::*;
 
+    /// Whether `samples` of sound (at the preview rate) last as long as a
+    /// picture of `secs`, to a few samples: never short (a part short of
+    /// sound, cut from where a seek landed, left the picture a frame short).
+    /// ffmpeg 8 (Linux's release) can't mark where AAC's last frame of 1024
+    /// samples ends, so there the sound runs on in silence to its end; 9
+    /// (Windows', macOS') ends it with the picture.
+    fn as_long_as(samples: usize, secs: f64) -> bool {
+        let lasts = samples as f64 / PREVIEW_RATE as f64;
+        lasts > secs - 0.002 && lasts < secs + 1024.0 / 48_000.0 + 0.002
+    }
+
     /// A 6 s clip made by ffmpeg: a picture that changes every frame, 30 fps
     /// with a keyframe each second (as recordings have), and a tone that's a
     /// quarter of a cycle on each second, so a cut from one whole second to
@@ -2558,9 +2569,8 @@ mod cut_render_tests {
         assert!(step < 0.03, "a click at the join: a step of {step}");
         let rms = |s: &[f32]| (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt();
         assert!(rms(&left[join - 240..join + 240]) > 0.5 * rms(&left[join - 4800..join - 2400]), "the sound dips at the join");
-        // As long as the picture, to a few samples: a part short of sound
-        // (cut from where a seek landed) leaves the picture a frame short.
-        assert!((left.len() as f64 / PREVIEW_RATE as f64 - 3.1).abs() < 0.002, "the sound lasts {} s", left.len() as f64 / PREVIEW_RATE as f64);
+        // As long as the picture.
+        assert!(as_long_as(left.len(), 3.1), "the sound lasts {} s", left.len() as f64 / PREVIEW_RATE as f64);
 
         // From 2 s in, where a seek in the sound lands 5 ms late: still every
         // sample and every frame.
@@ -2569,7 +2579,7 @@ mod cut_render_tests {
         let frames = ffprobe().args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"]).arg(&out).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&frames.stdout).trim(), "30");
         let sound = decode_audio(&out, 1).unwrap();
-        assert!((sound.len() as f64 / 2.0 / PREVIEW_RATE as f64 - 1.0).abs() < 0.002, "the sound lasts {} s", sound.len() as f64 / 2.0 / PREVIEW_RATE as f64);
+        assert!(as_long_as(sound.len() / 2, 1.0), "the sound lasts {} s", sound.len() as f64 / 2.0 / PREVIEW_RATE as f64);
 
         // Every track muted, the mix made of silence: still every frame, and
         // every sound as long as the picture. (Ended by the shortest stream,
@@ -2581,8 +2591,8 @@ mod cut_render_tests {
         let frames = ffprobe().args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"]).arg(&out).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&frames.stdout).trim(), "93", "every frame, every track muted");
         for stream in 0..2 {
-            let secs = decode_audio(&out, stream).unwrap().len() as f64 / 2.0 / PREVIEW_RATE as f64;
-            assert!((secs - 3.1).abs() < 0.002, "sound {stream} lasts {secs} s, every track muted");
+            let samples = decode_audio(&out, stream).unwrap().len() / 2;
+            assert!(as_long_as(samples, 3.1), "sound {stream} lasts {} s, every track muted", samples as f64 / PREVIEW_RATE as f64);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
