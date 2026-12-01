@@ -487,7 +487,10 @@ impl App {
         let av1 = capture::av1_support_now();
         let mut locked_click = false;
         ui_kit::list(ui, "video_file", |l| {
-            if f.shows(CODEC_WORDS) {
+            // Not on macOS: no Mac encodes AV1 (VideoToolbox has none), so
+            // recordings there are H.264 and there's nothing to pick. AV1
+            // clips from other computers still play and export.
+            if capture::AV1_RECORDING && f.shows(CODEC_WORDS) {
                 let (note, warn) = codec_note(self.settings.codec, self.settings.encoder, av1);
                 let row = Row::new("Video codec")
                     .tip(
@@ -2088,9 +2091,6 @@ pub(crate) fn records_av1(av1: capture::Av1Support, encoder: settings::Encoder) 
 fn codec_note(codec: settings::VideoCodec, encoder: settings::Encoder, av1: Option<capture::Av1Support>) -> (&'static str, bool) {
     let av1_set = codec == settings::VideoCodec::Av1;
     let Some(av1) = av1 else { return ("Looking for AV1 encoders…", false) };
-    if !capture::AV1_RECORDING {
-        return (if av1_set { "AV1 recording isn't on macOS yet: recordings are H.264" } else { "AV1 recording isn't on macOS yet" }, av1_set);
-    }
     if !av1.any() {
         return (if av1_set { "No AV1 encoder works on this computer: recordings are H.264" } else { "No AV1 encoder works on this computer" }, av1_set);
     }
