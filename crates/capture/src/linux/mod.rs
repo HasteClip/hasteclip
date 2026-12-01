@@ -59,8 +59,13 @@ mod vkenc;
 mod web;
 mod web_engine;
 
+/// What encodes AV1 here: NVIDIA's encoder driven directly (`nvenc`), else
+/// ffmpeg's for the card (VA-API's; NVENC's too, where ours didn't start),
+/// and SVT-AV1 on the CPU. A moment: off the window's thread.
 pub fn av1_support() -> crate::Av1Support {
-    ffmpeg::av1_support()
+    let nvenc = nvenc::av1_works();
+    let ffmpeg = ffmpeg::av1_support(!nvenc);
+    crate::Av1Support { hardware: nvenc || ffmpeg.hardware, software: ffmpeg.software }
 }
 
 pub fn av1_decode_available() -> bool {
@@ -1005,10 +1010,10 @@ fn skipped(dropped: &mut u64, n: u64) {
     }
 }
 
-/// The recording's video encoder: NVIDIA's, driven directly (`nvenc`); else
-/// the card's through Vulkan Video (`vkenc`: AMD's, Intel's), where the
-/// frame is made on the card; else ffmpeg's (`ffmpeg`: VA-API, x264 or
-/// OpenH264).
+/// The recording's video encoder: NVIDIA's, driven directly (`nvenc`: H.264
+/// or AV1); else for H.264 the card's through Vulkan Video (`vkenc`: AMD's,
+/// Intel's), where the frame is made on the card; else ffmpeg's (`ffmpeg`:
+/// VA-API, x264 or OpenH264; for AV1 VA-API's or SVT-AV1).
 pub(super) enum VideoEncoder {
     Nvenc(nvenc::Nvenc),
     Vulkan(vkenc::VkEncoder),
@@ -1021,14 +1026,39 @@ impl VideoEncoder {
         // ffmpeg's), even where another would start, to compare.
         let only = std::env::var("HASTECLIP_ENCODER").ok();
         let wanted = |name: &str| only.as_deref().is_none_or(|o| o == name);
-        if s.codec == crate::VideoCodec::H264 && s.encoder != crate::EncoderMode::Software && wanted("nvenc") {
-            match nvenc::Nvenc::start(width, height, s.fps, s.video_bitrate_kbps, out.clone(), picture.map(|p| p as &dyn gpu_frame::Nv12Source), false) {
+        let hardware = s.encoder != crate::EncoderMode::Software;
+        let gpu_picture = picture.map(|p| p as &dyn gpu_frame::Nv12Source);
+        // AV1: NVIDIA's encoder, else ffmpeg's (the card's through VA-API,
+        // else SVT-AV1 on the CPU). Where none works (settings from another
+        // computer: the app asks for H.264 then), H.264 at the bitrate that
+        // keeps the same detail, from the best H.264 encoder here.
+        let h264;
+        let s = if s.codec == crate::VideoCodec::Av1 {
+            if hardware && wanted("nvenc") {
+                match nvenc::Nvenc::start(width, height, s.fps, s.video_bitrate_kbps, crate::VideoCodec::Av1, out.clone(), gpu_picture, false) {
+                    Ok(Some(e)) => return Ok(Self::Nvenc(e)),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("NVIDIA's AV1 encoder didn't start: {e:#}"),
+                }
+            }
+            match ffmpeg::encoder(crate::VideoCodec::Av1, s.encoder) {
+                Ok(_) => return Ok(Self::Ffmpeg(ffmpeg::Video::start(width, height, s, out)?)),
+                Err(e) => eprintln!("{e:#}: recording H.264"),
+            }
+            let kbps = crate::VideoCodec::Av1.equivalent_kbps(s.video_bitrate_kbps, crate::VideoCodec::H264);
+            h264 = EncodeSettings { codec: crate::VideoCodec::H264, video_bitrate_kbps: kbps, ..s.clone() };
+            &h264
+        } else {
+            s
+        };
+        if hardware && wanted("nvenc") {
+            match nvenc::Nvenc::start(width, height, s.fps, s.video_bitrate_kbps, crate::VideoCodec::H264, out.clone(), gpu_picture, false) {
                 Ok(Some(e)) => return Ok(Self::Nvenc(e)),
                 Ok(None) => {}
                 Err(e) => eprintln!("NVIDIA's video encoder didn't start: {e:#}"),
             }
         }
-        if let (true, true, true, Some(p)) = (s.codec == crate::VideoCodec::H264, s.encoder != crate::EncoderMode::Software, wanted("vulkan"), picture) {
+        if let (true, true, Some(p)) = (hardware, wanted("vulkan"), picture) {
             match vkenc::VkEncoder::start(width, height, s.fps, s.video_bitrate_kbps, out.clone(), p, false) {
                 Ok(Some(e)) => return Ok(Self::Vulkan(e)),
                 Ok(None) => {}
@@ -1513,8 +1543,9 @@ mod tests {
             blend_shape: if std::env::var_os("HASTECLIP_SOFT").is_some() { crate::BlendShape::Soft } else { crate::BlendShape::Even },
             video_bitrate_kbps: 8000,
             size: crate::VideoSize { short_side: Some(1080), ..Default::default() },
-            codec: crate::VideoCodec::H264,
-            encoder: crate::EncoderMode::Auto,
+            // HASTECLIP_CODEC=av1 for AV1, HASTECLIP_SOFTWARE=1 for the CPU's encoders.
+            codec: if std::env::var("HASTECLIP_CODEC").as_deref() == Ok("av1") { crate::VideoCodec::Av1 } else { crate::VideoCodec::H264 },
+            encoder: if std::env::var_os("HASTECLIP_SOFTWARE").is_some() { crate::EncoderMode::Software } else { crate::EncoderMode::Auto },
             replay_seconds: 5,
             video: video.clone(),
             away_screen: None,
@@ -1548,7 +1579,7 @@ mod tests {
         let file = rec.stop(Mode::Record, None).unwrap().expect("a file");
         shutdown();
         let probe = std::process::Command::new("ffprobe")
-            .args(["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=width,height,nb_read_frames:format=duration", "-of", "csv=p=0"])
+            .args(["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=codec_name,width,height,nb_read_frames:format=duration", "-of", "csv=p=0"])
             .arg(&file)
             .output()
             .unwrap();

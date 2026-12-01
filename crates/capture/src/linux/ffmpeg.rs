@@ -173,16 +173,13 @@ fn render_node() -> Option<String> {
     nodes.first().map(|n| format!("/dev/dri/{n}"))
 }
 
-pub fn av1_support() -> crate::Av1Support {
-    static SUPPORT: std::sync::OnceLock<crate::Av1Support> = std::sync::OnceLock::new();
-    *SUPPORT.get_or_init(|| {
-        let listed = ffmpeg().arg("-encoders").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let has = |c: Codec| listed.split_whitespace().any(|w| w == c.ffmpeg_name()) && works(c);
-        crate::Av1Support {
-            hardware: has(Codec::Av1Nvenc) || has(Codec::Av1Vaapi),
-            software: has(Codec::SvtAv1),
-        }
-    })
+/// The AV1 encoders this ffmpeg has that work here: the card's (NVENC,
+/// VA-API), looked for only with `card`, and SVT-AV1 on the CPU. Tried with
+/// a few frames each (a second or two): asked once (`crate::av1_support`).
+pub fn av1_support(card: bool) -> crate::Av1Support {
+    let listed = ffmpeg().arg("-encoders").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let has = |c: Codec| listed.split_whitespace().any(|w| w == c.ffmpeg_name()) && works(c);
+    crate::Av1Support { hardware: card && (has(Codec::Av1Nvenc) || has(Codec::Av1Vaapi)), software: has(Codec::SvtAv1) }
 }
 
 /// The best encoder that actually works here for `video_codec` and `mode`.
@@ -704,5 +701,56 @@ Error parsing global options: Input/output error
 ";
         assert!(why_encoder_failed(vaapi).starts_with("[VAAPI @ 0x5645] libva: /usr/lib/dri/nouveau_drv_video.so init failed | "));
         assert_eq!(why_encoder_failed("Unknown thing\n"), "Unknown thing");
+    }
+
+    /// What each AV1 encoder of ffmpeg's that works here makes of frames
+    /// piped in is what went in, give or take a little compression: frame N
+    /// at N/fps, every frame there, the first a keyframe with the sequence
+    /// header, and the MP4 our writer makes of them plays.
+    #[test]
+    #[ignore = "runs ffmpeg's AV1 encoders (SVT-AV1, and the card's): cargo test -p capture ffmpeg_av1 -- --ignored --nocapture"]
+    fn ffmpeg_av1_encodes_what_it_is_given() {
+        use super::super::image::Canvas;
+        use super::super::nvenc::tests::{decoded, mean_off, picture};
+        let (w, h, fps, n) = (640u32, 360u32, 60u32, 30u32);
+        let place = crate::ScreenPlacement::whole(crate::Framing::Fit);
+        let mut tried = 0;
+        for codec in [Codec::SvtAv1, Codec::Av1Nvenc, Codec::Av1Vaapi] {
+            if !works(codec) {
+                eprintln!("{}: doesn't work here", codec.ffmpeg_name());
+                continue;
+            }
+            tried += 1;
+            let (tx, rx) = mpsc::channel();
+            let args = codec.args((w, h), (w, h), fps, 20_000, crate::keyframe_every(fps), false);
+            let enc = Video::spawn(codec, args, fps, None, tx).unwrap();
+            let mut wanted = Vec::new();
+            for i in 0..n {
+                let mut canvas = Canvas::new(w, h);
+                canvas.draw_screen(&picture(i), &place, false);
+                let mut want = Vec::new();
+                canvas.to_nv12(&mut want);
+                let t = std::time::Instant::now();
+                while !enc.encode(want.clone(), i as i64) {
+                    assert!(t.elapsed().as_secs() < 5, "the encoder took no frame for 5 s");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                wanted.push(want);
+            }
+            enc.finish();
+            let (pictures, frames) = decoded(&rx, crate::VideoCodec::Av1, (w, h), fps);
+            assert_eq!(frames.len(), n as usize, "{}: every frame came out", codec.ffmpeg_name());
+            assert!(frames[0].1, "the first is a keyframe");
+            for (i, (pts, _)) in frames.iter().enumerate() {
+                assert!((pts - i as f64 / fps as f64).abs() < 1e-9, "frame {i} at {pts}");
+            }
+            assert_eq!(pictures.len(), n as usize, "every frame decodes");
+            for (i, (got, want)) in pictures.iter().zip(&wanted).enumerate() {
+                let mean = mean_off(got, want);
+                assert!(mean < 2.0, "{}: frame {i} off by {mean:.2} on average", codec.ffmpeg_name());
+            }
+            eprintln!("{}: {n} frames match", codec.ffmpeg_name());
+        }
+        assert!(tried > 0, "no AV1 encoder works here");
     }
 }

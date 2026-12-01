@@ -10,6 +10,11 @@
 // run time, so the app starts without them. NVIDIA's API headers, as
 // nv-codec-headers 11.1 packages them (ffnvcodec/), take drivers from 470.57
 // on: GTX 10-series cards' last driver (580) too.
+//
+// Built twice: for H.264 (`hcnv_*`), and for AV1 (`hcnv_av1_*`, from
+// `nvenc_av1.c`, which defines HCNV_AV1) against API 12.0's header
+// (ffnvcodec12/), the first with AV1. Its drivers (520 on) are the least any
+// card with an AV1 encoder (RTX 40-series on) has.
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -31,6 +36,20 @@ typedef struct {
         if (why_ && why_->len > 0) snprintf(why_->buf, why_->len, (msg), __VA_ARGS__); \
     } while (0)
 #define FFNV_DEBUG_LOG_FUNC(logctx, msg, ...)
+#ifdef HCNV_AV1
+// API 12.0's: its include guard keeps the loader's own (11.1) out. The
+// loader and the CUDA headers are the same in both.
+#include "ffnvcodec12/nvEncodeAPI.h"
+#define HCNV(name) hcnv_av1_##name
+#define CODEC_GUID NV_ENC_CODEC_AV1_GUID
+#define CODEC_NAME "AV1"
+#define DRIVER_NEEDED "520"
+#else
+#define HCNV(name) hcnv_##name
+#define CODEC_GUID NV_ENC_CODEC_H264_GUID
+#define CODEC_NAME "H.264"
+#define DRIVER_NEEDED "470.57"
+#endif
 #include "ffnvcodec/dynlink_loader.h"
 
 #ifndef CUDA_EXTERNAL_MEMORY_DEDICATED
@@ -40,6 +59,7 @@ typedef struct {
 // What `hcnv_open` returns in `code` besides a session.
 #define HCNV_NO_DRIVER 1 // no NVIDIA driver here (its libraries aren't there)
 #define HCNV_FAILED 2    // there is one, and it didn't work
+#define HCNV_NO_CODEC 3  // the card's encoder doesn't make this codec (AV1 before the RTX 40-series)
 
 #define MAX_SLOTS 64
 
@@ -120,19 +140,34 @@ static void pop(Enc *e) {
     e->cu->cuCtxPopCurrent(&dummy);
 }
 
-void hcnv_close(void *p);
+void HCNV(close)(void *p);
 
-// An encoder for `width`×`height` NV12 at `fps`: H.264 High, no B-frames
-// (each frame comes out as it goes in), VBR at `kbps` (at most `max_kbps`
-// over a `buf_kbits` buffer), a keyframe every `gop` frames, NVIDIA's speed
-// preset `preset` (1 fastest, 7 best) tuned for low latency; or, for a file
-// that isn't live (`quality`), tuned for quality: B-frames (up to 3, set in
-// `*bframes`: frames then come out in the order they're decoded, some only
-// after later ones went in), two passes over each frame, and more bits
-// where the eye sees them. On the CUDA device whose UUID is `uuid` (the
-// Vulkan device's), or the first if NULL.
-void *hcnv_open(const uint8_t *uuid, int width, int height, int fps, int kbps, int max_kbps, int buf_kbits, int gop,
-                int preset, int quality, int *bframes, int *code, char *err, int errlen) {
+// Whether the session's encoder makes this build's codec.
+static int has_codec(Enc *e) {
+    uint32_t count = 0, got = 0;
+    if (e->api.nvEncGetEncodeGUIDCount(e->session, &count) != NV_ENC_SUCCESS || count == 0) return 0;
+    GUID guids[32];
+    if (count > 32) count = 32;
+    if (e->api.nvEncGetEncodeGUIDs(e->session, guids, count, &got) != NV_ENC_SUCCESS) return 0;
+    GUID want = CODEC_GUID;
+    for (uint32_t i = 0; i < got && i < count; i++) {
+        if (!memcmp(&guids[i], &want, sizeof want)) return 1;
+    }
+    return 0;
+}
+
+// An encoder for `width`×`height` NV12 at `fps`: H.264 High (or AV1 Main,
+// 8-bit, built with HCNV_AV1), no B-frames (each frame comes out as it goes
+// in), VBR at `kbps` (at most `max_kbps` over a `buf_kbits` buffer), a
+// keyframe every `gop` frames, NVIDIA's speed preset `preset` (1 fastest, 7
+// best) tuned for low latency; or, for a file that isn't live (`quality`),
+// tuned for quality: B-frames for H.264 (up to 3, set in `*bframes`: frames
+// then come out in the order they're decoded, some only after later ones
+// went in), two passes over each frame, and more bits where the eye sees
+// them. On the CUDA device whose UUID is `uuid` (the Vulkan device's), or
+// the first if NULL.
+void *HCNV(open)(const uint8_t *uuid, int width, int height, int fps, int kbps, int max_kbps, int buf_kbits, int gop,
+                 int preset, int quality, int *bframes, int *code, char *err, int errlen) {
     *code = HCNV_FAILED;
     *bframes = 0;
     Enc *e = calloc(1, sizeof *e);
@@ -181,8 +216,8 @@ void *hcnv_open(const uint8_t *uuid, int width, int height, int fps, int kbps, i
     }
     uint32_t need = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
     if (max < need) {
-        say(err, errlen, "NVIDIA's driver is too old for its video encoder (it has NVENC %u.%u, 11.1 is needed: driver 470.57 or newer)",
-            max >> 4, max & 0xf);
+        say(err, errlen, "NVIDIA's driver is too old for its " CODEC_NAME " encoder (it has NVENC %u.%u, %u.%u is needed: driver " DRIVER_NEEDED " or newer)",
+            max >> 4, max & 0xf, (unsigned)NVENCAPI_MAJOR_VERSION, (unsigned)NVENCAPI_MINOR_VERSION);
         goto fail;
     }
     e->api.version = NV_ENCODE_API_FUNCTION_LIST_VER;
@@ -202,6 +237,12 @@ void *hcnv_open(const uint8_t *uuid, int width, int height, int fps, int kbps, i
         pop(e);
         goto fail;
     }
+    if (!has_codec(e)) {
+        say(err, errlen, "this graphics card's encoder doesn't make " CODEC_NAME);
+        *code = HCNV_NO_CODEC;
+        pop(e);
+        goto fail;
+    }
 
     static const GUID *presets[7] = {&NV_ENC_PRESET_P1_GUID, &NV_ENC_PRESET_P2_GUID, &NV_ENC_PRESET_P3_GUID,
                                      &NV_ENC_PRESET_P4_GUID, &NV_ENC_PRESET_P5_GUID, &NV_ENC_PRESET_P6_GUID,
@@ -209,24 +250,32 @@ void *hcnv_open(const uint8_t *uuid, int width, int height, int fps, int kbps, i
     GUID preset_guid = *presets[(preset < 1 ? 1 : preset > 7 ? 7 : preset) - 1];
     NV_ENC_TUNING_INFO tuning = quality ? NV_ENC_TUNING_INFO_HIGH_QUALITY : NV_ENC_TUNING_INFO_LOW_LATENCY;
     NV_ENC_PRESET_CONFIG pc = {.version = NV_ENC_PRESET_CONFIG_VER, .presetCfg = {.version = NV_ENC_CONFIG_VER}};
-    s = e->api.nvEncGetEncodePresetConfigEx(e->session, NV_ENC_CODEC_H264_GUID, preset_guid, tuning, &pc);
+    s = e->api.nvEncGetEncodePresetConfigEx(e->session, CODEC_GUID, preset_guid, tuning, &pc);
     if (!nv_ok(e, s, "the encoder's preset", err, errlen)) {
         pop(e);
         goto fail;
     }
     // B-frames where the card has them (the middle one a reference too,
-    // where it can be).
-    int b = 0, b_ref = 0;
+    // where it can be). None for AV1: the MP4 writer reorders frames as
+    // H.264 does, and AV1 does it its own way (frames shown again later).
+    int b = 0;
+#ifndef HCNV_AV1
+    int b_ref = 0;
     if (quality) {
         NV_ENC_CAPS_PARAM caps = {.version = NV_ENC_CAPS_PARAM_VER, .capsToQuery = NV_ENC_CAPS_NUM_MAX_BFRAMES};
-        if (e->api.nvEncGetEncodeCaps(e->session, NV_ENC_CODEC_H264_GUID, &caps, &b) != NV_ENC_SUCCESS || b < 0) b = 0;
+        if (e->api.nvEncGetEncodeCaps(e->session, CODEC_GUID, &caps, &b) != NV_ENC_SUCCESS || b < 0) b = 0;
         if (b > 3) b = 3;
         caps.capsToQuery = NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE;
-        if (b > 1 && e->api.nvEncGetEncodeCaps(e->session, NV_ENC_CODEC_H264_GUID, &caps, &b_ref) != NV_ENC_SUCCESS) b_ref = 0;
+        if (b > 1 && e->api.nvEncGetEncodeCaps(e->session, CODEC_GUID, &caps, &b_ref) != NV_ENC_SUCCESS) b_ref = 0;
     }
+#endif
     NV_ENC_CONFIG cfg = pc.presetCfg;
     cfg.version = NV_ENC_CONFIG_VER;
+#ifdef HCNV_AV1
+    cfg.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+#else
     cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+#endif
     cfg.gopLength = gop;
     cfg.frameIntervalP = 1 + b;
     NV_ENC_RC_PARAMS *rc = &cfg.rcParams;
@@ -242,6 +291,25 @@ void *hcnv_open(const uint8_t *uuid, int width, int height, int fps, int kbps, i
     rc->enableAQ = quality ? 1 : 0;
     rc->enableLookahead = 0;
     rc->zeroReorderDelay = b ? 0 : 1;
+#ifdef HCNV_AV1
+    NV_ENC_CONFIG_AV1 *a = &cfg.encodeCodecConfig.av1Config;
+    a->level = NV_ENC_LEVEL_AV1_AUTOSELECT;
+    a->tier = NV_ENC_TIER_AV1_0;
+    a->idrPeriod = gop;
+    // A sequence header with every keyframe, so a clip can start at any;
+    // its OBUs each with their size, as an MP4 sample holds them.
+    a->disableSeqHdr = 0;
+    a->repeatSeqHdr = 1;
+    a->outputAnnexBFormat = 0;
+    a->chromaFormatIDC = 1;
+    a->inputPixelBitDepthMinus8 = 0;
+    a->pixelBitDepthMinus8 = 0;
+    // BT.709, studio range: what the frames are made in.
+    a->colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+    a->transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+    a->matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+    a->colorRange = 0;
+#else
     NV_ENC_CONFIG_H264 *h = &cfg.encodeCodecConfig.h264Config;
     h->idrPeriod = gop;
     h->useBFramesAsRef = (b_ref & 2) ? NV_ENC_BFRAME_REF_MODE_MIDDLE : NV_ENC_BFRAME_REF_MODE_DISABLED;
@@ -260,10 +328,11 @@ void *hcnv_open(const uint8_t *uuid, int width, int height, int fps, int kbps, i
     vui->colourPrimaries = 1;
     vui->transferCharacteristics = 1;
     vui->colourMatrix = 1;
+#endif
 
     NV_ENC_INITIALIZE_PARAMS init = {
         .version = NV_ENC_INITIALIZE_PARAMS_VER,
-        .encodeGUID = NV_ENC_CODEC_H264_GUID,
+        .encodeGUID = CODEC_GUID,
         .presetGUID = preset_guid,
         .encodeWidth = width,
         .encodeHeight = height,
@@ -286,7 +355,7 @@ void *hcnv_open(const uint8_t *uuid, int width, int height, int fps, int kbps, i
     return e;
 
 fail:
-    hcnv_close(e);
+    HCNV(close)(e);
     return NULL;
 }
 
@@ -313,7 +382,7 @@ static int finish_slot(Enc *e, Slot *s, char *err, int errlen) {
 // An input in Vulkan memory: `fd` (an opaque fd of a dedicated allocation
 // of `alloc` bytes, taken over either way), the frame in its first `size`
 // bytes at `pitch`. Its slot number, or -1.
-int hcnv_add_shared(void *p, int fd, uint64_t alloc, uint64_t size, int pitch, char *err, int errlen) {
+int HCNV(add_shared)(void *p, int fd, uint64_t alloc, uint64_t size, int pitch, char *err, int errlen) {
     Enc *e = p;
     if (e->count >= MAX_SLOTS) {
         say(err, errlen, "too many frames");
@@ -350,7 +419,7 @@ int hcnv_add_shared(void *p, int fd, uint64_t alloc, uint64_t size, int pitch, c
 }
 
 // An input in CUDA's own memory, for frames from the CPU (`hcnv_upload`).
-int hcnv_add_own(void *p, int pitch, char *err, int errlen) {
+int HCNV(add_own)(void *p, int pitch, char *err, int errlen) {
     Enc *e = p;
     if (e->count >= MAX_SLOTS) {
         say(err, errlen, "too many frames");
@@ -370,7 +439,7 @@ int hcnv_add_own(void *p, int pitch, char *err, int errlen) {
 
 // Copy an NV12 frame from the CPU (rows `width` bytes apart) into a slot of
 // CUDA's own.
-int hcnv_upload(void *p, int slot, const uint8_t *nv12, char *err, int errlen) {
+int HCNV(upload)(void *p, int slot, const uint8_t *nv12, char *err, int errlen) {
     Enc *e = p;
     Slot *s = &e->slots[slot];
     if (!push(e, err, errlen)) return -1;
@@ -393,7 +462,7 @@ int hcnv_upload(void *p, int slot, const uint8_t *nv12, char *err, int errlen) {
 // (in decode order). 0: every frame handed in so far is being encoded, and
 // can be taken out (`hcnv_lock`) in the order handed in; 1: this one waits
 // for later frames (B-frames), its slot busy; -1: failed.
-int hcnv_encode(void *p, int slot, int64_t pts, char *err, int errlen) {
+int HCNV(encode)(void *p, int slot, int64_t pts, char *err, int errlen) {
     Enc *e = p;
     Slot *s = &e->slots[slot];
     if (!push(e, err, errlen)) return -1;
@@ -430,10 +499,10 @@ int hcnv_encode(void *p, int slot, int64_t pts, char *err, int errlen) {
     return 0;
 }
 
-// Wait for `slot`'s bitstream to be encoded: it (Annex B), which frame it is
-// (the `pts` it was handed in with) and whether it's a keyframe, readable
-// until `hcnv_unlock`.
-int hcnv_lock(void *p, int slot, const uint8_t **data, uint32_t *len, int64_t *pts, int *key, char *err, int errlen) {
+// Wait for `slot`'s bitstream to be encoded: it (H.264 Annex B, or AV1's
+// OBUs), which frame it is (the `pts` it was handed in with) and whether
+// it's a keyframe, readable until `hcnv_unlock`.
+int HCNV(lock)(void *p, int slot, const uint8_t **data, uint32_t *len, int64_t *pts, int *key, char *err, int errlen) {
     Enc *e = p;
     Slot *s = &e->slots[slot];
     if (!push(e, err, errlen)) return -1;
@@ -449,7 +518,7 @@ int hcnv_lock(void *p, int slot, const uint8_t **data, uint32_t *len, int64_t *p
 }
 
 // Done with `slot`'s bitstream (locked or not).
-void hcnv_unlock(void *p, int slot, int locked) {
+void HCNV(unlock)(void *p, int slot, int locked) {
     Enc *e = p;
     Slot *s = &e->slots[slot];
     if (!locked || e->cu->cuCtxPushCurrent(e->ctx) != CUDA_SUCCESS) return;
@@ -459,7 +528,7 @@ void hcnv_unlock(void *p, int slot, int locked) {
 
 // Done with `slot`'s frame: it's been encoded (its bitstream taken out,
 // wherever that was), or never will be.
-void hcnv_release(void *p, int slot) {
+void HCNV(release)(void *p, int slot) {
     Enc *e = p;
     Slot *s = &e->slots[slot];
     if (!s->mapped || e->cu->cuCtxPushCurrent(e->ctx) != CUDA_SUCCESS) return;
@@ -469,7 +538,7 @@ void hcnv_release(void *p, int slot) {
 }
 
 // No more frames: those waiting are encoded, to be taken out.
-void hcnv_end(void *p) {
+void HCNV(end)(void *p) {
     Enc *e = p;
     if (e->cu->cuCtxPushCurrent(e->ctx) != CUDA_SUCCESS) return;
     NV_ENC_PIC_PARAMS pic = {.version = NV_ENC_PIC_PARAMS_VER, .encodePicFlags = NV_ENC_PIC_FLAG_EOS};
@@ -479,7 +548,7 @@ void hcnv_end(void *p) {
 
 // Close the encoder and free its slots' memory (the Vulkan memory stays its
 // owner's: only CUDA's hold on it goes). Every frame must have been taken.
-void hcnv_close(void *p) {
+void HCNV(close)(void *p) {
     Enc *e = p;
     if (!e) return;
     if (e->ctx && e->cu->cuCtxPushCurrent(e->ctx) == CUDA_SUCCESS) {

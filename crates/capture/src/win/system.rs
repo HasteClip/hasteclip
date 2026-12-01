@@ -1101,6 +1101,9 @@ mod tests {
     #[test]
     fn a_shut_process_is_still_found() {
         use std::os::windows::io::AsRawHandle;
+        // As HasteClip runs: without the right to open any process, which
+        // CI's runner gives the tests (and nothing can be shut out from).
+        turn_off_debug_privilege();
         let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let ping = std::path::Path::new(&system).join(r"System32\PING.EXE");
         let mut child = hidden_command(&ping).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
@@ -1115,6 +1118,28 @@ mod tests {
         assert_eq!(opened, None);
         let found = found.expect("found without opening it").to_lowercase();
         assert!(found.ends_with(r"\ping.exe") && found.as_bytes().get(1) == Some(&b':'), "{found}");
+    }
+
+    /// Turns off this process's right to open any process whatever its
+    /// access list (SeDebugPrivilege), for the rest of the test run. Most
+    /// processes never have it on; then this changes nothing.
+    fn turn_off_debug_privilege() {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+        use windows::Win32::Security::{
+            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        // SAFETY: this process's own token, closed when done with; the
+        // privileges asked for live through the call.
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token).unwrap();
+            let mut luid = LUID::default();
+            LookupPrivilegeValueW(windows::core::PCWSTR::null(), SE_DEBUG_NAME, &mut luid).unwrap();
+            let off = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: TOKEN_PRIVILEGES_ATTRIBUTES(0) }] };
+            AdjustTokenPrivileges(token, false, Some(&raw const off), 0, None, None).unwrap();
+            let _ = CloseHandle(token);
+        }
     }
 
     /// Empties a process's access list, so no one may open it any more (its

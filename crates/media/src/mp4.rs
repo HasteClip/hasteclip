@@ -138,8 +138,10 @@ fn track(trak: &[u8], movie_timescale: u32) -> Result<Track> {
     });
     let seconds = if timescale > 0 { (if ticks > 0 { ticks } else { duration }) as f64 / timescale as f64 } else { 0.0 };
     let (start, shown) = edits(trak, movie_timescale);
-    let media = if timescale > 0 { duration as f64 / timescale as f64 } else { 0.0 };
-    let end = start + shown.map_or(media, |s| media.min(s));
+    // Its media as long as its samples, as ffprobe has it: ffmpeg 8 (Linux's
+    // release) writes a copy's mdhd as long as its pictures' display reaches
+    // (a picture's B-frame delay past them), 0.1 s more than its samples.
+    let end = start + shown.map_or(seconds, |s| seconds.min(s));
 
     let (mut width, mut height, mut codec, mut matrix) = (0, 0, crate::VideoCodec::Other, None);
     if kind == Kind::Video

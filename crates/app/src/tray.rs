@@ -470,10 +470,18 @@ fn from_build_folder() -> bool {
 }
 
 /// The Cargo build folder (`target`) this copy runs from, if it's a build of
-/// your own.
+/// your own: the folder it's in that Cargo tagged as its own (`CACHEDIR.TAG`)
+/// or keeps its note of the compiler in (`.rustc_info.json`), or failing
+/// those, the one holding a build's bookkeeping (`debug/.fingerprint`).
+/// Cargo tags only a folder it makes, not one that was there (a mounted
+/// volume, CI's cache put back before the build); and tests run from deeper
+/// in it than the app (`debug/build/<package>/<hash>/out` in newer Cargo).
 pub(crate) fn build_folder() -> Option<std::path::PathBuf> {
+    use std::path::Path;
     let exe = std::env::current_exe().ok()?;
-    exe.ancestors().skip(1).take(3).find(|dir| dir.join("CACHEDIR.TAG").is_file()).map(std::path::Path::to_path_buf)
+    let up = || exe.ancestors().skip(1);
+    let cargos = |dir: &Path| std::fs::read_to_string(dir.join("CACHEDIR.TAG")).is_ok_and(|t| t.contains("cargo")) || dir.join(".rustc_info.json").is_file();
+    up().find(|dir| cargos(dir)).or_else(|| up().find(|dir| dir.join(".fingerprint").is_dir()).and_then(Path::parent)).map(Path::to_path_buf)
 }
 
 /// A build of your own, started while another HasteClip runs (the installed
@@ -557,17 +565,22 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// A port of the test's own, for a HasteClip "already running" on it.
-    fn spare_port() -> u16 {
-        TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
+    /// A listener on a port no one else has, and its port: the system picks
+    /// it, and it stays taken (a port found free and let go of, then taken
+    /// again, can be another test's by then).
+    fn taken_port() -> (TcpListener, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
     }
 
     /// One already running answers "show" by showing itself, and "quit" by
     /// saying it will and quitting.
     #[test]
     fn answers_show_and_quit() {
-        let port = spare_port();
+        let (listener, port) = taken_port();
         let (tx, rx) = mpsc::channel();
-        serve(TcpListener::bind(("127.0.0.1", port)).unwrap(), &egui::Context::default(), tx, None);
+        serve(listener, &egui::Context::default(), tx, None);
         let mut show = TcpStream::connect(("127.0.0.1", port)).unwrap();
         show.write_all(b"show").unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Open));
@@ -585,8 +598,7 @@ mod tests {
     #[test]
     fn a_build_of_your_own_takes_over() {
         assert!(from_build_folder());
-        let port = spare_port();
-        let running = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (running, port) = taken_port();
         let quitting = std::thread::spawn(move || {
             let (mut stream, _) = running.accept().unwrap();
             let mut word = [0u8; 4];
@@ -604,8 +616,7 @@ mod tests {
     /// knows "show") is left running, and the build of your own exits, at once.
     #[test]
     fn an_older_one_is_left_running() {
-        let port = spare_port();
-        let running = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (running, port) = taken_port();
         std::thread::spawn(move || {
             for mut stream in running.incoming().flatten() {
                 let mut word = [0u8; 4];

@@ -1019,8 +1019,18 @@ fn medal_clips(json: &str) -> HashMap<String, MedalClip> {
 /// and on Windows and macOS (whose disks don't mind case) in lower case.
 fn path_key(p: &Path) -> String {
     let s = clean(p).to_string_lossy().replace('\\', "/");
-    let s = s.trim_end_matches('/');
-    if cfg!(target_os = "linux") { s.to_owned() } else { s.to_lowercase() }
+    // None doubled either: `clean` joins only the OS's own separators, and
+    // off Windows a backslash isn't one (`E:\\Videos`). A network share's
+    // leading pair (`\\server\share`) stays.
+    let mut key = String::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        if c == '/' && i > 1 && key.ends_with('/') {
+            continue;
+        }
+        key.push(c);
+    }
+    let key = key.trim_end_matches('/');
+    if cfg!(target_os = "linux") { key.to_owned() } else { key.to_lowercase() }
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -1700,6 +1710,7 @@ mod tests {
     fn paths_from_settings_files() {
         assert!(same_path(Path::new(r"E:\\Videos"), Path::new(r"E:\Videos")));
         assert!(same_path(Path::new("E:/Videos/obs_raw/"), Path::new(r"e:\videos\obs_raw")) || cfg!(target_os = "linux"));
+        assert!(!same_path(Path::new(r"\\server\share"), Path::new(r"\server\share")), "a share isn't a folder at the root");
         assert!(within(Path::new("/a/b/c"), Path::new("/a/b")));
         assert!(within(Path::new("/a/b"), Path::new("/a/b")));
         assert!(!within(Path::new("/a/bc"), Path::new("/a/b")));
