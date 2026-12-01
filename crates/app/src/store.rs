@@ -676,7 +676,11 @@ mod free_up_tests {
         assert!(freed > 0);
         let original = find_original(&dir, "abcdef12").unwrap();
         let info = media::probe(&original).unwrap();
-        assert!((info.duration - 3.0).abs() < 0.15, "kept {} s", info.duration);
+        // 4 s to 7 s, and a few frames more: a copy ends on frames a decoder
+        // still needs (B-frames come after the frame they lean on), and its
+        // picture starts a moment in. ffmpeg 8's MP4s (Linux's release) count
+        // both in the length, 9's (Windows', macOS') less of them.
+        assert!((2.95..3.35).contains(&info.duration), "kept {} s", info.duration);
         assert_eq!(read_id(&original).as_deref(), Some("abcdef12"), "the clip tag survives");
         let edit = load_edit(&target).unwrap();
         let at = media::keyframe_times(&original).unwrap()[0];

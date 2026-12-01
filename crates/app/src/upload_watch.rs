@@ -472,8 +472,10 @@ pub(crate) mod tests {
         // the other tests and their ffmpegs) holds a thread back for most of
         // a second now and then.
         let gaps = seen.windows(2).map(|w| w[1].0 - w[0].0);
-        assert!(gaps.clone().all(|g| g < Duration::from_secs(2)), "a gap in progress: {:?}", gaps.max());
-        assert!(seen.windows(2).all(|w| w[1].1 - w[0].1 < 200_000), "progress jumped");
+        // As it went, if it didn't: when (ms) it had how much (kB).
+        let trail = || seen.iter().map(|(t, n)| format!("{}:{}", t.as_millis(), n / 1000)).collect::<Vec<_>>().join(" ");
+        assert!(gaps.clone().all(|g| g < Duration::from_secs(2)), "a gap in progress: {:?} ({})", gaps.max(), trail());
+        assert!(seen.windows(2).all(|w| w[1].1 - w[0].1 < 200_000), "progress jumped ({})", trail());
         let half = seen.iter().find(|(_, n)| *n >= 500_000).map(|(t, _)| *t).expect("half confirmed");
         assert!(half > Duration::from_millis(1000), "half confirmed at {half:?}: follows the server, not the writes");
     }
