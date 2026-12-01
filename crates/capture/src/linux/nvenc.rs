@@ -13,22 +13,51 @@
 //! bitstream out when it's done, in order, for the writer. A frame is
 //! skipped only when every slot is busy.
 //!
-//! Needs NVIDIA's driver 470.57 or newer (NVENC API 11.1).
+//! H.264 needs NVIDIA's driver 470.57 or newer (NVENC API 11.1); AV1, a card
+//! that encodes it (RTX 40-series on) and API 12.0, which all their drivers
+//! (520 on) take. The C side is built once for each (`nvenc_av1.c`).
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::fd::IntoRawFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Result, bail};
 
 use super::gpu_frame::{Nv12Source, Nv12Target, nv12_len};
+use crate::VideoCodec;
+use crate::av1::Av1Config;
 use crate::mp4file::{EncodedFrame, VideoFrame};
 use crate::mp4mux::{AvcConfig, VideoConfig, annexb_to_avcc};
 use crate::writer::{Command as WriterCommand, Media};
+
+type Open = unsafe extern "C" fn(
+    uuid: *const u8,
+    width: c_int,
+    height: c_int,
+    fps: c_int,
+    kbps: c_int,
+    max_kbps: c_int,
+    buf_kbits: c_int,
+    gop: c_int,
+    preset: c_int,
+    quality: c_int,
+    bframes: *mut c_int,
+    code: *mut c_int,
+    err: *mut c_char,
+    errlen: c_int,
+) -> *mut c_void;
+type AddShared = unsafe extern "C" fn(e: *mut c_void, fd: c_int, alloc: u64, size: u64, pitch: c_int, err: *mut c_char, errlen: c_int) -> c_int;
+type AddOwn = unsafe extern "C" fn(e: *mut c_void, pitch: c_int, err: *mut c_char, errlen: c_int) -> c_int;
+type Upload = unsafe extern "C" fn(e: *mut c_void, slot: c_int, nv12: *const u8, err: *mut c_char, errlen: c_int) -> c_int;
+type Encode = unsafe extern "C" fn(e: *mut c_void, slot: c_int, pts: i64, err: *mut c_char, errlen: c_int) -> c_int;
+type Lock = unsafe extern "C" fn(e: *mut c_void, slot: c_int, data: *mut *const u8, len: *mut u32, pts: *mut i64, key: *mut c_int, err: *mut c_char, errlen: c_int) -> c_int;
+type Unlock = unsafe extern "C" fn(e: *mut c_void, slot: c_int, locked: c_int);
+type Slotted = unsafe extern "C" fn(e: *mut c_void, slot: c_int);
+type Whole = unsafe extern "C" fn(e: *mut c_void);
 
 unsafe extern "C" {
     fn hcnv_open(
@@ -56,10 +85,87 @@ unsafe extern "C" {
     fn hcnv_release(e: *mut c_void, slot: c_int);
     fn hcnv_end(e: *mut c_void);
     fn hcnv_close(e: *mut c_void);
+
+    fn hcnv_av1_open(
+        uuid: *const u8,
+        width: c_int,
+        height: c_int,
+        fps: c_int,
+        kbps: c_int,
+        max_kbps: c_int,
+        buf_kbits: c_int,
+        gop: c_int,
+        preset: c_int,
+        quality: c_int,
+        bframes: *mut c_int,
+        code: *mut c_int,
+        err: *mut c_char,
+        errlen: c_int,
+    ) -> *mut c_void;
+    fn hcnv_av1_add_shared(e: *mut c_void, fd: c_int, alloc: u64, size: u64, pitch: c_int, err: *mut c_char, errlen: c_int) -> c_int;
+    fn hcnv_av1_add_own(e: *mut c_void, pitch: c_int, err: *mut c_char, errlen: c_int) -> c_int;
+    fn hcnv_av1_upload(e: *mut c_void, slot: c_int, nv12: *const u8, err: *mut c_char, errlen: c_int) -> c_int;
+    fn hcnv_av1_encode(e: *mut c_void, slot: c_int, pts: i64, err: *mut c_char, errlen: c_int) -> c_int;
+    fn hcnv_av1_lock(e: *mut c_void, slot: c_int, data: *mut *const u8, len: *mut u32, pts: *mut i64, key: *mut c_int, err: *mut c_char, errlen: c_int) -> c_int;
+    fn hcnv_av1_unlock(e: *mut c_void, slot: c_int, locked: c_int);
+    fn hcnv_av1_release(e: *mut c_void, slot: c_int);
+    fn hcnv_av1_end(e: *mut c_void);
+    fn hcnv_av1_close(e: *mut c_void);
 }
 
-/// `hcnv_open`'s code for "no NVIDIA driver here".
+/// One build of the C side: H.264's (NVENC API 11.1) or AV1's (12.0).
+struct Api {
+    open: Open,
+    add_shared: AddShared,
+    add_own: AddOwn,
+    upload: Upload,
+    encode: Encode,
+    lock: Lock,
+    unlock: Unlock,
+    release: Slotted,
+    end: Whole,
+    close: Whole,
+}
+
+static H264_API: Api = Api {
+    open: hcnv_open,
+    add_shared: hcnv_add_shared,
+    add_own: hcnv_add_own,
+    upload: hcnv_upload,
+    encode: hcnv_encode,
+    lock: hcnv_lock,
+    unlock: hcnv_unlock,
+    release: hcnv_release,
+    end: hcnv_end,
+    close: hcnv_close,
+};
+
+static AV1_API: Api = Api {
+    open: hcnv_av1_open,
+    add_shared: hcnv_av1_add_shared,
+    add_own: hcnv_av1_add_own,
+    upload: hcnv_av1_upload,
+    encode: hcnv_av1_encode,
+    lock: hcnv_av1_lock,
+    unlock: hcnv_av1_unlock,
+    release: hcnv_av1_release,
+    end: hcnv_av1_end,
+    close: hcnv_av1_close,
+};
+
+impl Api {
+    fn of(codec: VideoCodec) -> &'static Api {
+        match codec {
+            VideoCodec::H264 => &H264_API,
+            VideoCodec::Av1 => &AV1_API,
+        }
+    }
+}
+
+/// `hcnv_open`'s codes for "no NVIDIA driver here" and "this card doesn't
+/// encode the codec" (AV1 before the RTX 40-series).
 const NO_DRIVER: c_int = 1;
+const NO_CODEC: c_int = 3;
 
 /// Room for the C side to say what went wrong.
 struct Why([c_char; 512]);
@@ -83,10 +189,11 @@ impl Why {
     }
 }
 
-/// The C side's encoder: frames go in on the pacer's thread and come out on
-/// ours at the same time, which NVIDIA's synchronous mode allows (each call
-/// makes the session's CUDA context current on its own thread).
-struct Session(*mut c_void);
+/// The C side's encoder (and which build of it): frames go in on the
+/// pacer's thread and come out on ours at the same time, which NVIDIA's
+/// synchronous mode allows (each call makes the session's CUDA context
+/// current on its own thread).
+struct Session(*mut c_void, &'static Api);
 
 // SAFETY: see above; the pointer is only freed on drop, when no one else has it.
 unsafe impl Send for Session {}
@@ -96,7 +203,7 @@ unsafe impl Sync for Session {}
 impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: ours, and every frame has been taken.
-        unsafe { hcnv_close(self.0) };
+        unsafe { (self.1.close)(self.0) };
     }
 }
 
@@ -151,26 +258,28 @@ pub(crate) struct Nvenc {
 
 impl Nvenc {
     /// Start encoding `width`×`height` frames at `fps` and `kbps` into
-    /// `out`: made on the card by `picture`, or (`None`) handed in from the
-    /// CPU. For an `export` (not live: frames can take longer) tuned for
-    /// quality, with B-frames (frames then reach `out`
-    /// in decode order, up to 3 before the frames shown first: see
+    /// `out` as `codec`: made on the card by `picture`, or (`None`) handed
+    /// in from the CPU. For an `export` (not live: frames can take longer)
+    /// tuned for quality, H.264 with B-frames (frames then reach `out` in
+    /// decode order, up to 3 before the frames shown first: see
     /// `Spec::reorder`), for a better picture in as many bits. `Ok(None)`
-    /// where there's no NVIDIA driver.
-    pub(crate) fn start(width: u32, height: u32, fps: u32, kbps: u32, out: Sender<WriterCommand>, picture: Option<&dyn Nv12Source>, export: bool) -> Result<Option<Self>> {
+    /// where there's no NVIDIA driver, or the card doesn't encode `codec`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(width: u32, height: u32, fps: u32, kbps: u32, codec: VideoCodec, out: Sender<WriterCommand>, picture: Option<&dyn Nv12Source>, export: bool) -> Result<Option<Self>> {
         // Exports too: slower presets made the same picture (P6 against P4,
         // tuned for quality, within 0.01 dB SSIM) at two thirds the speed.
         let preset = preset(width, height, fps);
-        let started = Self::open(width, height, fps, kbps, preset, export, out, picture);
+        let started = Self::open(width, height, fps, kbps, codec, preset, export, out, picture);
         if let Ok(Some(_)) = &started {
             let from = if picture.is_some() { "made in the card's memory" } else { "copied up from ours" };
-            eprintln!("video encoder: NVIDIA NVENC ({width}x{height} at {fps} fps, preset P{preset}, frames {from})");
+            eprintln!("video encoder: NVIDIA NVENC, {} ({width}x{height} at {fps} fps, preset P{preset}, frames {from})", codec.label());
         }
         started
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open(width: u32, height: u32, fps: u32, kbps: u32, preset: c_int, export: bool, out: Sender<WriterCommand>, picture: Option<&dyn Nv12Source>) -> Result<Option<Self>> {
+    fn open(width: u32, height: u32, fps: u32, kbps: u32, codec: VideoCodec, preset: c_int, export: bool, out: Sender<WriterCommand>, picture: Option<&dyn Nv12Source>) -> Result<Option<Self>> {
+        let api = Api::of(codec);
         let kbps = kbps.max(100);
         // A file to watch, not to cut clips from: keyframes every few
         // seconds (as x264's), the bitrate free to follow the picture.
@@ -181,7 +290,7 @@ impl Nvenc {
         let (mut why, mut code, mut bframes) = (Why::new(), 0, 0);
         // SAFETY: valid arguments, and room for the error.
         let raw = unsafe {
-            hcnv_open(
+            (api.open)(
                 uuid.as_ref().map_or(std::ptr::null(), |u| u.as_ptr()),
                 width as c_int,
                 height as c_int,
@@ -199,12 +308,12 @@ impl Nvenc {
             )
         };
         if raw.is_null() {
-            if code == NO_DRIVER {
+            if code == NO_DRIVER || code == NO_CODEC {
                 return Ok(None);
             }
             bail!("{}", why.text());
         }
-        let session = Arc::new(Session(raw));
+        let session = Arc::new(Session(raw, api));
         let (free_tx, free) = mpsc::channel();
         // B-frames wait on the card for the frame after them, and their
         // bitstreams come out in another order: more frames are out at once.
@@ -230,11 +339,11 @@ impl Nvenc {
                     let size = (pitch as u64 * height as u64 * 3 / 2).next_multiple_of(4);
                     let (buffer, fd, allocated) = p.gpu().shared_buffer(size)?;
                     // SAFETY: the session is open; the fd is handed over.
-                    let index = unsafe { hcnv_add_shared(raw, fd.into_raw_fd(), allocated, size, pitch as c_int, why.buf(), why.room()) };
+                    let index = unsafe { (api.add_shared)(raw, fd.into_raw_fd(), allocated, size, pitch as c_int, why.buf(), why.room()) };
                     Slot { index, target: Some(p.nv12_target(buffer, pitch, (width, height), None)), holds: None }
                 }
                 // SAFETY: the session is open.
-                None => Slot { index: unsafe { hcnv_add_own(raw, pitch as c_int, why.buf(), why.room()) }, target: None, holds: None },
+                None => Slot { index: unsafe { (api.add_own)(raw, pitch as c_int, why.buf(), why.room()) }, target: None, holds: None },
             };
             let failed = slot.index < 0;
             let _ = free_tx.send(slot);
@@ -243,7 +352,8 @@ impl Nvenc {
             }
         }
         let broken = enc.broken.clone();
-        enc.worker = Some(thread::Builder::new().name("nvenc".into()).spawn(move || encode_frames(&session, frames_rx, free_tx, &broken, fps, out))?);
+        let packer = Packer::new(codec);
+        enc.worker = Some(thread::Builder::new().name("nvenc".into()).spawn(move || encode_frames(&session, frames_rx, free_tx, &broken, fps, packer, out))?);
         Ok(Some(enc))
     }
 
@@ -272,7 +382,7 @@ impl Nvenc {
             let copied = match &self.session {
                 Some(s) if slot.target.is_none() => {
                     // SAFETY: a slot of CUDA's own memory, free; `nv12` is a whole frame.
-                    let done = unsafe { hcnv_upload(s.0, slot.index, nv12.as_ptr(), why.buf(), why.room()) };
+                    let done = unsafe { (s.1.upload)(s.0, slot.index, nv12.as_ptr(), why.buf(), why.room()) };
                     done == 0
                 }
                 _ => false,
@@ -352,18 +462,65 @@ struct Flying {
     encoded: bool,
 }
 
+/// Each bitstream taken out made into what the MP4 holds, with the setup
+/// it needs (H.264's parameter sets, AV1's sequence header) kept from the
+/// last keyframe that had it.
+enum Packer {
+    H264(Option<AvcConfig>),
+    Av1(Option<Av1Config>),
+}
+
+impl Packer {
+    fn new(codec: VideoCodec) -> Self {
+        match codec {
+            VideoCodec::H264 => Self::H264(None),
+            VideoCodec::Av1 => Self::Av1(None),
+        }
+    }
+
+    /// `bitstream` as an MP4 sample, whether it's a keyframe, and (one is)
+    /// the setup to start a file with.
+    fn pack(&mut self, bitstream: &[u8]) -> (Vec<u8>, bool, Option<VideoConfig>) {
+        match self {
+            Self::H264(config) => {
+                let frame = annexb_to_avcc(bitstream);
+                if let Some(c) = frame.config {
+                    *config = Some(c);
+                }
+                let setup = if frame.idr { config.clone().map(VideoConfig::Avc) } else { None };
+                (frame.data, frame.idr, setup)
+            }
+            // Temporal delimiters dropped, every OBU with its size, and
+            // each keyframe with the sequence header in it, so a clip cut
+            // at any keyframe plays (NVENC repeats it, but in case).
+            Self::Av1(config) => {
+                let sample = crate::av1::pack_sample(bitstream);
+                if let Some(c) = sample.config {
+                    *config = Some(c);
+                }
+                let data = match (&*config, sample.key) {
+                    (Some(c), true) => crate::av1::with_sequence_header(sample.data, c.record()),
+                    _ => sample.data,
+                };
+                let setup = if sample.key { config.clone().map(VideoConfig::Av1) } else { None };
+                (data, sample.key, setup)
+            }
+        }
+    }
+}
+
 /// Hand each frame to the card as it comes, and take the bitstreams out
 /// when they're done, in order: the oldest when [`IN_FLIGHT`] are being
 /// encoded, or when no new frame is waiting. B-frames wait for the frame
 /// after them before any of them is encoded. Each frame is passed to the
 /// writer as the frame number it went in with, and slots are freed once
 /// their bitstream and their frame are both out.
-fn encode_frames(session: &Session, frames: Receiver<(Slot, i64)>, free: Sender<Slot>, broken: &AtomicBool, fps: u32, out: Sender<WriterCommand>) {
+fn encode_frames(session: &Session, frames: Receiver<(Slot, i64)>, free: Sender<Slot>, broken: &AtomicBool, fps: u32, mut packer: Packer, out: Sender<WriterCommand>) {
+    let api = session.1;
     let mut flight: VecDeque<Flying> = VecDeque::new();
     // In `flight`: the next bitstream to take out, and the end of those
     // being encoded (the ones after wait for more frames).
     let (mut next_out, mut encoding) = (0usize, 0usize);
-    let mut config: Option<AvcConfig> = None;
     let mut writer_gone = false;
     let (mut ended, mut flushed) = (false, false);
     loop {
@@ -394,7 +551,7 @@ fn encode_frames(session: &Session, frames: Receiver<(Slot, i64)>, free: Sender<
             }
             let mut why = Why::new();
             // SAFETY: a slot with a frame in it, not on the card.
-            match unsafe { hcnv_encode(session.0, slot.index, n, why.buf(), why.room()) } {
+            match unsafe { (api.encode)(session.0, slot.index, n, why.buf(), why.room()) } {
                 0 => {
                     flight.push_back(Flying { slot, n, taken: false, encoded: false });
                     encoding = flight.len();
@@ -412,7 +569,7 @@ fn encode_frames(session: &Session, frames: Receiver<(Slot, i64)>, free: Sender<
         }
         if ended && !flushed {
             // SAFETY: the session is open; frames waiting get encoded.
-            unsafe { hcnv_end(session.0) };
+            unsafe { (api.end)(session.0) };
             flushed = true;
             encoding = flight.len();
         }
@@ -428,17 +585,17 @@ fn encode_frames(session: &Session, frames: Receiver<(Slot, i64)>, free: Sender<
         let (mut data, mut len, mut pts, mut key) = (std::ptr::null(), 0u32, 0i64, 0);
         let mut why = Why::new();
         // SAFETY: the oldest bitstream, being encoded.
-        let locked = unsafe { hcnv_lock(session.0, index, &mut data, &mut len, &mut pts, &mut key, why.buf(), why.room()) } == 0;
+        let locked = unsafe { (api.lock)(session.0, index, &mut data, &mut len, &mut pts, &mut key, why.buf(), why.room()) } == 0;
         // SAFETY: locked, the bitstream is `len` bytes at `data` until unlocked.
-        let frame = locked.then(|| annexb_to_avcc(unsafe { std::slice::from_raw_parts(data, len as usize) }));
+        let frame = locked.then(|| packer.pack(unsafe { std::slice::from_raw_parts(data, len as usize) }));
         // SAFETY: as above; the bitstream isn't read after this.
-        unsafe { hcnv_unlock(session.0, index, c_int::from(locked)) };
+        unsafe { (api.unlock)(session.0, index, c_int::from(locked)) };
         flight[next_out - 1].taken = true;
         // The frame in it is encoded: its picture can go. (Failed: the one
         // that went in with it, so every slot still comes back.)
         let done = if locked { flight.iter().position(|f| f.n == pts && !f.encoded) } else { None }.unwrap_or(next_out - 1);
         // SAFETY: that frame is no longer on the card.
-        unsafe { hcnv_release(session.0, flight[done].slot.index) };
+        unsafe { (api.release)(session.0, flight[done].slot.index) };
         flight[done].encoded = true;
         while flight.front().is_some_and(|f| f.taken && f.encoded) {
             let f = flight.pop_front().expect("a frame");
@@ -446,36 +603,69 @@ fn encode_frames(session: &Session, frames: Receiver<(Slot, i64)>, free: Sender<
             next_out -= 1;
             encoding -= 1;
         }
-        let Some(frame) = frame else {
+        let Some((data, key, config)) = frame else {
             stop(broken, &why);
             continue;
         };
-        if frame.data.is_empty() || writer_gone {
+        if data.is_empty() || writer_gone {
             continue;
         }
-        if let Some(c) = frame.config {
-            config = Some(c);
-        }
-        let key = frame.idr;
-        let media = Media::Video {
-            frame: VideoFrame(Arc::new(EncodedFrame { data: Arc::from(frame.data), config: if key { config.clone().map(VideoConfig::Avc) } else { None } })),
-            pts: pts as f64 / fps as f64,
-            key,
-        };
+        let media = Media::Video { frame: VideoFrame(Arc::new(EncodedFrame { data: Arc::from(data), config })), pts: pts as f64 / fps as f64, key };
         writer_gone = out.send(WriterCommand::Media(media)).is_err();
     }
     // Anything left (encoding failed on the way): its picture goes too.
     for f in flight {
         if !f.encoded {
             // SAFETY: the session is open; nothing more is encoded.
-            unsafe { hcnv_release(session.0, f.slot.index) };
+            unsafe { (api.release)(session.0, f.slot.index) };
         }
         let _ = free.send(f.slot);
     }
 }
 
+/// Whether NVIDIA's encoder makes AV1 here (a card with an AV1 encoder,
+/// RTX 40-series on): a few frames encoded the first time it's asked
+/// (about a second), then kept.
+pub(crate) fn av1_works() -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    *WORKS.get_or_init(|| {
+        let (w, h) = (640, 360);
+        let (tx, rx) = mpsc::channel();
+        let enc = match Nvenc::open(w, h, 30, 2000, VideoCodec::Av1, preset(w, h, 30), false, tx, None) {
+            Ok(Some(e)) => e,
+            Ok(None) => return false,
+            Err(e) => {
+                eprintln!("NVIDIA's AV1 encoder didn't start: {e:#}");
+                return false;
+            }
+        };
+        let grey = vec![128u8; nv12_len(w, h)];
+        let frames = 5;
+        for n in 0..frames {
+            let t = std::time::Instant::now();
+            while !enc.encode_cpu(&grey, 0, n) {
+                if enc.failed() || t.elapsed() > std::time::Duration::from_secs(2) {
+                    return false;
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let failed = enc.failed();
+        enc.finish();
+        let made: Vec<_> = rx.try_iter().filter_map(|c| match c {
+            WriterCommand::Media(Media::Video { frame, key, .. }) => Some((key, frame.0.config.is_some())),
+            _ => None,
+        }).collect();
+        let works = !failed && made.len() == frames as usize && made[0] == (true, true);
+        if !works {
+            eprintln!("NVIDIA's AV1 encoder made {} frames of {frames}", made.len());
+        }
+        works
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::{Duration, Instant};
 
     use super::super::gpu;
@@ -488,7 +678,7 @@ mod tests {
     const H: u32 = 360;
 
     /// A picture that moves: gradients shifting with `i`.
-    fn picture(i: u32) -> Frame {
+    pub(in super::super) fn picture(i: u32) -> Frame {
         let mut data = Vec::with_capacity((W * H * 4) as usize);
         for y in 0..H {
             for x in 0..W {
@@ -498,27 +688,46 @@ mod tests {
         Frame { width: W, height: H, stride: W as usize * 4, order: Order::Bgr, data, texture: None }
     }
 
-    /// The frames the writer got, as H.264 (Annex B) for ffmpeg, and their times.
-    fn stream(rx: &Receiver<WriterCommand>) -> (Vec<u8>, Vec<(f64, bool)>) {
-        let (mut out, mut frames) = (Vec::new(), Vec::new());
-        for command in rx.try_iter() {
-            let WriterCommand::Media(Media::Video { frame, pts, key }) = command else { continue };
-            if let Some(crate::mp4mux::VideoConfig::Avc(c)) = &frame.0.config {
-                for nal in [&c.sps, &c.pps] {
-                    out.extend_from_slice(&[0, 0, 0, 1]);
-                    out.extend_from_slice(nal);
-                }
-            }
-            let mut d = &frame.0.data[..];
-            while d.len() >= 4 {
-                let n = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) as usize;
-                out.extend_from_slice(&[0, 0, 0, 1]);
-                out.extend_from_slice(&d[4..4 + n]);
-                d = &d[4 + n..];
-            }
-            frames.push((pts, key));
+    /// The frames the writer got from an encoder, as `codec`, put in an MP4
+    /// by our own writer (`mp4mux`) and decoded by ffmpeg: each as NV12,
+    /// with its time and whether it's a keyframe. The first must be a
+    /// keyframe with the stream's setup.
+    pub(in super::super) fn decoded(rx: &Receiver<WriterCommand>, codec: VideoCodec, (w, h): (u32, u32), fps: u32) -> (Vec<Vec<u8>>, Vec<(f64, bool)>) {
+        let frames: Vec<(VideoFrame, f64, bool)> = rx
+            .try_iter()
+            .filter_map(|c| match c {
+                WriterCommand::Media(Media::Video { frame, pts, key }) => Some((frame, pts, key)),
+                _ => None,
+            })
+            .collect();
+        let config = frames.first().and_then(|(f, ..)| f.0.config.clone()).expect("the first frame has the stream's setup");
+        assert_eq!(config.codec(), codec);
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("hc-encoded-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("out.mp4");
+        let spec = crate::mp4mux::Spec { width: w, height: h, fps, audio_titles: Vec::new(), audio_bitrate: 0, comment: String::new(), mov: false, reorder: 0 };
+        let mut mux = crate::mp4mux::Muxer::create(&file, &spec, config, false).unwrap();
+        for (frame, pts, key) in &frames {
+            mux.video(frame.0.data.clone(), *pts, *key).unwrap();
         }
-        (out, frames)
+        mux.finish().unwrap();
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&file)
+            .args(["-f", "rawvideo", "-pix_fmt", "nv12", "-"])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "ffmpeg reads it: {}", String::from_utf8_lossy(&out.stderr));
+        let pictures = out.stdout.chunks(nv12_len(w, h)).map(<[u8]>::to_vec).collect();
+        (pictures, frames.iter().map(|(_, pts, key)| (*pts, *key)).collect())
+    }
+
+    /// How far `got` is from `want`, on average per byte.
+    pub(in super::super) fn mean_off(got: &[u8], want: &[u8]) -> f64 {
+        let off: u64 = got.iter().zip(want).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs() as u64).sum();
+        off as f64 / want.len() as f64
     }
 
     /// Hand a frame in, waiting while every slot is busy.
@@ -531,73 +740,65 @@ mod tests {
     }
 
     /// What NVENC makes of frames from the card and from the CPU is what
-    /// went in, give or take a little compression; frame N is at N/fps, the
-    /// first a keyframe with the parameter sets.
+    /// went in, give or take a little compression, in H.264 and (on a card
+    /// that encodes it) AV1; frame N is at N/fps, the first a keyframe with
+    /// the stream's setup, and the MP4 our writer makes of them plays.
     #[test]
     #[ignore = "uses NVIDIA's encoder: cargo test -p capture nvenc -- --ignored"]
     fn encodes_what_it_is_given() {
         let card = gpu::gpu().expect("a graphics card");
         let place = crate::ScreenPlacement::whole(crate::Framing::Fit);
         let n = 30u32;
-        for on_card in [true, false] {
-            let mut pic = GpuPicture::new(card.clone(), W, H, place);
-            let (tx, rx) = mpsc::channel();
-            let Some(enc) = Nvenc::start(W, H, 60, 20_000, tx, on_card.then_some(&pic), false).unwrap() else {
-                eprintln!("no NVIDIA driver: nothing to test");
-                return;
-            };
-            let mut wanted = Vec::new();
-            for i in 0..n {
-                let frame = picture(i);
-                let mut want = Vec::new();
-                if on_card {
-                    assert!(pic.draw(&frame, i as u64 + 1));
-                    pic.nv12(&mut want);
-                    hand_in(|| enc.encode_gpu(&pic, i as u64, i as i64));
-                } else {
-                    let mut canvas = Canvas::new(W, H);
-                    canvas.draw_screen(&frame, &place, false);
-                    canvas.to_nv12(&mut want);
-                    hand_in(|| enc.encode_cpu(&want, i as u64, i as i64));
+        for codec in [VideoCodec::H264, VideoCodec::Av1] {
+            for on_card in [true, false] {
+                let mut pic = GpuPicture::new(card.clone(), W, H, place);
+                let (tx, rx) = mpsc::channel();
+                let Some(enc) = Nvenc::start(W, H, 60, 20_000, codec, tx, on_card.then_some(&pic), false).unwrap() else {
+                    eprintln!("{}: no NVIDIA driver, or a card that doesn't encode it: nothing to test", codec.label());
+                    continue;
+                };
+                let mut wanted = Vec::new();
+                for i in 0..n {
+                    let frame = picture(i);
+                    let mut want = Vec::new();
+                    if on_card {
+                        assert!(pic.draw(&frame, i as u64 + 1));
+                        pic.nv12(&mut want);
+                        hand_in(|| enc.encode_gpu(&pic, i as u64, i as i64));
+                    } else {
+                        let mut canvas = Canvas::new(W, H);
+                        canvas.draw_screen(&frame, &place, false);
+                        canvas.to_nv12(&mut want);
+                        hand_in(|| enc.encode_cpu(&want, i as u64, i as i64));
+                    }
+                    wanted.push(want);
                 }
-                wanted.push(want);
+                enc.finish();
+                let (pictures, frames) = decoded(&rx, codec, (W, H), 60);
+                assert_eq!(frames.len(), n as usize, "every frame came out");
+                assert!(frames[0].1, "the first is a keyframe");
+                for (i, (pts, _)) in frames.iter().enumerate() {
+                    assert!((pts - i as f64 / 60.0).abs() < 1e-9, "frame {i} at {pts}");
+                }
+                assert_eq!(pictures.len(), n as usize, "every frame decodes");
+                let way = if on_card { "card" } else { "CPU" };
+                for (i, (got, want)) in pictures.iter().zip(&wanted).enumerate() {
+                    let mean = mean_off(got, want);
+                    assert!(mean < 2.0, "{} from the {way}: frame {i} off by {mean:.2} on average", codec.label());
+                }
+                eprintln!("{} from the {way}: {n} frames match", codec.label());
             }
-            enc.finish();
-            let (h264, frames) = stream(&rx);
-            assert_eq!(frames.len(), n as usize, "every frame came out");
-            assert!(frames[0].1, "the first is a keyframe");
-            for (i, (pts, _)) in frames.iter().enumerate() {
-                assert!((pts - i as f64 / 60.0).abs() < 1e-9, "frame {i} at {pts}");
-            }
-            let dir = std::env::temp_dir().join(format!("hc-nvenc-{}-{on_card}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let file = dir.join("out.h264");
-            std::fs::write(&file, &h264).unwrap();
-            let decoded = std::process::Command::new("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-f", "h264", "-i"])
-                .arg(&file)
-                .args(["-f", "rawvideo", "-pix_fmt", "nv12", "-"])
-                .output()
-                .unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
-            assert!(decoded.status.success(), "ffmpeg reads it: {}", String::from_utf8_lossy(&decoded.stderr));
-            let size = nv12_len(W, H);
-            assert_eq!(decoded.stdout.len(), size * n as usize);
-            for (i, (got, want)) in decoded.stdout.chunks(size).zip(&wanted).enumerate() {
-                let off: u64 = got.iter().zip(want).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs() as u64).sum();
-                let mean = off as f64 / size as f64;
-                assert!(mean < 2.0, "{} frame {i} off by {mean:.2} on average", if on_card { "card" } else { "CPU" });
-            }
-            eprintln!("{}: {n} frames match", if on_card { "frames made on the card" } else { "frames from the CPU" });
         }
     }
 
     /// How many frames a second NVENC takes from the card at each preset,
     /// and the CPU time each costs us: the frames are 8 different pictures
     /// already on the card, as a game's are, scaled and made NV12 there.
+    /// H.264's; HC_CODEC=av1 for AV1's.
     #[test]
     #[ignore = "uses NVIDIA's encoder, takes a minute: cargo test --release -p capture nvenc_throughput -- --ignored --nocapture"]
     fn nvenc_throughput() {
+        let codec = if std::env::var("HC_CODEC").as_deref() == Ok("av1") { VideoCodec::Av1 } else { VideoCodec::H264 };
         let card = gpu::gpu().expect("a graphics card");
         let place = crate::ScreenPlacement::whole(crate::Framing::Fit);
         let cpu_time = || {
@@ -636,8 +837,8 @@ mod tests {
             for preset in [1, 2, 3, 4] {
                 let mut pic = GpuPicture::new(card.clone(), w, h, place);
                 let (tx, rx) = mpsc::channel();
-                let Some(enc) = Nvenc::open(w, h, 540, 50_000, preset, false, tx, Some(&pic)).unwrap() else {
-                    eprintln!("no NVIDIA driver");
+                let Some(enc) = Nvenc::open(w, h, 540, 50_000, codec, preset, false, tx, Some(&pic)).unwrap() else {
+                    eprintln!("no NVIDIA driver, or a card that doesn't encode {}", codec.label());
                     return;
                 };
                 let frames = 1620u32;
@@ -655,7 +856,8 @@ mod tests {
                 let out = rx.try_iter().filter(|c| matches!(c, WriterCommand::Media(_))).count();
                 assert_eq!(out, frames as usize);
                 eprintln!(
-                    "{w}x{h} P{preset}: {:.0} fps, {:.2} ms CPU a frame ({:.0}% of a core at 540 fps), waited for a slot {waited} times",
+                    "{} {w}x{h} P{preset}: {:.0} fps, {:.2} ms CPU a frame ({:.0}% of a core at 540 fps), waited for a slot {waited} times",
+                    codec.label(),
                     frames as f64 / secs,
                     cpu * 1000.0 / frames as f64,
                     cpu * 1000.0 / frames as f64 * 54.0

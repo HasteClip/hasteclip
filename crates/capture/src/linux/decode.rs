@@ -1548,9 +1548,11 @@ mod tests {
     }
 
     /// Frames decoded on the card, into the renderer's buffers, are the CPU
-    /// decoder's to the byte (H.264 decodes exactly), wherever they're
-    /// asked for: reading on, jumps back and ahead, the last. A clip with
-    /// B-frames, its height not a whole number of macroblocks.
+    /// decoder's to the byte (H.264 and AV1 decode exactly), wherever
+    /// they're asked for: reading on, jumps back and ahead, the last. An
+    /// H.264 clip with B-frames, its height not a whole number of
+    /// macroblocks; and an AV1 one (SVT-AV1's, where ffmpeg has it), on a
+    /// card that decodes AV1.
     #[test]
     #[ignore = "needs a card that decodes: cargo test -p capture card_frames -- --ignored (HASTECLIP_DECODE=vaapi for VA-API)"]
     fn card_frames_match_the_cpus() {
@@ -1570,33 +1572,48 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("hc-card-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let clip = dir.join("clip.mp4");
-        let made = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3"])
-            .args(["-c:v", "libx264", "-g", "30", "-bf", "2", "-pix_fmt", "yuv420p"])
-            .arg(&clip)
-            .status()
-            .unwrap();
-        assert!(made.success());
-        let mut on_card = Decoder::open_card(&clip, &card).unwrap();
-        let mut on_cpu = Decoder::open(&clip, Output::Screen).unwrap();
-        eprintln!("decoding with {}", on_card.way());
-        on_card.set_fps(30.0);
-        on_cpu.set_fps(30.0);
-        let size = (640, 360);
-        let check = |a: Option<Picture>, b: Option<Picture>, n: u64| {
-            let (a, b) = (a.unwrap_or_else(|| panic!("no frame {n} on the card")), b.unwrap_or_else(|| panic!("no frame {n}")));
-            assert_eq!((a.index, b.index), (n, n));
-            let Nv12::Card(f) = &a.gpu.as_ref().unwrap().nv12 else { panic!("frame {n} isn't on the card") };
-            let (got, want) = (read_back(&device, &queue, f, size), b.gpu.as_ref().unwrap().nv12.memory().unwrap().to_vec());
-            let off = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-            assert!(off == 0, "frame {n}: {off} bytes differ");
-        };
-        for n in [45, 46, 47, 10, 75, 89, 0] {
-            let (a, b) = if n == 46 || n == 47 { (on_card.next().unwrap(), on_cpu.next().unwrap()) } else { (on_card.frame(n).unwrap(), on_cpu.frame(n).unwrap()) };
-            check(a, b, n);
+        let encoders: [(&str, &[&str]); 2] = [("H.264", &["-c:v", "libx264", "-bf", "2"]), ("AV1", &["-c:v", "libsvtav1", "-preset", "10"])];
+        for (codec, encoder) in encoders {
+            let clip = dir.join(format!("clip-{codec}.mp4"));
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3"])
+                .args(encoder)
+                .args(["-g", "30", "-pix_fmt", "yuv420p"])
+                .arg(&clip)
+                .status()
+                .unwrap();
+            if codec == "AV1" && !made.success() {
+                eprintln!("AV1: no SVT-AV1 in this ffmpeg, not checked");
+                continue;
+            }
+            assert!(made.success());
+            let mut on_card = match Decoder::open_card(&clip, &card) {
+                Err(e) if codec == "AV1" => {
+                    eprintln!("AV1: not on this card ({e:#}), not checked");
+                    continue;
+                }
+                d => d.unwrap(),
+            };
+            let mut on_cpu = Decoder::open(&clip, Output::Screen).unwrap();
+            eprintln!("{codec}: decoding with {}", on_card.way());
+            on_card.set_fps(30.0);
+            on_cpu.set_fps(30.0);
+            let size = (640, 360);
+            let check = |a: Option<Picture>, b: Option<Picture>, n: u64| {
+                let (a, b) = (a.unwrap_or_else(|| panic!("{codec}: no frame {n} on the card")), b.unwrap_or_else(|| panic!("{codec}: no frame {n}")));
+                assert_eq!((a.index, b.index), (n, n));
+                let Nv12::Card(f) = &a.gpu.as_ref().unwrap().nv12 else { panic!("{codec}: frame {n} isn't on the card") };
+                let (got, want) = (read_back(&device, &queue, f, size), b.gpu.as_ref().unwrap().nv12.memory().unwrap().to_vec());
+                let off = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                assert!(off == 0, "{codec}: frame {n}: {off} bytes differ");
+            };
+            for n in [45, 46, 47, 10, 75, 89, 0] {
+                let (a, b) = if n == 46 || n == 47 { (on_card.next().unwrap(), on_cpu.next().unwrap()) } else { (on_card.frame(n).unwrap(), on_cpu.frame(n).unwrap()) };
+                check(a, b, n);
+            }
+            assert!(on_card.next().unwrap().is_some_and(|p| p.index == 1));
+            eprintln!("{codec}: the card's frames are the CPU's");
         }
-        assert!(on_card.next().unwrap().is_some_and(|p| p.index == 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
