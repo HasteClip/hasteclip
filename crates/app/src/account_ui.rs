@@ -38,7 +38,7 @@ fn known_plans() -> Vec<Plan> {
 pub(crate) const ACCOUNT_WORDS: &[&str] = &["account", "sign in", "sign out", "log in", "email", "plan", "plans", "subscription", "upgrade", "downgrade", "switch", "change plan", "monthly", "yearly", "plus", "pro", "billing", "manage", "card", "receipt", "cancel", "links", "shared", "price"];
 
 /// What every plan adds.
-const PLAN_LINES: [&str; 3] = ["Links that never stop working", "Links in original quality", "Free up disk space"];
+const PLAN_LINES: [&str; 3] = ["Links that never stop working", "Links of any size, in original quality", "Free up disk space"];
 
 impl App {
     /// Each frame: signing in and buying, as they go.
@@ -267,7 +267,7 @@ impl App {
                 c.spacing_mut().item_spacing.y = 2.0;
                 let plan = (i > 0).then(|| plans.get(i - 1)).flatten();
                 let (name, price, per, note, lines): (String, String, &str, String, Vec<String>) = match plan {
-                    None => ("Free".into(), "$0".into(), "", "No account needed.".into(), vec!["Recording, clipping and editing".into(), "Share links up to 100 MB each".into(), "Links stay up while they're watched".into()]),
+                    None => ("Free".into(), "$0".into(), "", "No account needed.".into(), vec!["Recording, clipping and editing".into(), "Share links up to 100 MB each".into(), "Links stop after 90 days without a view".into()]),
                     Some(pl) => {
                         let (price, per, note) = if yearly {
                             (account::dollars(pl.year), "a year", format!("{} a month, billed yearly", account::dollars((pl.year + 6) / 12)))
@@ -417,7 +417,7 @@ fn yearly_saving(plans: &[Plan]) -> i64 {
 /// that didn't go through (`true`: said as a warning).
 fn plan_note(plan: Option<&MyPlan>) -> (String, bool) {
     let Some(p) = plan else {
-        return ("Recording, clipping, editing, and share links that stay up while they're watched. Plans add cloud storage for your library, and links that never stop working.".into(), false);
+        return ("Recording, clipping, editing, and share links. Plans add cloud storage for your library, and links that never stop working.".into(), false);
     };
     if p.past_due {
         return ("Your last payment didn't go through. Stripe will try again: check your card under Manage plan.".into(), true);
