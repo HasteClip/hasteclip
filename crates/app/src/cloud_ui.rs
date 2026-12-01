@@ -39,6 +39,7 @@ use crate::clips::Clip;
 use crate::cloud::{self, Details, Doing, Done, Entry, Job, Remote, RemoteCollection, Storage, Why};
 use crate::links::Version;
 use crate::theme::{self, W, icon};
+use crate::ui_kit::Dismissed as _;
 use crate::ui_kit::{self, Btn, Kind, Row};
 
 /// A card's cloud mark ([`App::cloud_mark`]): its icon and words, what it
@@ -293,6 +294,8 @@ pub(crate) struct CloudState {
     /// app (a file manager), and since when (see `files_gone`).
     missing: HashMap<PathBuf, Instant>,
     missing_checked: Option<Instant>,
+    /// Clips in Recently deleted waiting for "Delete for good?" (by id).
+    pub(crate) confirm_purge: Option<Vec<String>>,
 }
 
 impl CloudState {
@@ -341,6 +344,7 @@ impl CloudState {
             back_up_waiting: Vec::new(),
             missing: HashMap::new(),
             missing_checked: None,
+            confirm_purge: None,
         }
     }
 
@@ -713,6 +717,21 @@ impl App {
                             self.refresh_clips();
                             self.toast_error(format!("Couldn't delete it from the cloud: {e}"));
                         }
+                    } else if let Some(ids) = what.strip_prefix("restore:") {
+                        match r {
+                            Ok(()) => {
+                                let ids: Vec<&str> = ids.split(',').collect();
+                                let words = match ids.as_slice() {
+                                    [one] => match self.cloud.remote_of(one).map(|c| c.title.clone()).filter(|t| !t.trim().is_empty()) {
+                                        Some(t) => format!("{t} is back in your library"),
+                                        None => "It's back in your library".to_owned(),
+                                    },
+                                    many => format!("{} clips are back in your library", many.len()),
+                                };
+                                self.toast_icon(icon::ARROW_COUNTER_CLOCKWISE, words);
+                            }
+                            Err(e) => self.toast_error(e),
+                        }
                     } else if let Some(id) = what.strip_prefix("wave:") {
                         // Quietly: the clip's fine without one. Marked as
                         // there, not looked for (one a clip, many clips).
@@ -837,7 +856,7 @@ impl App {
         let mine: Vec<crate::cloud_sync::Mine> = entries
             .iter()
             .map(|(p, e)| {
-                let asked = |w: &str| w.strip_prefix("restore:") == Some(e.id.as_str()) || w.strip_prefix("unload:").is_some_and(|ids| ids.split(',').any(|i| i == e.id));
+                let asked = |w: &str| ["restore:", "unload:"].iter().any(|k| w.strip_prefix(k).is_some_and(|ids| ids.split(',').any(|i| i == e.id)));
                 let busy = open.as_ref() == Some(p)
                     || self.renders.iter().any(|r| &r.source == p || &r.dest == p)
                     || self.backing_up_soon(p)
@@ -1752,17 +1771,84 @@ impl App {
 
     /// Restore a clip from Recently deleted: back in the library at once.
     pub(crate) fn restore(&mut self, ctx: &egui::Context, id: String) {
-        self.mark_deleted(&id, false);
-        self.refresh_clips();
-        self.cloud_request(ctx, format!("restore:{id}"), move || cloud::restore(&id));
+        self.restore_all(ctx, vec![id]);
     }
 
-    /// Delete a clip in Recently deleted for good: gone from it at once.
-    pub(crate) fn delete_for_good(&mut self, ctx: &egui::Context, id: String) {
-        if let Some(l) = self.cloud.remote.as_mut() {
-            l.retain(|c| c.id != id);
+    /// Restore clips from Recently deleted: back in the library at once, and
+    /// told to the cloud one after another.
+    pub(crate) fn restore_all(&mut self, ctx: &egui::Context, ids: Vec<String>) {
+        for id in &ids {
+            self.mark_deleted(id, false);
         }
-        self.cloud_request(ctx, format!("remove:{id}"), move || cloud::delete(&id, true));
+        self.refresh_clips();
+        self.cloud_request(ctx, format!("restore:{}", ids.join(",")), move || each_clip(&ids, cloud::restore, "restored"));
+    }
+
+    /// Delete clips in Recently deleted for good (asked first, see
+    /// [`Self::purge_dialog`]): gone from it at once, and told to the cloud
+    /// one after another.
+    pub(crate) fn delete_for_good(&mut self, ctx: &egui::Context, ids: Vec<String>) {
+        if let Some(l) = self.cloud.remote.as_mut() {
+            l.retain(|c| !ids.contains(&c.id));
+        }
+        self.cloud_request(ctx, format!("remove:{}", ids.join(",")), move || each_clip(&ids, |id| cloud::delete(id, true), "deleted"));
+    }
+
+    /// "Delete for good?", while clips in Recently deleted wait for it: what
+    /// can't be undone, where they stay, and links that won't come back.
+    /// Enter confirms.
+    pub(crate) fn purge_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ids) = self.cloud.confirm_purge.clone() else { return };
+        let picked: Vec<Remote> = ids.iter().filter_map(|id| self.cloud.remote_of(id).cloned()).collect();
+        if picked.is_empty() {
+            self.cloud.confirm_purge = None;
+            return;
+        }
+        let stays: Vec<String> = picked.iter().filter_map(|c| self.still_on(c)).collect();
+        let linked = picked.iter().filter(|c| c.link.is_some()).count();
+        let (title, body) = match picked.as_slice() {
+            [one] => {
+                let name = if one.title.trim().is_empty() { "This clip".to_owned() } else { format!("“{}”", one.title) };
+                let mut body = format!("{name} is deleted from the cloud and can't be restored.");
+                if let Some(on) = stays.first() {
+                    body.push_str(&format!(" It stays on {on}."));
+                }
+                if linked > 0 {
+                    body.push_str(" Its link won't work again.");
+                }
+                ("Delete for good?".to_owned(), body)
+            }
+            many => {
+                let mut body = "They're deleted from the cloud and can't be restored.".to_owned();
+                if !stays.is_empty() {
+                    body.push_str(" The ones still on a computer stay there.");
+                }
+                match linked {
+                    0 => {}
+                    1 => body.push_str(" One is shared with a link, which won't work again."),
+                    _ => body.push_str(" Their links won't work again."),
+                }
+                (format!("Delete {} clips for good?", many.len()), body)
+            }
+        };
+        let (mut yes, mut no) = (false, false);
+        let modal = ui_kit::dialog(ctx, "confirm_purge", 380.0, |ui| {
+            ui_kit::dialog_title(ui, &title);
+            ui_kit::dialog_text(ui, &body);
+            ui_kit::dialog_buttons(ui, |ui| {
+                yes = ui.add(ui_kit::danger_button("Delete for good")).clicked();
+                no = ui.add(ui_kit::button("Cancel", false).ghost()).clicked();
+            });
+            yes |= ui.input(|i| i.key_pressed(egui::Key::Enter));
+        });
+        if yes {
+            self.cloud.confirm_purge = None;
+            let n = ids.len();
+            self.delete_for_good(ctx, ids);
+            self.toast_icon(icon::TRASH, if n == 1 { "Deleted for good".to_owned() } else { format!("Deleted {n} clips for good") });
+        } else if no || modal.dismissed() {
+            self.cloud.confirm_purge = None;
+        }
     }
 
     /// Keep on this computer: clips here not opened (nor saved) in as many
@@ -1964,34 +2050,59 @@ impl App {
     }
 
     /// The library's Recently deleted page: clips deleted from the cloud,
-    /// kept 30 days, with Restore and Delete now.
+    /// kept 30 days, the last deleted first. Each with Restore and Delete
+    /// now, and all of them at once while there are several.
     pub(crate) fn deleted_page(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.page_head(ui, "Recently deleted", |_, _| {});
         let p = theme::pal(ui);
-        let deleted: Vec<Remote> = self.cloud.remote.as_ref().map(|r| r.iter().filter(|c| c.state == "ready" && c.deleted_at.is_some()).cloned().collect()).unwrap_or_default();
+        let mut deleted: Vec<Remote> = self.cloud.remote.as_ref().map(|r| r.iter().filter(|c| c.state == "ready" && c.deleted_at.is_some()).cloned().collect()).unwrap_or_default();
+        // The one you may want back first.
+        deleted.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
         ui.add_space(4.0);
+        if deleted.is_empty() {
+            deleted_empty(ui);
+            return;
+        }
         ui.add(egui::Label::new(theme::text("Clips deleted from your library go for good 30 days after they're deleted. Restored, they're back in your library, and their links work again.", 13.5, W::Regular).color(p.text3)).wrap());
         ui.add_space(12.0);
-        if deleted.is_empty() {
-            ui.add_space(24.0);
-            ui.label(theme::text("Nothing here", 17.0, W::Semibold).color(p.text));
-            return;
+        // All of them at once, while there are several.
+        let mut all: Option<DeletedPick> = None;
+        if deleted.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.label(theme::text(format!("{} clips", deleted.len()), 13.5, W::Medium).color(p.text2));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if Btn::new(Kind::DangerText, "Delete all…").small().tip("Gone for good: they can't be restored").show(ui).clicked() {
+                        all = Some(DeletedPick::DeleteNow);
+                    }
+                    if Btn::normal("Restore all").small().tip("Back in your library, with their links").show(ui).clicked() {
+                        all = Some(DeletedPick::Restore);
+                    }
+                });
+            });
+            ui.add_space(6.0);
         }
         let mut pick: Option<(String, DeletedPick)> = None;
         ui_kit::scroll(ui, "deleted_page", |ui| {
             for c in &deleted {
-                let detail = clip_words(c, &self.gone_and_kept(c));
+                let detail = clip_words(c, self.still_on(c).map(|on| format!("Still on {on}")));
                 if let Some(x) = self.deleted_row(ui, c, &detail) {
                     pick = Some((c.id.clone(), x));
                 }
             }
             ui.add_space(28.0);
         });
+        let ids = || deleted.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        match all {
+            Some(DeletedPick::Restore) => self.restore_all(&ctx, ids()),
+            Some(DeletedPick::DeleteNow) => self.cloud.confirm_purge = Some(ids()),
+            _ => {}
+        }
         match pick {
             Some((id, DeletedPick::Play)) => self.play_deleted(&id),
             Some((id, DeletedPick::Restore)) => self.restore(&ctx, id),
-            Some((id, DeletedPick::DeleteNow)) => self.delete_for_good(&ctx, id),
+            Some((id, DeletedPick::DeleteNow)) => self.cloud.confirm_purge = Some(vec![id]),
             None => {}
         }
     }
@@ -2014,8 +2125,9 @@ impl App {
         self.page = crate::Page::View;
     }
 
-    /// One clip in Recently deleted: its picture, name and when it goes,
-    /// Delete now and Restore. Clicked on (not its buttons), it plays.
+    /// One clip in Recently deleted: its picture (with the days it has
+    /// left), name and details, Delete now and Restore. Clicked on (not its
+    /// buttons), it plays.
     fn deleted_row(&mut self, ui: &mut egui::Ui, c: &Remote, detail: &str) -> Option<DeletedPick> {
         let p = theme::pal(ui);
         let tex = self.deleted_picture(ui.ctx(), &c.id);
@@ -2025,11 +2137,16 @@ impl App {
         if let Some(t) = tex {
             egui::Image::from_texture((t.id(), pic.size())).corner_radius(ui_kit::RADIUS).paint_at(ui, pic);
         }
+        // How long it has left, on its picture: amber in its last days.
+        let left = days_left(c.deleted_at.as_deref());
+        let soon = left.is_some_and(|d| d <= 3);
+        let g = ui.painter().layout_no_wrap(left_words(left), theme::font(11.5, W::Semibold), if soon { p.warn } else { egui::Color32::WHITE });
+        let tag = Rect::from_min_size(pic.left_bottom() + vec2(4.0, -4.0 - g.size().y - 2.0), g.size() + vec2(10.0, 2.0));
         let text_left = pic.right() + 12.0;
         let mut out = None;
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(egui::pos2(text_left, rect.top()), rect.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
         row.spacing_mut().item_spacing.x = 6.0;
-        if Btn::new(Kind::DangerText, "Delete now").small().tip("Gone for good: it can't be restored").show(&mut row).clicked() {
+        if Btn::new(Kind::DangerText, "Delete now…").small().tip("Gone for good: it can't be restored").show(&mut row).clicked() {
             out = Some(DeletedPick::DeleteNow);
         }
         if Btn::normal("Restore").small().tip("Back in your library, with its link").show(&mut row).clicked() {
@@ -2042,6 +2159,9 @@ impl App {
             ui.painter().rect_filled(pic, ui_kit::RADIUS, egui::Color32::from_black_alpha(90));
             ui.painter().text(pic.center(), egui::Align2::CENTER_CENTER, egui_phosphor::fill::PLAY, egui::FontId::new(20.0, theme::fill_family()), egui::Color32::WHITE);
         }
+        ui.painter().rect_filled(tag, 4, egui::Color32::from_black_alpha(158));
+        ui.painter().galley(tag.min + vec2(5.0, 1.0), g, egui::Color32::WHITE);
+        ui.interact(tag, ui.id().with(("deleted_left", &c.id)), Sense::hover()).on_hover_text(gone_words(c.deleted_at.as_deref()));
         if resp.clicked() {
             out = Some(DeletedPick::Play);
         }
@@ -2083,6 +2203,17 @@ impl App {
         });
         self.cloud.pictures.insert(id.to_owned(), Picture::Loading(rx));
         None
+    }
+}
+
+/// `work` for each clip, one after another (the server takes a few at a
+/// time): one clip's error as it is, else how many didn't go.
+fn each_clip(ids: &[String], work: impl Fn(&str) -> Result<(), String>, done: &str) -> Result<(), String> {
+    let errors: Vec<String> = ids.iter().filter_map(|id| work(id).err()).collect();
+    match (errors.first(), ids.len()) {
+        (None, _) => Ok(()),
+        (Some(e), 1) => Err(e.clone()),
+        (Some(_), n) => Err(format!("{} of {n} clips couldn't be {done}. Try again in a moment", errors.len())),
     }
 }
 
@@ -2140,7 +2271,7 @@ fn stat(ui: &mut egui::Ui, number: &str, what: &str) {
 
 /// What's said under a clip's name: its game, when it was recorded, its
 /// length and size, and where it is.
-fn clip_words(c: &Remote, where_: &str) -> String {
+fn clip_words(c: &Remote, where_: Option<String>) -> String {
     let mut parts = Vec::new();
     if let Some(g) = &c.game {
         parts.push(g.clone());
@@ -2150,32 +2281,59 @@ fn clip_words(c: &Remote, where_: &str) -> String {
     }
     parts.push(crate::thumbs::format_duration(Duration::from_millis(c.duration_ms.max(0) as u64)));
     parts.push(size_words(c.size));
-    parts.push(where_.to_owned());
+    parts.extend(where_);
     parts.join(", ")
 }
 
 impl App {
-    /// When a clip in Recently deleted goes for good, and, deleted from the
-    /// cloud only, where it stays.
-    fn gone_and_kept(&self, c: &Remote) -> String {
-        let gone = gone_words(c.deleted_at.as_deref());
+    /// Where a clip in Recently deleted, deleted from the cloud only, stays:
+    /// "this computer and Kaillr's PC".
+    fn still_on(&self, c: &Remote) -> Option<String> {
         if c.deleted_everywhere {
-            return gone;
+            return None;
         }
         let here = self.cloud.index.find(&c.id).is_some_and(|(p, e)| e.version.is_some() && e.version == Version::of(&p));
         let mut on: Vec<String> = c.held_on.clone();
         if here {
             on.insert(0, "this computer".into());
         }
-        if on.is_empty() { gone } else { format!("{gone}. Still on {}", crate::inspector_ui::and_list(&on)) }
+        (!on.is_empty()).then(|| crate::inspector_ui::and_list(&on))
     }
+}
+
+/// How many whole days a deleted clip has left before it goes for good.
+fn days_left(deleted_at: Option<&str>) -> Option<i64> {
+    let t = deleted_at.and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())?;
+    let gone = t + chrono::Duration::days(30);
+    Some((gone.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_days().max(0))
+}
+
+/// The days a deleted clip has left, as its picture says them.
+fn left_words(left: Option<i64>) -> String {
+    match left {
+        None => "Deleted".into(),
+        Some(0) => "Today".into(),
+        Some(1) => "Tomorrow".into(),
+        Some(n) => format!("{n} days"),
+    }
+}
+
+/// Recently deleted with nothing in it: what it's for.
+fn deleted_empty(ui: &mut egui::Ui) {
+    let p = theme::pal(ui);
+    ui.add_space(48.0);
+    ui.vertical_centered(|ui| {
+        ui.label(egui::RichText::new(egui_phosphor::fill::TRASH).font(egui::FontId::new(34.0, theme::fill_family())).color(p.text3));
+        ui.add_space(10.0);
+        ui.label(theme::text("Recently deleted is empty", 17.0, W::Semibold).color(p.text));
+        ui.add_space(4.0);
+        ui.label(theme::text("Clips you delete stay here 30 days, so you can bring them back.", 13.5, W::Regular).color(p.text3));
+    });
 }
 
 /// When a deleted clip goes for good.
 fn gone_words(deleted_at: Option<&str>) -> String {
-    let Some(t) = deleted_at.and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()) else { return "Deleted".into() };
-    let gone = t + chrono::Duration::days(30);
-    let left = (gone.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_days().max(0);
+    let Some(left) = days_left(deleted_at) else { return "Deleted".into() };
     match left {
         0 => "Goes for good today".into(),
         1 => "Goes for good tomorrow".into(),
@@ -2217,6 +2375,23 @@ mod tests {
         assert_eq!(gone_words(None), "Deleted");
         let yesterday = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
         assert_eq!(gone_words(Some(&yesterday)), "Goes for good in 28 days");
+    }
+
+    /// Recently deleted: each picture says the days left (its last ones in
+    /// amber, from 3), and doing many clips says how many didn't go.
+    #[test]
+    fn deleted_clips_say_their_days_and_many_go_together() {
+        let ago = |days: i64| (chrono::Utc::now() - chrono::Duration::days(days) - chrono::Duration::minutes(1)).to_rfc3339();
+        assert_eq!(days_left(Some(&ago(1))), Some(28));
+        assert_eq!(left_words(days_left(Some(&ago(1)))), "28 days");
+        assert_eq!(left_words(days_left(Some(&ago(28)))), "Tomorrow");
+        assert_eq!(left_words(days_left(Some(&ago(29)))), "Today");
+        assert_eq!(left_words(days_left(Some(&ago(40)))), "Today");
+        assert_eq!(left_words(None), "Deleted");
+        let ids: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        assert_eq!(each_clip(&ids, |_| Ok(()), "restored"), Ok(()));
+        assert_eq!(each_clip(&ids, |id| if id == "b" { Err("offline".into()) } else { Ok(()) }, "restored"), Err("1 of 3 clips couldn't be restored. Try again in a moment".into()));
+        assert_eq!(each_clip(&ids[..1], |_| Err("you're signed out".into()), "deleted"), Err("you're signed out".into()));
     }
 
     #[test]

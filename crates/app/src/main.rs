@@ -1709,6 +1709,7 @@ impl eframe::App for App {
         self.collection_dialog(&ctx);
         self.delete_dialog(&ctx);
         self.delete_from_cloud_dialog(&ctx);
+        self.purge_dialog(&ctx);
         self.free_up_dialog(&ctx);
         self.import_dialog(&ctx);
         self.link_dialog(&ctx);
@@ -2697,12 +2698,12 @@ impl App {
                 }
             }
             viewer::ViewerOutcome::DeleteNow => {
+                // Back in Recently deleted, asked first ("Delete for good?").
                 if let Some(id) = v.cloud_id().map(str::to_owned) {
-                    let ctx = ui.ctx().clone();
                     self.viewer = None;
                     self.page = Page::Clips;
                     self.library_filter = library::Filter::Deleted;
-                    self.delete_for_good(&ctx, id);
+                    self.cloud.confirm_purge = Some(vec![id]);
                 }
             }
             viewer::ViewerOutcome::Download => {

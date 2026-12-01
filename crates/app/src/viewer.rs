@@ -587,7 +587,7 @@ impl Viewer {
                         out = ViewerOutcome::Keys;
                     }
                     crate::ui_kit::menu_sep(ui);
-                    if Item::new("Delete now").icon(icon::TRASH).danger().tip("Gone for good: it can't be restored").show(ui).clicked() {
+                    if Item::new("Delete now…").icon(icon::TRASH).danger().tip("Gone for good: it can't be restored").show(ui).clicked() {
                         out = ViewerOutcome::DeleteNow;
                     }
                 });
