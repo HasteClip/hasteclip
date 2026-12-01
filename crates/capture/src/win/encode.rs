@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use windows::Win32::Foundation::{E_NOTIMPL, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING, ID3D11Texture2D,
@@ -44,7 +44,10 @@ use crate::{Av1Support, EncodeSettings, EncoderMode, VideoCodec};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Frames waiting for the encoder before the pacer starts dropping them, at
-/// `fps`: a tenth of a second's, at least 8, at most 24.
+/// `fps`: a tenth of a second's, at least 8 (enough for the pacer's bursts
+/// after a stall at high rates: 4 skipped 10% of a 540 fps recording; 8,
+/// 0.4%), at most 24. Measured at 240 fps: the encoder now and then held a
+/// frame 43 ms, and 8 frames (33 ms) overflowed, 18 dropped at once.
 fn queue_len(fps: u32) -> usize {
     (fps as usize / 10).clamp(8, 24)
 }
@@ -95,6 +98,11 @@ impl Encoder {
         if setup.stream.is_some() {
             setup.codec = VideoCodec::H264;
         }
+        // Enough to ride out the GPU being taken by a game for a while: even
+        // with our raised GPU priority (`d3d::raise_gpu_priority`), CS2 kept
+        // a frame's work waiting up to ~230 ms now and then; 8 frames (133 ms
+        // at 60 fps) ran out and frames were skipped. The queue's and 8 more:
+        // 16 at 60 fps, 32 from 240 fps up. ~3 MB each at 1080p.
         let queue = queue_len(setup.fps);
         let pool = TexturePool::new(gpu, width, height, queue + 8)?;
         let (tx, rx) = mpsc::sync_channel::<Frame>(queue);
@@ -106,7 +114,7 @@ impl Encoder {
             if !setup.export {
                 super::system::multimedia_thread("Capture");
             }
-            let (backend, name) = match open(&gpu2, width, height, &setup) {
+            let (backend, name) = match open(&gpu2, width, height, &mut setup) {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -165,6 +173,8 @@ impl Encoder {
     pub(crate) fn finish(mut self) -> bool {
         drop(self.tx.take());
         if let Some(t) = self.thread.take() {
+            // It waits on the encoder's events: one that went quiet mustn't
+            // hold up stopping for good.
             let since = Instant::now();
             while !t.is_finished() && since.elapsed() < Duration::from_secs(5) {
                 thread::sleep(Duration::from_millis(5));
@@ -199,13 +209,21 @@ pub fn av1_support() -> Av1Support {
                     .into_iter()
                     .any(|act| configure_hardware(&act, &gpu, 256, 256, &setup).is_ok())
             });
-        let software = ffmpeg_cmd()
+        Av1Support { hardware, software: has_svtav1() }
+    })
+}
+
+/// Whether the ffmpeg we run has SVT-AV1 (asked once). The one shipped
+/// with the app on Windows (Gyan's essentials build) doesn't.
+fn has_svtav1() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        ffmpeg_cmd()
             .args(["-hide_banner", "-encoders"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output()
-            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).split_whitespace().any(|w| w == "libsvtav1"));
-        Av1Support { hardware, software }
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).split_whitespace().any(|w| w == "libsvtav1"))
     })
 }
 
@@ -233,7 +251,10 @@ struct SwAv1 {
     stderr: Option<JoinHandle<String>>,
 }
 
-fn open(gpu: &Gpu, width: u32, height: u32, s: &Setup) -> Result<(Backend, String)> {
+/// The best encoder that takes `s`, and its name. AV1 with no encoder for it
+/// here (no graphics card's started, and no SVT-AV1): H.264 instead, `s`
+/// changed to say so.
+fn open(gpu: &Gpu, width: u32, height: u32, s: &mut Setup) -> Result<(Backend, String)> {
     super::system::mf_startup()?;
     let mut errors = Vec::new();
     if s.mode != EncoderMode::Software {
@@ -280,6 +301,19 @@ fn open(gpu: &Gpu, width: u32, height: u32, s: &Setup) -> Result<(Backend, Strin
         VideoCodec::Av1 => {
             if s.export {
                 bail!("hardware AV1 export is unavailable");
+            }
+            if !has_svtav1() {
+                // A recording with no picture would be worse: H.264, at the
+                // bitrate that keeps the same detail.
+                let card = match () {
+                    () if s.mode == EncoderMode::Software => "the CPU's asked for".to_owned(),
+                    () if errors.is_empty() => "no graphics card encoder for it".to_owned(),
+                    () => errors.join("; "),
+                };
+                eprintln!("no AV1 encoder works here ({card}, and this ffmpeg has no SVT-AV1): recording H.264");
+                s.kbps = VideoCodec::Av1.equivalent_kbps(s.kbps, VideoCodec::H264);
+                s.codec = VideoCodec::H264;
+                return open(gpu, width, height, s);
             }
             let sw = spawn_svtav1(width, height, s)?;
             Ok((Backend::Ffmpeg(sw), "SVT-AV1 (ffmpeg)".to_owned()))
@@ -367,6 +401,7 @@ fn enum_encoders(codec: VideoCodec, hardware: bool, luid: Option<u64>) -> Vec<IM
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
     unsafe {
+        // On multi-GPU machines, only the encoders on the GPU we capture with.
         let by_luid = luid.and_then(|luid| {
             let mut attrs = None;
             MFCreateAttributes(&mut attrs, 1).ok()?;
@@ -445,8 +480,13 @@ fn make_output_type(codec: VideoCodec, width: u32, height: u32, fps: u32, bitrat
     }
 }
 
+/// Rate control, GOP and latency, then the media types, then start streaming.
 fn configure(mft: &IMFTransform, width: u32, height: u32, s: &Setup) -> Result<()> {
     let bitrate = s.kbps.saturating_mul(1000);
+    // A recording: keyframes often (a clip starts on one), the bitrate held
+    // near its mean. An export, a file to watch: keyframes every few
+    // seconds and peaks of three times the bitrate, as Linux's NVENC export.
+    // A stream: a keyframe every two seconds, the bitrate held to it.
     let (gop, peak) = if s.export {
         ((s.fps * 4).min(600), bitrate.saturating_mul(3))
     } else if s.stream.is_some() {
@@ -456,9 +496,12 @@ fn configure(mft: &IMFTransform, width: u32, height: u32, s: &Setup) -> Result<(
     };
     unsafe {
         if let Ok(api) = mft.cast::<ICodecAPI>() {
+            // Each is best effort: encoders support different subsets.
             let set = |key: &windows::core::GUID, v: VARIANT| {
                 let _ = api.SetValue(key, &v);
             };
+            // A stream's bitrate is constant: what the services ask for, and
+            // what a connection can be counted on to carry.
             let rate = if s.stream.is_some() {
                 eAVEncCommonRateControlMode_CBR
             } else {
@@ -470,8 +513,13 @@ fn configure(mft: &IMFTransform, width: u32, height: u32, s: &Setup) -> Result<(
             set(&CODECAPI_AVEncCommonMeanBitRate, variant_u32(bitrate));
             set(&CODECAPI_AVEncCommonMaxBitRate, variant_u32(peak));
             if s.export {
+                // Over a buffer of six seconds' worth (in bits), as Linux's.
+                // Its speed preset is left as it is: NVIDIA's slowest
+                // (quality against speed 100) made a 1080p export no better
+                // (+0.007 dB SSIM) at 1.7 times the time.
                 set(&CODECAPI_AVEncCommonBufferSize, variant_u32(bitrate.saturating_mul(6)));
             } else if s.stream.is_some() {
+                // A second's worth: no burst the connection can't carry.
                 set(&CODECAPI_AVEncCommonBufferSize, variant_u32(bitrate));
             }
             set(&CODECAPI_AVEncMPVGOPSize, variant_u32(gop));
@@ -568,6 +616,14 @@ impl Run {
         }
     }
 
+    /// The hardware encoder's loop: waits for the encoder's events (blocked,
+    /// woken by each), and when it asks for a frame, for the pacer's next.
+    /// Frames queue in the channel meanwhile (the pacer skips one when it's
+    /// full). An encoded frame ready while it waits for the pacer is taken
+    /// with the next: the writer doesn't mind. Looking for the events every
+    /// millisecond instead held a 1080p recording to ~365 fps however fast it
+    /// was asked for (540, 1000: the rest were skipped), with the encoder
+    /// holding each frame only 3 ms.
     fn run_async(&mut self, mft: &IMFTransform, events: &IMFMediaEventGenerator, rx: Receiver<Frame>) -> Result<()> {
         loop {
             let event = unsafe { events.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
@@ -575,6 +631,7 @@ impl Run {
             if kind == METransformNeedInput {
                 match rx.recv() {
                     Ok(frame) => self.input_hardware(mft, frame)?,
+                    // The pacer is done: finish what's in.
                     Err(_) => break,
                 }
             } else if kind == METransformHaveOutput {
@@ -587,6 +644,8 @@ impl Run {
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
         }
+        // Not blocked here: an encoder that never finishes mustn't hold up
+        // stopping.
         let since = Instant::now();
         loop {
             match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
@@ -610,17 +669,18 @@ impl Run {
     }
 
     fn run_sync(&mut self, mft: &IMFTransform, rx: Receiver<Frame>) -> Result<()> {
-        let mut buf = Vec::new();
+        let size = self.width as usize * self.height as usize * 3 / 2;
         for frame in rx {
+            // Copied once, straight into the encoder's buffer.
             let sample = (|| -> Result<IMFSample> {
-                self.readback_nv12(frame.slot, &mut buf)?;
                 unsafe {
-                    let buffer = MFCreateMemoryBuffer(buf.len() as u32)?;
+                    let buffer = MFCreateMemoryBuffer(size as u32)?;
                     let mut dst = std::ptr::null_mut();
                     buffer.Lock(&mut dst, None, None)?;
-                    std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len());
+                    let copied = self.readback_nv12(frame.slot, std::slice::from_raw_parts_mut(dst, size));
                     buffer.Unlock()?;
-                    buffer.SetCurrentLength(buf.len() as u32)?;
+                    copied?;
+                    buffer.SetCurrentLength(size as u32)?;
                     let sample = MFCreateSample()?;
                     sample.AddBuffer(&buffer)?;
                     self.stamp(&sample, frame.n)?;
@@ -653,14 +713,16 @@ impl Run {
             let mut last = -1i64;
             while let Some(_ivf_pts) = crate::av1::read_ivf_frame(&mut stdout, &mut pkt).context("reading SVT-AV1 IVF frame")? {
                 let sample = crate::av1::pack_sample(&pkt);
+                // A packet a frame: its number taken even when nothing of
+                // it is kept, so the frames after keep their times.
+                let n = sent_reader.lock().unwrap().pop_front().unwrap_or(last + 1);
+                last = n;
                 if sample.data.is_empty() {
                     continue;
                 }
                 if let Some(c) = sample.config {
                     cfg = Some(c);
                 }
-                let n = sent_reader.lock().unwrap().pop_front().unwrap_or(last + 1);
-                last = n;
                 let key = sample.key;
                 let mut data = sample.data;
                 if key
@@ -684,7 +746,7 @@ impl Run {
             Ok(())
         });
 
-        let mut buf = Vec::new();
+        let mut buf = vec![0u8; self.width as usize * self.height as usize * 3 / 2];
         for frame in rx {
             let res = self.readback_nv12(frame.slot, &mut buf);
             self.pool.give(frame.slot);
@@ -733,22 +795,25 @@ impl Run {
     }
 
     /// Copy an NV12 GPU texture slot into CPU memory (`buf`).
-    fn readback_nv12(&mut self, slot: usize, buf: &mut Vec<u8>) -> Result<()> {
+    /// Copy frame `slot` to memory for a CPU encoder, into `dst`: NV12 with
+    /// its rows packed, `width × height × 3/2` bytes.
+    fn readback_nv12(&mut self, slot: usize, dst: &mut [u8]) -> Result<()> {
         let (w, h) = (self.width as usize, self.height as usize);
+        ensure!(dst.len() >= w * h * 3 / 2, "a frame's buffer is too small");
         if self.staging.is_none() {
             self.staging = Some(self.gpu.texture(self.width, self.height, DXGI_FORMAT_NV12, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32)?);
         }
         let staging = self.staging.as_ref().unwrap();
-        let size = w * h * 3 / 2;
-        buf.resize(size, 0);
         unsafe {
             self.gpu.context.CopyResource(staging, &self.pool.textures[slot]);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.gpu.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let pitch = mapped.RowPitch as usize;
             let src = mapped.pData as *const u8;
+            // Y plane, then the interleaved UV plane (half height), which
+            // follows the Y plane's rows in the mapped texture.
             for row in 0..h + h / 2 {
-                std::ptr::copy_nonoverlapping(src.add(row * pitch), buf.as_mut_ptr().add(row * w), w);
+                std::ptr::copy_nonoverlapping(src.add(row * pitch), dst.as_mut_ptr().add(row * w), w);
             }
             self.gpu.context.Unmap(staging, 0);
         }
@@ -794,6 +859,10 @@ impl Run {
             }
             let Some(sample) = sample else { return Ok(true) };
             let n = ((sample.GetSampleTime().unwrap_or(0) as f64) * self.fps as f64 / 1e7).round() as i64;
+            // An export's writer takes frames in the order they're shown.
+            // One asked for none but making B-frames anyway (in the order
+            // they're decoded) would play out of order: it stops, and ffmpeg
+            // makes the export.
             if let Some(last) = &mut self.last_out {
                 if last.is_some_and(|l| n <= l) {
                     bail!("the encoder gave frame {n} after frame {}: B-frames, though asked for none", last.unwrap_or(0));
@@ -1133,6 +1202,25 @@ mod tests {
         eprintln!("hw AV1 PSNR average: {avg_psnr:.2} dB");
         assert!(avg_psnr >= 38.0, "PSNR too low: {avg_psnr}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AV1 asked of the CPU where ffmpeg has no SVT-AV1 (the Windows
+    /// release's has none): an H.264 recording, not one without a picture.
+    #[test]
+    #[ignore = "needs an ffmpeg without SVT-AV1 beside the test: cargo test -p capture av1_without_svt_records_h264 -- --ignored --nocapture"]
+    fn av1_without_svt_records_h264() {
+        assert!(!has_svtav1(), "this ffmpeg has SVT-AV1: put one without it (the release's) beside the test");
+        let dir = std::env::temp_dir().join(format!("hc-no-svt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("fallback.mp4");
+        let name = encode_synthetic_av1((1280, 720), 60, 6000, 60, EncoderMode::Software, &mp4, None);
+        eprintln!("encoder: {name}");
+        assert!(!name.contains("SVT"), "SVT-AV1 started without being there: {name}");
+        let probe = ffprobe_video(&mp4);
+        assert!(probe.contains("codec_name=h264"), "{probe}");
+        assert!(probe.contains("nb_read_frames=60"), "{probe}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

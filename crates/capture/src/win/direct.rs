@@ -116,7 +116,13 @@ impl Inner {
             let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
             let mut list = std::ptr::null_mut();
             let mut count = 0u32;
-            let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+            // H.264: Media Foundation's own decoder on the GPU, as ever (the
+            // measurements above are its). AV1's may be a vendor's
+            // asynchronous hardware decoder too.
+            let flags = match &index.codec {
+                TrackCodec::H264 { .. } => MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                TrackCodec::Av1 { .. } => MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            };
             MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None, &mut list, &mut count)?;
             let found = super::encode::take_activates(list, count);
             if found.is_empty() {
@@ -213,6 +219,11 @@ impl Inner {
                         self.have_output += 1;
                     } else if kind == METransformDrainComplete {
                         self.drain_complete = true;
+                    } else if kind == MEError {
+                        // It stopped: no event comes after this one (a wait
+                        // for one would be forever).
+                        let status = unsafe { ev.GetStatus() }.unwrap_or_else(|e| e.code());
+                        bail!("the decoder failed ({})", windows::core::Error::from(status));
                     }
                     if wait {
                         return Ok(());
@@ -311,7 +322,9 @@ impl Inner {
                 TrackCodec::H264 { sps, pps, nal_length, .. } => {
                     let extra: usize = if s.key { sps.iter().chain(pps).map(|p| p.len() + 4).sum() } else { 0 };
                     let room = data.len() + extra + 4 * (data.len() / (nal_length + 1) + 1);
-                    let buffer = MFCreateMemoryBuffer(room as u32)?;
+                    // As big as what's copied in, or not at all (a frame's size
+                    // is the file's to say).
+                    let buffer = MFCreateMemoryBuffer(u32::try_from(room).context("a frame too big")?)?;
                     let mut ptr = std::ptr::null_mut();
                     buffer.Lock(&mut ptr, None, None)?;
                     let out = std::slice::from_raw_parts_mut(ptr, room);
@@ -327,7 +340,7 @@ impl Inner {
                         &[]
                     };
                     let total = prefix.len() + data.len();
-                    let buffer = MFCreateMemoryBuffer(total as u32)?;
+                    let buffer = MFCreateMemoryBuffer(u32::try_from(total).context("a frame too big")?)?;
                     let mut ptr = std::ptr::null_mut();
                     buffer.Lock(&mut ptr, None, None)?;
                     let out = std::slice::from_raw_parts_mut(ptr, total);
@@ -405,6 +418,8 @@ pub(crate) struct Stream {
     frames: std::sync::mpsc::Receiver<Result<Option<Frame>>>,
     /// Time of the last frame handed out.
     last: Option<i64>,
+    /// A read went unanswered: what comes back now would be that frame's.
+    stuck: bool,
 }
 
 impl Stream {
@@ -458,7 +473,7 @@ impl Stream {
             }
         })?;
         let (index, keys, frame_units, reordered, fps) = opened.recv().context("the decoder thread stopped")??;
-        Ok(Self { index, keys, frame_units, reordered, fps, cmd, frames, last: None })
+        Ok(Self { index, keys, frame_units, reordered, fps, cmd, frames, last: None, stuck: false })
     }
 
     /// Frames per second, from the frame times (the caller usually knows better).
@@ -496,8 +511,21 @@ impl Stream {
     /// The next decoded frame in presentation order: (time in 100 ns, sample
     /// holding its texture). `None` at the end.
     pub(crate) fn read(&mut self) -> Result<Option<(i64, IMFSample)>> {
+        if self.stuck {
+            bail!("the decoder stopped answering");
+        }
         self.cmd.send(Cmd::Read).ok().context("the decoder thread stopped")?;
-        let got = self.frames.recv().context("the decoder thread stopped")??;
+        // A decoder that stops answering (a driver's asynchronous one, hung)
+        // is an error, not a player stuck for good: a frame takes
+        // milliseconds.
+        let got = match self.frames.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(got) => got?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.stuck = true;
+                bail!("the decoder stopped answering");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => bail!("the decoder thread stopped"),
+        };
         self.last = got.as_ref().map(|f| f.0);
         Ok(got.map(|Frame(t, s)| (t, s)))
     }

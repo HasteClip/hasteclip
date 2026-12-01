@@ -212,6 +212,11 @@ pub fn read_ivf_frame(r: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<Option
     }
     let size = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
     let pts = u64::from_le_bytes(hdr[4..12].try_into().unwrap());
+    // A frame's at most a few MB: a size past that is a stream out of step,
+    // not 4 GB to allocate.
+    if size > 256 << 20 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("an IVF frame of {size} bytes")));
+    }
     buf.resize(size, 0);
     r.read_exact(buf)?;
     Ok(Some(pts))
