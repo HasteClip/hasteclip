@@ -31,6 +31,9 @@ mod mp4file;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod mp4mux;
 pub mod output;
+/// A sound output that stays open on the default device through device
+/// changes (the app's player; "Listen" outside Linux).
+pub mod sound_output;
 pub mod layers;
 pub mod preview;
 pub mod webcam;

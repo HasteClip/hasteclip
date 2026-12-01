@@ -1223,7 +1223,7 @@ impl App {
         let note = self.added_note(&self.settings.audio_sources[i]);
         let has_app_sources = self.settings.audio_sources.iter().any(|s| matches!(s.kind, SourceKind::App { .. }));
         let channel = self.live_audio.channel(id);
-        let listening = self.listening.as_ref().filter(|l| l.source == id).map(|l| l.monitor.latency_ms());
+        let listening = self.listening.as_ref().filter(|l| l.source == id).map(|l| (l.monitor.latency_ms(), l.monitor.output_error()));
         let meters = self.sources_view.meters.get(id).cloned().unwrap_or_default();
         let mut action: Option<CardAction> = None;
         // Its head: symbol, name (click to rename), switch, menu.
@@ -1440,8 +1440,10 @@ impl App {
                 l.row(row, |ui| {
                     crate::ui_kit::switch(ui, &mut self.settings.audio_sources[i].mono);
                 });
-                let note = match listening {
-                    Some(latency) => format!("Listening{}. Use headphones, or it feeds back.", latency.map_or(String::new(), |ms| format!(", {ms:.0} ms behind"))),
+                let note = match &listening {
+                    // Its output went, and no other would open yet.
+                    Some((_, Some(why))) => format!("Listening, but there's no sound output: {why}"),
+                    Some((latency, None)) => format!("Listening{}. Use headphones, or it feeds back.", latency.map_or(String::new(), |ms| format!(", {ms:.0} ms behind"))),
                     None => "Hear it through your headphones, to check it works and how it sounds".to_owned(),
                 };
                 let row = Row::new("Listen").note(note).warn(listening.is_some());

@@ -51,6 +51,13 @@ impl MicMonitor {
         let us = self.latency_us.load(Ordering::Relaxed);
         (us > 0).then(|| us as f32 / 1000.0)
     }
+
+    /// Why it can't be heard, while it can't (`crate::monitor`'s): never
+    /// here. Its playback stream names no device, so PipeWire links it to
+    /// the default output, and moves it when that changes or goes.
+    pub fn output_error(&self) -> Option<String> {
+        None
+    }
 }
 
 impl Drop for MicMonitor {
