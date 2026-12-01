@@ -206,6 +206,7 @@ fn call<T: serde::de::DeserializeOwned>(method: &str, path: &str, body: Option<s
         ("GET", _) => a.get(&url).header("Authorization", &auth).call(),
         ("DELETE", _) => a.delete(&url).header("Authorization", &auth).call(),
         ("PATCH", Some(b)) => a.patch(&url).header("Authorization", &auth).send_json(b),
+        ("PUT", Some(b)) => a.put(&url).header("Authorization", &auth).send_json(b),
         (_, Some(b)) => a.post(&url).header("Authorization", &auth).send_json(b),
         (_, None) => a.post(&url).header("Authorization", &auth).send_empty(),
     };
@@ -276,6 +277,30 @@ impl Remote {
     }
 }
 
+/// A collection in the cloud, as the server lists it (deleted ones too, so
+/// every computer that knew one learns it's gone).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub(crate) struct RemoteCollection {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+pub(crate) fn collections() -> Result<Vec<RemoteCollection>, String> {
+    call("GET", "/v1/cloud/collections", None)
+}
+
+/// Make collection `id` in the cloud, or rename it.
+pub(crate) fn put_collection(id: &str, name: &str) -> Result<(), String> {
+    call::<serde_json::Value>("PUT", &format!("/v1/cloud/collections/{id}"), Some(serde_json::json!({ "name": name }))).map(drop)
+}
+
+/// Delete collection `id` in the cloud (its clips stay).
+pub(crate) fn delete_collection(id: &str) -> Result<(), String> {
+    call::<serde_json::Value>("DELETE", &format!("/v1/cloud/collections/{id}"), None).map(drop)
+}
+
 pub(crate) fn storage() -> Result<Storage, String> {
     call("GET", "/v1/cloud", None)
 }
@@ -336,7 +361,8 @@ pub(crate) struct Details {
     pub edit_id: Option<String>,
     #[serde(default)]
     pub moments: crate::moments::Moments,
-    /// The collections it's in, by name.
+    /// The collections it's in, by id (see `cloud_sync.rs`; clips sent up
+    /// before collections were kept in the cloud have their names).
     #[serde(default)]
     pub collections: Vec<String>,
     /// Its original recording (an edited clip's), as it went up.
@@ -840,6 +866,8 @@ struct IndexFile {
     homes: HashMap<String, Home>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    agreed: HashMap<String, String>,
 }
 
 /// The library's clips in the cloud.
@@ -855,6 +883,9 @@ pub(crate) struct Index {
     /// (kept, so a change made just before the app quits, or while the
     /// server can't be reached, still goes).
     pending: HashSet<String>,
+    /// The collections last agreed with the cloud, by id: their names (what
+    /// changed since, on either side, is what changed there).
+    agreed: HashMap<String, String>,
     pub changes: u64,
 }
 
@@ -863,7 +894,7 @@ const UNDO_FOR: Duration = Duration::from_secs(20);
 impl Index {
     pub fn load(lib: &Path) -> Self {
         let file: IndexFile = std::fs::read(index_path(lib)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { lib: lib.to_path_buf(), clips: file.clips, deleted: file.deleted, homes: file.homes, pending: file.pending.into_iter().collect(), changes: 0 }
+        Self { lib: lib.to_path_buf(), clips: file.clips, deleted: file.deleted, homes: file.homes, pending: file.pending.into_iter().collect(), agreed: file.agreed, changes: 0 }
     }
 
     pub fn library(&self) -> &Path {
@@ -892,6 +923,23 @@ impl Index {
     /// The clip here that's cloud clip `id`, and its entry.
     pub fn find(&self, id: &str) -> Option<(PathBuf, &Entry)> {
         self.clips.iter().find(|(_, e)| e.id == id).map(|(k, e)| (self.lib.join(k), e))
+    }
+
+    /// The collections last agreed with the cloud: their names, by id.
+    pub fn agreed_collections(&self) -> &HashMap<String, String> {
+        &self.agreed
+    }
+
+    /// Collection `id` is agreed on as `name` now, or (`None`) gone on both
+    /// sides.
+    pub fn set_agreed_collection(&mut self, id: &str, name: Option<&str>) {
+        let changed = match name {
+            Some(n) => self.agreed.insert(id.to_owned(), n.to_owned()).as_deref() != Some(n),
+            None => self.agreed.remove(id).is_some(),
+        };
+        if changed {
+            self.save();
+        }
     }
 
     /// Clips whose details are still to go up.
@@ -1140,7 +1188,7 @@ impl Index {
         }
         let mut pending: Vec<String> = self.pending.iter().cloned().collect();
         pending.sort();
-        let file = IndexFile { clips: self.clips.clone(), deleted: self.deleted.clone(), homes: self.homes.clone(), pending };
+        let file = IndexFile { clips: self.clips.clone(), deleted: self.deleted.clone(), homes: self.homes.clone(), pending, agreed: self.agreed.clone() };
         if let Ok(json) = serde_json::to_vec_pretty(&file) {
             let tmp = path.with_extension("json.tmp");
             if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {

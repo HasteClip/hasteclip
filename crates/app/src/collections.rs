@@ -105,6 +105,37 @@ impl Collections {
         id
     }
 
+    /// A collection with the id it has in the cloud (made on another
+    /// computer, or on the web), empty. Nothing if it's here already.
+    pub fn insert(&mut self, id: &str, name: &str) {
+        if self.get(id).is_none() {
+            self.list.push(Collection { id: id.to_owned(), name: name.trim().to_owned(), clips: Vec::new() });
+            self.save();
+        }
+    }
+
+    /// Collection `from` is collection `to` (the id it has in the cloud): its
+    /// clips go into `to` if that's here already, else it takes the id.
+    pub fn rekey(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let Some(i) = self.list.iter().position(|c| c.id == from) else { return };
+        match self.list.iter().position(|c| c.id == to) {
+            Some(j) => {
+                let moved = std::mem::take(&mut self.list[i].clips);
+                for k in moved {
+                    if !self.list[j].clips.contains(&k) {
+                        self.list[j].clips.push(k);
+                    }
+                }
+                self.list.remove(i);
+            }
+            None => self.list[i].id = to.to_owned(),
+        }
+        self.save();
+    }
+
     pub fn rename(&mut self, id: &str, name: &str) {
         if let Some(c) = self.list.iter_mut().find(|c| c.id == id) {
             c.name = name.trim().to_owned();
@@ -236,6 +267,31 @@ mod tests {
             kept_bytes: 0,
             cloud: None,
         }
+    }
+
+    #[test]
+    fn a_collection_takes_its_id_in_the_cloud() {
+        let lib = std::env::temp_dir().join(format!("hc-collections-rekey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        let mut cols = Collections::load(&lib);
+        let a = lib.join("CS2").join("a.mp4");
+        let b = lib.join("CS2").join("b.mp4");
+        // Made here before it was in the cloud: it takes the cloud's id.
+        let here = cols.create("Best");
+        cols.add(&here, std::slice::from_ref(&a));
+        cols.rekey(&here, "c1");
+        assert!(cols.get(&here).is_none() && cols.contains("c1", &a));
+        // Made here twice (on two computers): the clips end up in one.
+        let other = cols.create("Best");
+        cols.add(&other, &[a.clone(), b.clone()]);
+        cols.rekey(&other, "c1");
+        assert_eq!(cols.list().len(), 1);
+        assert_eq!(cols.get("c1").unwrap().clips.len(), 2);
+        // From the cloud, empty; once only.
+        cols.insert("c2", " Funny ");
+        cols.insert("c2", "Other name");
+        assert_eq!(cols.get("c2").map(|c| (c.name.as_str(), c.clips.len())), Some(("Funny", 0)));
+        std::fs::remove_dir_all(&lib).unwrap();
     }
 
     #[test]

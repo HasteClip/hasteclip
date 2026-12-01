@@ -30,7 +30,7 @@ use egui::{Rect, Sense, vec2};
 
 use crate::App;
 use crate::clips::Clip;
-use crate::cloud::{self, Details, Doing, Done, Entry, Job, Remote, Storage, Why};
+use crate::cloud::{self, Details, Doing, Done, Entry, Job, Remote, RemoteCollection, Storage, Why};
 use crate::links::Version;
 use crate::theme::{self, W, icon};
 use crate::ui_kit::{self, Btn, Kind, Row};
@@ -87,7 +87,7 @@ enum Picture {
 }
 
 /// The room and the list, as the server answered.
-type Looked = (Result<Storage, String>, Result<Vec<Remote>, String>);
+type Looked = (Result<Storage, String>, Result<Vec<Remote>, String>, Result<Vec<RemoteCollection>, String>);
 
 /// Clips to remove from this computer, once a look that starts after
 /// `asked` says the cloud has them as they are here.
@@ -154,6 +154,15 @@ pub(crate) struct CloudState {
     /// Clips whose waveforms were sent up this run, or tried (not again
     /// until the app starts again).
     waves_tried: HashSet<String>,
+    /// The account's collections in the cloud, as last heard (see
+    /// `cloud_sync.rs`), and those on their way up, by id: the name sent,
+    /// or none for a delete.
+    pub(crate) remote_collections: Option<Vec<RemoteCollection>>,
+    pub(crate) collections_sent: HashMap<String, Option<String>>,
+    /// Whether the window was in front last frame, and when it last came
+    /// to the front and looked.
+    focused: bool,
+    focus_looked: Option<Instant>,
 }
 
 impl CloudState {
@@ -186,6 +195,10 @@ impl CloudState {
             listed: None,
             details_failed: None,
             waves_tried: HashSet::new(),
+            remote_collections: None,
+            collections_sent: HashMap::new(),
+            focused: true,
+            focus_looked: None,
         }
     }
 
@@ -261,6 +274,14 @@ impl App {
             }
             return;
         }
+        // Back in front (from the web app, say): what changed elsewhere,
+        // now (not more than every few seconds).
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused && !self.cloud.focused && cloud::due(self.cloud.focus_looked, Duration::from_secs(5)) {
+            self.cloud.focus_looked = Some(Instant::now());
+            self.cloud.look_soon();
+        }
+        self.cloud.focused = focused;
         self.look(ctx);
         self.side_requests();
         self.send_details(ctx);
@@ -284,13 +305,13 @@ impl App {
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send((cloud::storage(), cloud::list()));
+                let _ = tx.send((cloud::storage(), cloud::list(), cloud::collections()));
                 ctx2.request_repaint();
             });
             self.cloud.looking = Some((now, rx));
         }
         let Some((started, rx)) = &self.cloud.looking else { return };
-        let Ok((storage, list)) = rx.try_recv() else { return };
+        let Ok((storage, list, collections)) = rx.try_recv() else { return };
         let started = *started;
         self.cloud.looking = None;
         if let Ok(s) = storage {
@@ -310,6 +331,12 @@ impl App {
                 self.cloud.listed = Some(started);
                 if changed {
                     self.refresh_clips();
+                }
+                // The account's collections first: clips' details say which
+                // they're in by id.
+                if let Ok(c) = collections {
+                    self.cloud.remote_collections = Some(c);
+                    self.sync_collections(ctx);
                 }
                 self.sync_details(ctx);
                 if changed {
@@ -375,6 +402,9 @@ impl App {
                                 self.cloud.details_due.entry(id).or_insert_with(|| Instant::now() + DETAILS_RETRY);
                             }
                         }
+                    } else if let Some(id) = what.strip_prefix("collection:").map(str::to_owned) {
+                        self.collection_sent(&id, r);
+                        continue;
                     } else if let Some(id) = what.strip_prefix("wave:") {
                         // Quietly: the clip's fine without one. Marked as
                         // there, not looked for (one a clip, many clips).
@@ -492,7 +522,7 @@ impl App {
     pub(crate) fn cloud_details(&self, clip: &Clip) -> Details {
         let lib = crate::store::library_of(&clip.path);
         let edit_id = clip.id.clone().filter(|id| crate::store::assets_dir(&lib, id).is_dir());
-        let collections = self.collections.list().iter().filter(|c| self.collections.contains(&c.id, &clip.path)).map(|c| c.name.clone()).collect();
+        let collections = self.collections.list().iter().filter(|c| self.collections.contains(&c.id, &clip.path)).map(|c| c.id.clone()).collect();
         let original = edit_id.as_ref().and_then(|id| cloud::Original::of(&crate::store::assets_dir(&lib, id)));
         // How the edit maps the recording's moments onto the clip (the
         // recording's length read from its index: under a millisecond).
@@ -632,7 +662,7 @@ impl App {
                 self.cloud.index.set(&path, Entry { id, version: Version::of(&path), synced: Some(synced), used, behind: false });
                 if why != Why::Newer {
                     crate::moments::put(&path, details.moments.clone());
-                    self.put_in_named_collections(&path, &details.collections);
+                    self.put_in_cloud_collections(&path, &details.collections);
                 }
                 self.refresh_clips();
                 match why {
@@ -671,13 +701,11 @@ impl App {
         }
     }
 
-    /// Put a clip in the collections named (made if there's none of that
-    /// name yet).
-    pub(crate) fn put_in_named_collections(&mut self, path: &Path, names: &[String]) {
-        for name in names {
-            let existing = self.collections.list().iter().find(|c| &c.name == name).map(|c| c.id.clone());
-            let col = existing.unwrap_or_else(|| self.collections.create(name));
-            self.collections.add(&col, &[path.to_path_buf()]);
+    /// Put a clip that came down in the collections its details say (by
+    /// id, or by name from before collections were kept in the cloud).
+    pub(crate) fn put_in_cloud_collections(&mut self, path: &Path, entries: &[String]) {
+        for id in self.collection_ids(entries) {
+            self.collections.add(&id, &[path.to_path_buf()]);
         }
     }
 
@@ -1069,7 +1097,9 @@ impl App {
             let known = r.meta.is_some();
             // Changed in the cloud too since it was agreed on: both, once
             // that's merged into the card (sending this would undo it).
-            if known && self.cloud.index.home_synced(id).is_some_and(|s| !crate::cloud_sync::same_details(s, &theirs)) {
+            // Agreed on by collection id (the cloud's may say them by name).
+            let theirs_by_id = self.with_collection_ids(theirs.clone());
+            if known && self.cloud.index.home_synced(id).is_some_and(|s| !crate::cloud_sync::same_details(&self.with_collection_ids(s.clone()), &theirs_by_id)) {
                 return Outgoing::Wait;
             }
             let ours = self.card_details(clip, &theirs);
@@ -1090,8 +1120,9 @@ impl App {
         let theirs = remote.and_then(|r| r.meta.as_ref());
         // Changed on another computer too, since they were last agreed on:
         // both, once that's merged here (sending these would undo it).
+        // Agreed on by collection id (the cloud's may say them by name).
         if let (Some(theirs), Some(synced)) = (theirs, entry.synced.as_ref())
-            && !crate::cloud_sync::same_details(theirs, synced)
+            && !crate::cloud_sync::same_details(&self.with_collection_ids(theirs.clone()), &self.with_collection_ids(synced.clone()))
         {
             return Outgoing::Wait;
         }

@@ -5,8 +5,17 @@
 //! Each clip here keeps the details last agreed with the cloud. What differs
 //! from them on each side is what changed there; where both changed the same
 //! thing, this computer's change wins (it's the one in front of you).
-//! Collections merge name by name, so a clip added to one collection here and
+//! Collections merge one by one, so a clip added to one collection here and
 //! another there ends up in both.
+//!
+//! Collections are kept in the cloud as themselves: an id and a name each
+//! ([`App::sync_collections`]), merged the same way from those last agreed
+//! on. A clip's details say which it's in by id, so renaming or deleting a
+//! collection is one change, made the same on every computer and on the web.
+//! A collection here and one of the same name in the cloud are one (it takes
+//! the cloud's id). Clips sent up before collections were kept in the cloud
+//! say theirs by name: those are read as the collections of those names, and
+//! go up again by id.
 //!
 //! What's agreed on only ever moves to what the cloud has: what got there
 //! from here (once it's there), or the cloud's own when the two are merged.
@@ -18,13 +27,13 @@
 //! collections and markers, and where it sits (it moves when it's moved or
 //! renamed on another computer). Its version is always the cloud's.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::App;
 use crate::clips::Clip;
-use crate::cloud::{self, Details, Entry, Remote};
+use crate::cloud::{self, Details, Entry, Remote, RemoteCollection};
 
 impl App {
     /// The list came in: other computers' changes to clips' details,
@@ -41,10 +50,14 @@ impl App {
         for (path, entry) in here {
             let Some(r) = by_id.get(entry.id.as_str()) else { continue };
             // Coming down whole (a newer version), or not there now: as it is.
-            let Some(theirs) = r.meta.clone().filter(|_| r.live() && !entry.behind) else { continue };
+            let Some(raw) = r.meta.clone().filter(|_| r.live() && !entry.behind) else { continue };
+            // Its collections by id (an older app's said them by name: those
+            // go up again, by id).
+            let theirs = self.with_collection_ids(raw.clone());
+            let by_name = !same_details(&theirs, &raw);
             // Unchanged in the cloud since it was agreed on: what changed
             // here (if anything) goes up as it is.
-            if entry.synced.as_ref().is_some_and(|s| same_details(s, &theirs)) {
+            if !by_name && entry.synced.as_ref().is_some_and(|s| same_details(s, &theirs)) {
                 continue;
             }
             // Its own on their way up: once they're there.
@@ -55,17 +68,20 @@ impl App {
             let ours = self.cloud_details(&clip);
             // Never agreed on (backed up by an older version of the app):
             // what's here is the clip as it is.
-            let base = entry.synced.clone().unwrap_or_else(|| ours.clone());
-            if same_details(&theirs, &base) {
+            let base = match entry.synced.clone() {
+                Some(s) => self.with_collection_ids(s),
+                None => ours.clone(),
+            };
+            if same_details(&theirs, &base) && !by_name {
                 continue;
             }
             let merged = merge(&base, &ours, &theirs);
             if let Some(to) = self.apply_details(ctx, &clip, &ours, &merged) {
                 moved |= to != clip.path;
                 // Agreed on: what the cloud has. What's merged in from here
-                // goes up.
+                // goes up (and collections said by name, by id).
                 self.cloud.index.update(&to, |e| e.synced = Some(theirs.clone()));
-                if !same_details(&merged, &theirs) {
+                if !same_details(&merged, &raw) {
                     self.details_due(&entry.id, Duration::ZERO);
                 }
             }
@@ -75,9 +91,12 @@ impl App {
         let only: Vec<Clip> = self.clips.iter().filter(|c| c.cloud_only()).cloned().collect();
         for clip in only {
             let Some(id) = clip.cloud.clone() else { continue };
-            let Some(theirs) = by_id.get(id.as_str()).filter(|r| r.live()).and_then(|r| r.meta.clone()) else { continue };
-            let synced = self.cloud.index.home_synced(&id).cloned();
-            if synced.as_ref().is_some_and(|s| same_details(s, &theirs)) || self.pushing(&id) {
+            let Some(raw) = by_id.get(id.as_str()).filter(|r| r.live()).and_then(|r| r.meta.clone()) else { continue };
+            let theirs = self.with_collection_ids(raw.clone());
+            // Said by name (an older app's): they go up by id.
+            let by_name = !same_details(&theirs, &raw);
+            let synced = self.cloud.index.home_synced(&id).cloned().map(|s| self.with_collection_ids(s));
+            if self.pushing(&id) || (!by_name && synced.as_ref().is_some_and(|s| same_details(s, &theirs))) {
                 continue;
             }
             match synced {
@@ -88,7 +107,7 @@ impl App {
                     merged.edit_id.clone_from(&theirs.edit_id);
                     merged.original.clone_from(&theirs.original);
                     moved |= self.apply_to_card(ctx, &clip, &id, &merged);
-                    if !same_details(&merged, &theirs) {
+                    if !same_details(&merged, &raw) {
                         self.details_due(&id, Duration::ZERO);
                     }
                 }
@@ -96,7 +115,12 @@ impl App {
                 // of the app): as the cloud has it, unless it was changed
                 // here and that's not up yet.
                 None if self.cloud.details_waiting(&id) => continue,
-                None => moved |= self.apply_to_card(ctx, &clip, &id, &theirs),
+                None => {
+                    moved |= self.apply_to_card(ctx, &clip, &id, &theirs);
+                    if by_name {
+                        self.details_due(&id, Duration::ZERO);
+                    }
+                }
             }
             self.cloud.index.set_home_synced(&id, theirs);
         }
@@ -190,20 +214,149 @@ impl App {
         Some(at)
     }
 
-    /// The clip at `path` is in the collections named, and no others.
-    fn set_collections(&mut self, path: &Path, names: &[String]) {
+    /// The clip at `path` is in these collections (by id), and no others.
+    /// One that isn't here (deleted meanwhile) is passed over.
+    fn set_collections(&mut self, path: &Path, ids: &[String]) {
         let one = [path.to_path_buf()];
-        let now: Vec<(String, String)> = self.collections.list().iter().map(|c| (c.id.clone(), c.name.clone())).collect();
-        for (id, name) in &now {
+        let here: Vec<String> = self.collections.list().iter().map(|c| c.id.clone()).collect();
+        for id in &here {
             let inside = self.collections.contains(id, path);
-            let wanted = names.contains(name);
+            let wanted = ids.contains(id);
             if inside && !wanted {
                 self.collections.remove(id, &one);
+            } else if wanted && !inside {
+                self.collections.add(id, &one);
             }
         }
-        let missing: Vec<String> = names.iter().filter(|n| !now.iter().any(|(id, name)| name == *n && self.collections.contains(id, path))).cloned().collect();
-        if !missing.is_empty() {
-            self.put_in_named_collections(path, &missing);
+    }
+
+    /// A clip's details with its collections by id: one said by name (sent
+    /// up by an older version of the app) is the collection of that name,
+    /// here or in the cloud.
+    pub(crate) fn with_collection_ids(&self, mut d: Details) -> Details {
+        d.collections = self.collection_ids(&d.collections);
+        d
+    }
+
+    /// Collections, by id or by name, as ids: of collections here or in the
+    /// cloud now. One that isn't (deleted, or a name a collection had before
+    /// it was renamed) is left out: never made again from a name, or a
+    /// deleted collection would come back, and a renamed one twice. (A clip
+    /// stays in its collections here: those are by id, and merged in.)
+    pub(crate) fn collection_ids(&self, entries: &[String]) -> Vec<String> {
+        let cloud = self.cloud.remote_collections.as_deref().unwrap_or_default();
+        let mut out: Vec<String> = Vec::new();
+        for e in entries {
+            let here = self.collections.get(e).is_some();
+            let live = cloud.iter().any(|c| &c.id == e && !c.deleted);
+            let id = if here || live {
+                Some(e.clone())
+            } else if cloud.iter().any(|c| &c.id == e) || looks_like_id(e) {
+                None
+            } else {
+                let lower = e.to_lowercase();
+                self.collections
+                    .list()
+                    .iter()
+                    .find(|c| c.name.to_lowercase() == lower)
+                    .map(|c| c.id.clone())
+                    .or_else(|| cloud.iter().find(|c| !c.deleted && c.name.to_lowercase() == lower).map(|c| c.id.clone()))
+            };
+            if let Some(id) = id
+                && !out.contains(&id)
+            {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// The cloud's collections came in: theirs and the ones here made the
+    /// same, from what was last agreed on (renamed or deleted on one side:
+    /// on the other too; renamed on both: this computer's name). One new
+    /// there is here now (one of the same name made here takes its id); one
+    /// new here goes up.
+    pub(crate) fn sync_collections(&mut self, ctx: &egui::Context) {
+        let Some(remote) = self.cloud.remote_collections.clone() else { return };
+        let here: Vec<(String, String)> = self.collections.list().iter().map(|c| (c.id.clone(), c.name.clone())).collect();
+        let sending: HashSet<String> = self.cloud.collections_sent.keys().cloned().collect();
+        let steps = plan_collections(&remote, &here, self.cloud.index.agreed_collections(), &sending);
+        let mut changed = false;
+        for step in steps {
+            match step {
+                Step::Agree(id, name) => self.cloud.index.set_agreed_collection(&id, name.as_deref()),
+                Step::Rename(id, name) => {
+                    self.collections.rename(&id, &name);
+                    self.cloud.index.set_agreed_collection(&id, Some(&name));
+                    changed = true;
+                }
+                Step::Take { id, name, twin } => {
+                    match twin {
+                        Some(t) => {
+                            self.collections.rekey(&t, &id);
+                            self.collections.rename(&id, &name);
+                        }
+                        None => self.collections.insert(&id, &name),
+                    }
+                    self.cloud.index.set_agreed_collection(&id, Some(&name));
+                    changed = true;
+                }
+                Step::Delete(id) => {
+                    self.collections.delete(&id);
+                    self.cloud.index.set_agreed_collection(&id, None);
+                    changed = true;
+                }
+                Step::Send(id, name) => self.send_collection(ctx, &id, name),
+            }
+        }
+        if changed {
+            self.library_filter.retain(&self.clips, &self.collections, &self.links);
+        }
+    }
+
+    /// Collection `id` goes up as `name`, or (`None`) is deleted in the
+    /// cloud. One at a time for a collection.
+    fn send_collection(&mut self, ctx: &egui::Context, id: &str, name: Option<String>) {
+        if self.cloud.collections_sent.contains_key(id) {
+            return;
+        }
+        self.cloud.collections_sent.insert(id.to_owned(), name.clone());
+        let i = id.to_owned();
+        self.cloud_request(ctx, format!("collection:{id}"), move || match name {
+            Some(n) => cloud::put_collection(&i, &n),
+            None => cloud::delete_collection(&i),
+        });
+    }
+
+    /// A collection got to the cloud (or didn't): agreed on as sent. A name
+    /// another of the account's has (made on another computer meanwhile)
+    /// isn't taken: the cloud's stays. Not reachable: again at the next look.
+    pub(crate) fn collection_sent(&mut self, id: &str, result: Result<(), String>) {
+        let Some(sent) = self.cloud.collections_sent.remove(id) else { return };
+        match result {
+            Ok(()) => {
+                self.cloud.index.set_agreed_collection(id, sent.as_deref());
+                let list = self.cloud.remote_collections.get_or_insert_with(Vec::new);
+                match (&sent, list.iter_mut().find(|c| c.id == id)) {
+                    (Some(n), Some(c)) => {
+                        c.name.clone_from(n);
+                        c.deleted = false;
+                    }
+                    (Some(n), None) => list.push(RemoteCollection { id: id.to_owned(), name: n.clone(), deleted: false }),
+                    (None, Some(c)) => c.deleted = true,
+                    (None, None) => {}
+                }
+            }
+            Err(e) if sent.is_some() && e.contains("already have a collection") => {
+                let theirs = self.cloud.remote_collections.as_ref().and_then(|l| l.iter().find(|c| c.id == id && !c.deleted)).map(|c| c.name.clone());
+                if let Some(theirs) = theirs {
+                    self.collections.rename(id, &theirs);
+                    self.cloud.index.set_agreed_collection(id, Some(&theirs));
+                    self.toast_error("Couldn't rename the collection: you already have one with that name");
+                }
+                self.cloud.look_soon();
+            }
+            Err(_) => {}
         }
     }
 }
@@ -243,6 +396,68 @@ pub(crate) fn merge(base: &Details, ours: &Details, theirs: &Details) -> Details
     }
     out.collections = names;
     out
+}
+
+/// One thing to do to make the collections here and the cloud's the same.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Step {
+    /// Agreed on as it is (`None`: gone on both sides).
+    Agree(String, Option<String>),
+    /// Renamed there: here too.
+    Rename(String, String),
+    /// New there: here now (`twin`: one of the same name made here, which
+    /// takes its id).
+    Take { id: String, name: String, twin: Option<String> },
+    /// Deleted there: here too.
+    Delete(String),
+    /// Changed here: up (`None`: its delete).
+    Send(String, Option<String>),
+}
+
+/// What makes the collections here (`here`: ids and names) and the cloud's
+/// (`remote`) the same, from those last agreed on (`agreed`): what changed
+/// on one side changes on the other; renamed on both, this computer's name
+/// goes up. Ones on their way up (`sending`) wait.
+pub(crate) fn plan_collections(remote: &[RemoteCollection], here: &[(String, String)], agreed: &HashMap<String, String>, sending: &HashSet<String>) -> Vec<Step> {
+    let name_here = |id: &str| here.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone());
+    let in_cloud: HashSet<&str> = remote.iter().map(|c| c.id.as_str()).collect();
+    let mut steps = Vec::new();
+    let mut twins: HashSet<String> = HashSet::new();
+    for c in remote.iter().filter(|c| !c.deleted && !sending.contains(&c.id)) {
+        match name_here(&c.id) {
+            Some(n) if n == c.name => steps.push(Step::Agree(c.id.clone(), Some(c.name.clone()))),
+            Some(n) if agreed.get(&c.id) == Some(&n) => steps.push(Step::Rename(c.id.clone(), c.name.clone())),
+            Some(n) => steps.push(Step::Send(c.id.clone(), Some(n))),
+            None if agreed.contains_key(&c.id) => steps.push(Step::Send(c.id.clone(), None)),
+            None => {
+                let lower = c.name.to_lowercase();
+                let twin = here.iter().find(|(i, n)| n.to_lowercase() == lower && !in_cloud.contains(i.as_str()) && !twins.contains(i)).map(|(i, _)| i.clone());
+                if let Some(t) = &twin {
+                    twins.insert(t.clone());
+                }
+                steps.push(Step::Take { id: c.id.clone(), name: c.name.clone(), twin });
+            }
+        }
+    }
+    for c in remote.iter().filter(|c| c.deleted && !sending.contains(&c.id)) {
+        if name_here(&c.id).is_some() {
+            steps.push(Step::Delete(c.id.clone()));
+        } else if agreed.contains_key(&c.id) {
+            steps.push(Step::Agree(c.id.clone(), None));
+        }
+    }
+    for (id, name) in here {
+        if !in_cloud.contains(id.as_str()) && !twins.contains(id) && !sending.contains(id) {
+            steps.push(Step::Send(id.clone(), Some(name.clone())));
+        }
+    }
+    steps
+}
+
+/// Whether a collection's entry looks like an id (the app's are 32 hex
+/// digits), not a name.
+fn looks_like_id(e: &str) -> bool {
+    e.len() == 32 && e.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The same details, collections in any order.
@@ -310,6 +525,54 @@ mod tests {
         // Had it moved to the change before it was there, the merge would
         // take the change back.
         assert!(merge(&here, &here, &agreed).collections.is_empty());
+    }
+
+    fn remote(id: &str, name: &str, deleted: bool) -> RemoteCollection {
+        RemoteCollection { id: id.into(), name: name.into(), deleted }
+    }
+
+    fn here(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(i, n)| ((*i).to_owned(), (*n).to_owned())).collect()
+    }
+
+    #[test]
+    fn collections_change_on_both_sides_as_they_changed_on_one() {
+        let agreed: HashMap<String, String> = [("a", "Best"), ("b", "Funny"), ("c", "Old"), ("d", "Gone")].iter().map(|(i, n)| ((*i).into(), (*n).into())).collect();
+        let cloud = [
+            remote("a", "Best of all", false), // renamed there
+            remote("b", "Funny", false),       // renamed here
+            remote("c", "Old", false),         // deleted here
+            remote("d", "Gone", true),         // deleted there
+            remote("e", "New there", false),   // new there
+        ];
+        let mine = here(&[("a", "Best"), ("b", "Very funny"), ("d", "Gone"), ("f", "New here")]);
+        let steps = plan_collections(&cloud, &mine, &agreed, &HashSet::new());
+        assert_eq!(steps, vec![
+            Step::Rename("a".into(), "Best of all".into()),
+            Step::Send("b".into(), Some("Very funny".into())),
+            Step::Send("c".into(), None),
+            Step::Take { id: "e".into(), name: "New there".into(), twin: None },
+            Step::Delete("d".into()),
+            Step::Send("f".into(), Some("New here".into())),
+        ]);
+    }
+
+    #[test]
+    fn the_same_name_made_on_two_computers_is_one_collection() {
+        // Made here (as "best") before it was in the cloud, where another
+        // computer made "Best": it takes the cloud's id, and nothing goes up.
+        let steps = plan_collections(&[remote("c1", "Best", false)], &here(&[("local", "best")]), &HashMap::new(), &HashSet::new());
+        assert_eq!(steps, vec![Step::Take { id: "c1".into(), name: "Best".into(), twin: Some("local".into()) }]);
+        // On its way up already: it waits.
+        let sending: HashSet<String> = ["c1".to_owned()].into();
+        assert!(plan_collections(&[remote("c1", "Best", false)], &here(&[("c1", "Other")]), &HashMap::new(), &sending).is_empty());
+    }
+
+    #[test]
+    fn collections_said_by_name_or_id_are_told_apart() {
+        assert!(looks_like_id("0123456789abcdef0123456789abcdef"));
+        assert!(!looks_like_id("Best"));
+        assert!(!looks_like_id("0123456789abcdef0123456789abcdeg"));
     }
 
     #[test]

@@ -586,16 +586,16 @@ impl App {
         for path in &clips {
             self.push_details(path);
         }
+        // Gone from the cloud too, and so from every computer.
+        self.cloud.look_soon();
     }
 
     /// Rename collection `id` to `name` (checked by
-    /// [`crate::collections::check_name`]). Its clips' copies in the cloud are
-    /// in it by its new name.
+    /// [`crate::collections::check_name`]): renamed in the cloud too, and so
+    /// on every computer (its clips say it by id: they don't change).
     pub(crate) fn commit_collection_rename(&mut self, id: &str, name: &str) {
         self.collections.rename(id, name);
-        for path in &self.collection_clips(id) {
-            self.push_details(path);
-        }
+        self.cloud.look_soon();
     }
 
     pub(crate) fn rename_collection(&mut self, id: String) {
@@ -672,6 +672,8 @@ impl App {
                     Ok(name) => {
                         let paths = paths.clone();
                         let id = self.collections.create(&name);
+                        // In the cloud too, empty or not.
+                        self.cloud.look_soon();
                         if paths.is_empty() {
                             // Made to fill: show it, with how to.
                             self.library_filter = Filter::Collection(id);
