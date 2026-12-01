@@ -102,6 +102,78 @@ struct Removing {
     paths: Vec<PathBuf>,
 }
 
+/// What the thread waiting for the cloud's changes says.
+enum Watched {
+    /// Something changed: the list is fetched now.
+    Changed,
+    /// Connected, nothing changed.
+    Live,
+    /// The server can't be reached: asked again in a while.
+    Down,
+    /// The server doesn't say when things change (an older one): the list
+    /// is fetched every few minutes, as before.
+    Unsupported,
+}
+
+/// The thread waiting for word of the cloud's changes (`cloud::changes`),
+/// and whether that's coming now. Let go of, it stops.
+struct Watch {
+    rx: Receiver<Watched>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    live: bool,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Watch {
+    /// Wait for changes, on a thread of its own: each answer said here, the
+    /// window woken for it.
+    fn start(ctx: &egui::Context) -> Self {
+        use std::sync::atomic::Ordering;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stopped, ctx) = (stop.clone(), ctx.clone());
+        let _ = std::thread::Builder::new().name("cloud changes".into()).spawn(move || {
+            let mut since = None;
+            let mut pause = 2;
+            while !stopped.load(Ordering::Relaxed) {
+                let said = match cloud::changes(since) {
+                    Ok(v) => {
+                        pause = 2;
+                        let moved = since != Some(v);
+                        since = Some(v);
+                        if moved { Watched::Changed } else { Watched::Live }
+                    }
+                    Err(e) if e == cloud::NOT_THERE => Watched::Unsupported,
+                    Err(e) if e == "you're signed out" => break,
+                    Err(_) => Watched::Down,
+                };
+                let down = matches!(said, Watched::Down);
+                let unsupported = matches!(said, Watched::Unsupported);
+                if tx.send(said).is_err() || unsupported {
+                    break;
+                }
+                ctx.request_repaint();
+                // Not reachable: again in a moment, then less and less often.
+                if down {
+                    for _ in 0..pause * 10 {
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    pause = (pause * 2).min(60);
+                }
+            }
+        });
+        Self { rx, stop, live: false }
+    }
+}
+
 /// Cloud storage's side of the app.
 pub(crate) struct CloudState {
     pub index: cloud::Index,
@@ -179,6 +251,10 @@ pub(crate) struct CloudState {
     held_sent: Option<(Vec<String>, Instant)>,
     held_sending: Option<Vec<String>>,
     held_checked: Option<Instant>,
+    /// Word of the cloud's changes as they happen (none: not started, or
+    /// signed out), and whether the server doesn't give it (an older one).
+    watch: Option<Watch>,
+    unwatched: bool,
 }
 
 impl CloudState {
@@ -220,7 +296,15 @@ impl CloudState {
             held_sent: None,
             held_sending: None,
             held_checked: None,
+            watch: None,
+            unwatched: false,
         }
+    }
+
+    /// Whether word of the cloud's changes is coming as they happen: then
+    /// the list's fetched when one does, not every few minutes.
+    fn live(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.live)
     }
 
     /// The clips in the cloud now (not in Recently deleted).
@@ -288,17 +372,21 @@ impl App {
             self.cloud = CloudState::load(&self.settings.output_dir);
         }
         if !self.account.signed_in() {
-            // Signed out: the clips only in the cloud leave the library.
+            // Signed out: the clips only in the cloud leave the library, and
+            // nothing waits for the cloud's changes.
+            self.cloud.watch = None;
             if self.cloud.remote.take().is_some() {
                 self.cloud.storage = None;
                 self.refresh_clips();
             }
             return;
         }
+        self.watch_changes(ctx);
         // Back in front (from the web app, say): what changed elsewhere,
-        // now (not more than every few seconds).
+        // now (not more than every few seconds). Word of changes coming as
+        // they happen, there's nothing to ask.
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        if focused && !self.cloud.focused && cloud::due(self.cloud.focus_looked, Duration::from_secs(5)) {
+        if focused && !self.cloud.focused && !self.cloud.live() && cloud::due(self.cloud.focus_looked, Duration::from_secs(5)) {
             self.cloud.focus_looked = Some(Instant::now());
             self.cloud.look_soon();
         }
@@ -322,7 +410,8 @@ impl App {
 
     /// The list and the room, now and then (and soon after a change).
     fn look(&mut self, ctx: &egui::Context) {
-        if self.cloud.looking.is_none() && cloud::due(self.cloud.looked, cloud::LOOK_EVERY) {
+        let every = if self.cloud.live() { cloud::LOOK_EVERY_LIVE } else { cloud::LOOK_EVERY };
+        if self.cloud.looking.is_none() && cloud::due(self.cloud.looked, every) {
             let now = Instant::now();
             self.cloud.looked = Some(now);
             let (tx, rx) = std::sync::mpsc::channel();
@@ -381,6 +470,38 @@ impl App {
         }
         // Asked while this look was on its way: one more.
         if self.cloud.removing.is_some() {
+            self.cloud.look_soon();
+        }
+    }
+
+    /// Word of the cloud's changes, as they happen, once the account has
+    /// cloud storage: a change fetches the list now. Without it (the server
+    /// can't be reached, or doesn't give it), the list's fetched every few
+    /// minutes and when the window comes to the front, as before.
+    fn watch_changes(&mut self, ctx: &egui::Context) {
+        if self.cloud.watch.is_none() && !self.cloud.unwatched && self.cloud.storage.is_some() {
+            self.cloud.watch = Some(Watch::start(ctx));
+        }
+        let Some(w) = &mut self.cloud.watch else { return };
+        let mut changed = false;
+        while let Ok(said) = w.rx.try_recv() {
+            match said {
+                Watched::Changed => {
+                    w.live = true;
+                    changed = true;
+                }
+                Watched::Live => w.live = true,
+                Watched::Down => w.live = false,
+                Watched::Unsupported => {
+                    w.live = false;
+                    self.cloud.unwatched = true;
+                }
+            }
+        }
+        if self.cloud.unwatched {
+            self.cloud.watch = None;
+        }
+        if changed {
             self.cloud.look_soon();
         }
     }

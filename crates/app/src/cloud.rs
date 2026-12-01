@@ -227,6 +227,29 @@ fn call<T: serde::de::DeserializeOwned>(method: &str, path: &str, body: Option<s
     res.body_mut().read_json().map_err(|e| e.to_string())
 }
 
+/// The account's cloud change count, once it moves past `since` (the server
+/// answers as soon as it does, or after 50 s with nothing; at once with no
+/// `since`). Kept open on a thread of its own (`cloud_ui.rs`): the list is
+/// fetched when the count moves, not every few minutes.
+pub(crate) fn changes(since: Option<i64>) -> Result<i64, String> {
+    #[derive(Deserialize)]
+    struct Count {
+        version: i64,
+    }
+    let token = token()?;
+    let path = since.map_or_else(|| "/v1/cloud/changes".to_owned(), |n| format!("/v1/cloud/changes?since={n}"));
+    let mut res = agent(75).get(&format!("{}{path}", api())).header("Authorization", &format!("Bearer {token}")).call().map_err(|_| OFFLINE.to_owned())?;
+    match res.status().as_u16() {
+        401 => {
+            crate::account::lost(&token);
+            Err("you're signed out".into())
+        }
+        404 => Err(NOT_THERE.into()),
+        s if !(200..300).contains(&s) => Err(error_of(&mut res)),
+        _ => res.body_mut().read_json::<Count>().map(|c| c.version).map_err(|e| e.to_string()),
+    }
+}
+
 /// The account's room, as the server says.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub(crate) struct Storage {
@@ -1307,6 +1330,9 @@ impl Job {
 
 /// How often the cloud's list and room are looked at.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The same while the server says when anything changes (`changes`): only
+/// in case word of one was missed.
+pub(crate) const LOOK_EVERY_LIVE: Duration = Duration::from_secs(30 * 60);
 
 /// Something to look at again soon.
 pub(crate) fn due(at: Option<Instant>, every: Duration) -> bool {
