@@ -859,7 +859,7 @@ fn obs_profile_folders(ini: &str) -> Vec<PathBuf> {
 
 /// Steam's game recording folders: each account's own, or where it's been
 /// moved to (`localconfig.vdf`, GameRecording → BackgroundRecordPath).
-fn steam_folders() -> Vec<PathBuf> {
+pub(crate) fn steam_folders() -> Vec<PathBuf> {
     let Some(steam) = crate::game_events::steam_dir() else { return Vec::new() };
     let Ok(users) = std::fs::read_dir(steam.join("userdata")) else { return Vec::new() };
     let mut out = Vec::new();
@@ -873,7 +873,7 @@ fn steam_folders() -> Vec<PathBuf> {
 
 /// The first `"key" "value"` in a Steam `.vdf`/`.acf` file with this key
 /// (its backslashes unescaped).
-fn vdf_value(text: &str, key: &str) -> Option<String> {
+pub(crate) fn vdf_value(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let quoted: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
         match quoted[..] {
@@ -941,7 +941,7 @@ fn steam_stream_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Installed Steam games' names, by app id.
-fn steam_game_names() -> HashMap<String, String> {
+pub(crate) fn steam_game_names() -> HashMap<String, String> {
     let mut names = HashMap::new();
     for lib in crate::game_events::steam_libraries() {
         let Ok(entries) = std::fs::read_dir(lib.join("steamapps")) else { continue };

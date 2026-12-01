@@ -68,6 +68,7 @@ mod proxy;
 mod screenshot;
 mod service;
 mod sessions;
+mod steam_recording;
 mod settings;
 mod settings_ui;
 #[cfg(target_os = "macos")]
@@ -803,6 +804,10 @@ struct App {
     games: games::Tracker,
     /// Record whole sessions: when a game on the list opens and closes.
     sessions: sessions::Sessions,
+    /// Pause while Steam records: whether Steam is recording a game, and
+    /// clipping stopped for it.
+    steam: steam_recording::Watcher,
+    steam_pause: steam_recording::Pause,
     /// The game Discord shows, and since when, as its "elapsed" timer counts.
     presence_since: Option<(String, SystemTime)>,
 }
@@ -1023,6 +1028,8 @@ impl App {
             clipped_game: None,
             games,
             sessions: Default::default(),
+            steam: steam_recording::Watcher::new(),
+            steam_pause: Default::default(),
             presence_since: None,
         };
         // A new install starts with the computer from its first launch (see
@@ -1146,7 +1153,7 @@ impl App {
         // Never miss a moment: arm the buffer on launch (unless it can't work
         // yet, or the permissions screen is up: it starts when that closes).
         if app.settings.auto_start_buffer && !open_sources && !open_review && !app.setup_open && app.permission != capture::Permission::Denied {
-            app.start_replay_buffer();
+            app.start_clipping_at_launch();
         }
         if demo::on() && demo::clipping_from_start() {
             app.start_replay_buffer();
@@ -2032,6 +2039,7 @@ impl App {
         self.voice.listen(mic.as_deref());
         self.pump_capture_events();
         self.follow_sessions();
+        self.follow_steam();
         let capturing = games::Capturing { buffer: self.rec_state.clipping.then_some(self.settings.replay_seconds), record: self.rec_state.recording };
         self.games.set(capturing, &self.listed_apps());
         self.games.events.set_options(self.settings.game_details.then(|| self.settings.game_titles.clone()));
@@ -3153,6 +3161,48 @@ impl App {
             sessions::Do::Record => self.start_recording(),
             sessions::Do::Stop => self.stop_recording(),
             sessions::Do::Nothing => {}
+        }
+    }
+
+    /// Pause while Steam records is on, and can work: never in a test
+    /// instance or a demo.
+    fn steam_pause_on(&self) -> bool {
+        self.settings.pause_for_steam && self.persist_settings && self.demo.is_none()
+    }
+
+    /// Start clipping as "Start clipping when HasteClip opens" does: now,
+    /// unless Steam is recording a game and Pause while Steam records is
+    /// on, then once Steam is done.
+    pub(crate) fn start_clipping_at_launch(&mut self) {
+        if self.steam_pause_on() {
+            self.steam.watch(true);
+            self.steam.look();
+            if self.steam.recording().is_some() {
+                self.steam_pause.wait();
+                logfile::tell("Clipping waits for Steam's recording to end");
+                return;
+            }
+        }
+        self.start_replay_buffer();
+    }
+
+    /// Pause while Steam records (see `steam_recording.rs`): clipping stops
+    /// while Steam records a game, and starts again after, if it ran.
+    /// Recording and streaming go on.
+    fn follow_steam(&mut self) {
+        let on = self.steam_pause_on();
+        self.steam.watch(on);
+        let steam = on && self.steam.recording().is_some();
+        match self.steam_pause.step(on, steam, self.rec_state.clipping, self.saving == 0) {
+            steam_recording::Do::Pause => {
+                logfile::tell("Clipping paused: Steam is recording");
+                self.stop_clipping();
+            }
+            steam_recording::Do::Resume => {
+                logfile::tell(if on { "Clipping starts again: Steam's recording ended" } else { "Clipping starts again: Pause while Steam records was turned off" });
+                self.start_replay_buffer();
+            }
+            steam_recording::Do::Nothing => {}
         }
     }
 

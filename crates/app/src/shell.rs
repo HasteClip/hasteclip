@@ -438,8 +438,12 @@ impl App {
         }
         let title_font = theme::font(13.0, W::Semibold);
         let sub_font = theme::font(13.0, W::Medium);
+        // Clipping stopped while Steam records (Pause while Steam records).
+        let paused = parts.is_empty() && self.steam_pause.paused();
         let words: Vec<(Color32, std::sync::Arc<egui::Galley>, Option<std::sync::Arc<egui::Galley>>)> = if parts.is_empty() {
-            vec![(Color32::TRANSPARENT, ui.painter().layout_no_wrap("Not clipping".into(), title_font.clone(), p.text), None)]
+            let (title, sub) = if paused { ("Paused", Some("Steam is recording")) } else { ("Not clipping", None) };
+            let sub = sub.map(|s| ui.painter().layout_no_wrap(s.into(), sub_font.clone(), p.text3));
+            vec![(Color32::TRANSPARENT, ui.painter().layout_no_wrap(title.into(), title_font.clone(), p.text), sub)]
         } else {
             parts
                 .iter()
@@ -481,9 +485,11 @@ impl App {
         } else if state.streaming {
             Btn::new(Kind::Live, "End stream").with_icon(egui_phosphor::fill::STOP).filled().tip("Stop streaming, everywhere it's going")
         } else {
-            Btn::new(Kind::Primary, "Start clipping")
-                .keys(self.shortcut_keys(A::ToggleBuffer))
-                .tip(format!("Keep the last {} ready to save", crate::settings_ui::length_words(self.settings.replay_seconds)))
+            Btn::new(Kind::Primary, "Start clipping").keys(self.shortcut_keys(A::ToggleBuffer)).tip(if paused {
+                "Steam is recording. Clip anyway: it stays on until Steam's next recording".to_owned()
+            } else {
+                format!("Keep the last {} ready to save", crate::settings_ui::length_words(self.settings.replay_seconds))
+            })
         }
         .id("recorder_action");
         let btn = if compact { btn.keys(None) } else { btn };
@@ -541,7 +547,13 @@ impl App {
             ui_kit::chevron(&painter, Pos2::new(r.right() - 14.0, r.center().y), 3.5, turn, p.text3);
             let said = || {
                 let all: Vec<String> = parts.iter().map(|(_, _, t, s)| s.as_ref().map_or_else(|| (*t).to_owned(), |s| format!("{t}  {s}"))).collect();
-                if all.is_empty() { "Not clipping".to_owned() } else { all.join(" · ") }
+                if !all.is_empty() {
+                    all.join(" · ")
+                } else if paused {
+                    "Paused: Steam is recording".to_owned()
+                } else {
+                    "Not clipping".to_owned()
+                }
             };
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if compact { said() } else { "More options".to_owned() });
             egui::Popup::menu(&resp)
