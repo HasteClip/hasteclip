@@ -3071,7 +3071,7 @@ mod length_tests {
     use super::*;
 
     fn info() -> media::ClipInfo {
-        media::ClipInfo { duration: 60.0, fps: 60.0, width: 1920, height: 1080, video_kbps: None, audio: Vec::new(), id: None, bt601: false }
+        media::ClipInfo { duration: 60.0, fps: 60.0, width: 1920, height: 1080, codec: media::VideoCodec::H264, video_kbps: None, audio: Vec::new(), id: None, bt601: false }
     }
 
     #[test]

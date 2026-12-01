@@ -49,11 +49,12 @@ int hcav_load(const char *dir, char *err, int errlen) {
     snprintf(err, errlen, "built without libavcodec's headers");
     return -1;
 }
-void *hcav_open(const uint8_t *avcc, int avcc_len, int threads, int kind, void *hw, char *err, int errlen) {
-    (void)avcc; (void)avcc_len; (void)threads; (void)kind; (void)hw;
+void *hcav_open(int codec_id, const uint8_t *avcc, int avcc_len, int threads, int kind, void *hw, char *err, int errlen) {
+    (void)codec_id; (void)avcc; (void)avcc_len; (void)threads; (void)kind; (void)hw;
     snprintf(err, errlen, "built without libavcodec's headers");
     return NULL;
 }
+int hcav_has_av1(void) { return 0; }
 void *hcav_vaapi_open(const char *node, char *err, int errlen) {
     (void)node;
     snprintf(err, errlen, "built without libavcodec's headers");
@@ -93,6 +94,7 @@ void hcav_error_text(int code, char *out, int len) { (void)code; snprintf(out, l
 static struct {
     int loaded;
     const AVCodec *(*find_decoder)(enum AVCodecID);
+    const AVCodec *(*find_decoder_by_name)(const char *);
     AVCodecContext *(*alloc_context3)(const AVCodec *);
     int (*open2)(AVCodecContext *, const AVCodec *, AVDictionary **);
     void (*free_context)(AVCodecContext **);
@@ -159,6 +161,7 @@ int hcav_load(const char *dir, char *err, int errlen) {
         }                                                                      \
     } while (0)
     SYM(codec, find_decoder, "avcodec_find_decoder");
+    *(void **)&av.find_decoder_by_name = dlsym(codec, "avcodec_find_decoder_by_name");
     SYM(codec, alloc_context3, "avcodec_alloc_context3");
     SYM(codec, open2, "avcodec_open2");
     SYM(codec, free_context, "avcodec_free_context");
@@ -272,18 +275,57 @@ void hcav_vaapi_vendor(void *device, char *out, int len) {
     if (va) dlclose(va);
 }
 
-// An H.264 decoder for a stream described by `avcc` (the MP4's avcC box),
-// on `threads` threads (0: as many as it likes); on the card instead where
-// libavcodec can: `kind` HCAV_CUDA with `hw` a CUDA context (`cuda.c`),
+// An AV1 decoder that works without the card: dav1d, else libaom's.
+// libavcodec's own "av1" decoder only decodes on a card (through its
+// hwaccel): on the CPU, or on a card without AV1, it opens and then fails
+// every frame. NULL where there's neither.
+static const AVCodec *av1_on_cpu(void) {
+    if (!av.find_decoder_by_name) {
+        return NULL;
+    }
+    const AVCodec *codec = av.find_decoder_by_name("libdav1d");
+    return codec ? codec : av.find_decoder_by_name("libaom-av1");
+}
+
+// Whether AV1 decodes here whatever the card ([`av1_on_cpu`]).
+int hcav_has_av1(void) {
+    return av.loaded && av1_on_cpu() != NULL;
+}
+
+// A video decoder (`codec_id`: 0 = H.264, 1 = AV1) for a stream described by
+// `avcc` (the MP4's avcC or av1C box), on `threads` threads (0: auto); on the
+// card instead where libavcodec can: `kind` HCAV_CUDA with `hw` a CUDA context,
 // HCAV_VAAPI with `hw` a device from `hcav_vaapi_open`.
-void *hcav_open(const uint8_t *avcc, int avcc_len, int threads, int kind, void *hw, char *err, int errlen) {
+void *hcav_open(int codec_id, const uint8_t *avcc, int avcc_len, int threads, int kind, void *hw, char *err, int errlen) {
     if (!av.loaded) {
         snprintf(err, errlen, "libavcodec isn't loaded");
         return NULL;
     }
-    const AVCodec *codec = av.find_decoder(AV_CODEC_ID_H264);
+    const char *codec_name = (codec_id == 1) ? "AV1" : "H.264";
+    const AVCodec *codec = NULL;
+    if (codec_id == 1) {
+        if (kind == HCAV_CPU) {
+            codec = av1_on_cpu();
+            if (!codec) {
+                snprintf(err, errlen, "libavcodec has no AV1 decoder that works without the card (dav1d or libaom)");
+                return NULL;
+            }
+        } else {
+            // The card's, through libavcodec's own decoder (dav1d and libaom
+            // have no hardware configs). Whether the card decodes AV1 at all
+            // is the caller's to know (`Card::decodes_av1`).
+            if (av.find_decoder_by_name) {
+                codec = av.find_decoder_by_name("av1");
+            }
+            if (!codec) {
+                codec = av.find_decoder(AV_CODEC_ID_AV1);
+            }
+        }
+    } else {
+        codec = av.find_decoder(AV_CODEC_ID_H264);
+    }
     if (!codec) {
-        snprintf(err, errlen, "libavcodec has no H.264 decoder");
+        snprintf(err, errlen, "libavcodec has no %s decoder", codec_name);
         return NULL;
     }
     Dec *d = av.mallocz(sizeof(Dec));
@@ -301,14 +343,16 @@ void *hcav_open(const uint8_t *avcc, int avcc_len, int threads, int kind, void *
         hcav_close(d);
         return NULL;
     }
-    d->ctx->extradata = av.mallocz((size_t)avcc_len + AV_INPUT_BUFFER_PADDING_SIZE);
-    if (!d->ctx->extradata) {
-        snprintf(err, errlen, "out of memory");
-        hcav_close(d);
-        return NULL;
+    if (avcc_len > 0) {
+        d->ctx->extradata = av.mallocz((size_t)avcc_len + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!d->ctx->extradata) {
+            snprintf(err, errlen, "out of memory");
+            hcav_close(d);
+            return NULL;
+        }
+        memcpy(d->ctx->extradata, avcc, (size_t)avcc_len);
+        d->ctx->extradata_size = avcc_len;
     }
-    memcpy(d->ctx->extradata, avcc, (size_t)avcc_len);
-    d->ctx->extradata_size = avcc_len;
     d->ctx->thread_count = threads;
     d->ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     if (kind != HCAV_CPU && (!av.hw || (kind == HCAV_VAAPI && !av.vaapi))) {
@@ -348,7 +392,7 @@ void *hcav_open(const uint8_t *avcc, int avcc_len, int threads, int kind, void *
     if (r < 0) {
         char text[128];
         hcav_error_text(r, text, sizeof text);
-        snprintf(err, errlen, "the H.264 decoder didn't open: %s", text);
+        snprintf(err, errlen, "the %s decoder didn't open: %s", codec_name, text);
         hcav_close(d);
         return NULL;
     }

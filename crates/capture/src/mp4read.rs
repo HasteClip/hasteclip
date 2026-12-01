@@ -23,6 +23,28 @@ pub struct Sample {
     pub key: bool,
 }
 
+/// Codec-specific metadata extracted from an MP4 `stsd` video sample entry.
+#[derive(Debug, Clone)]
+pub(crate) enum TrackCodec {
+    H264 {
+        /// Bytes in each NAL unit's length prefix.
+        #[cfg_attr(not(windows), allow(dead_code))]
+        nal_length: usize,
+        #[cfg_attr(not(windows), allow(dead_code))]
+        sps: Vec<Vec<u8>>,
+        #[cfg_attr(not(windows), allow(dead_code))]
+        pps: Vec<Vec<u8>>,
+        /// The `avcC` box's body as stored: what a decoder setup takes whole.
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        avcc: Vec<u8>,
+    },
+    Av1 {
+        /// The `av1C` box's body as stored (4-byte header + configOBUs).
+        #[cfg_attr(not(any(windows, target_os = "macos", target_os = "linux")), allow(dead_code))]
+        av1c: Vec<u8>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct Index {
     pub width: u32,
@@ -30,18 +52,9 @@ pub struct Index {
     pub timescale: u32,
     /// In decode order.
     pub samples: Vec<Sample>,
-    /// Bytes in each NAL unit's length prefix.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub nal_length: usize,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub sps: Vec<Vec<u8>>,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub pps: Vec<Vec<u8>>,
-    /// The `avcC` box's body as stored: what a decoder setup takes whole.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub avcc: Vec<u8>,
+    pub(crate) codec: TrackCodec,
     /// The colour matrix the file states (ISO 23091-2 numbers: 1 BT.709,
-    /// 5/6 BT.601), if it does: in its `colr` box, else in its SPS.
+    /// 5/6 BT.601), if it does: in its `colr` box, else in its SPS / sequence header.
     pub matrix: Option<u16>,
 }
 
@@ -73,34 +86,47 @@ fn parse_video(mdia: &[u8]) -> Result<Index> {
     let timescale = if mdhd[0] == 1 { be32(&mdhd[20..]) } else { be32(&mdhd[12..]) };
     let stbl = child(mdia, b"minf").and_then(|m| child(m, b"stbl")).context("no stbl")?;
 
-    // Sample description: avc1 with its avcC.
+    // Sample description: avc1/avc3 with avcC, or av01 with av1C.
     let stsd = child(stbl, b"stsd").context("no stsd")?;
     let entry = stsd.get(8..).context("short stsd")?;
     let (kind, body) = boxes(entry).next().context("empty stsd")?;
-    ensure!(kind == *b"avc1" || kind == *b"avc3", "not H.264 ({})", String::from_utf8_lossy(&kind));
     ensure!(body.len() >= 78, "short sample entry");
     let (width, height) = (be16(&body[24..]) as u32, be16(&body[26..]) as u32);
-    let avcc = child(&body[78..], b"avcC").context("no avcC")?;
-    let colr = child(&body[78..], b"colr").filter(|c| c.get(..4) == Some(b"nclx") && c.len() >= 10).map(|c| be16(&c[8..]));
-    ensure!(avcc.len() >= 7, "short avcC");
-    let nal_length = (avcc[4] & 3) as usize + 1;
-    let mut at = 6;
-    let list = |at: &mut usize, count: usize| -> Result<Vec<Vec<u8>>> {
-        let mut out = Vec::new();
-        for _ in 0..count {
-            let n = be16(avcc.get(*at..).context("short avcC")?) as usize;
-            out.push(avcc.get(*at + 2..*at + 2 + n).context("short avcC")?.to_vec());
-            *at += 2 + n;
-        }
-        Ok(out)
+    let colr = child(&body[78..], b"colr")
+        .filter(|c| c.get(..4) == Some(b"nclx") && c.len() >= 10)
+        .map(|c| be16(&c[8..]))
+        .filter(|&m| m != 2);
+
+    let (codec, matrix) = if kind == *b"avc1" || kind == *b"avc3" {
+        let avcc = child(&body[78..], b"avcC").context("no avcC")?;
+        ensure!(avcc.len() >= 7, "short avcC");
+        let nal_length = (avcc[4] & 3) as usize + 1;
+        let mut at = 6;
+        let list = |at: &mut usize, count: usize| -> Result<Vec<Vec<u8>>> {
+            let mut out = Vec::new();
+            for _ in 0..count {
+                let n = be16(avcc.get(*at..).context("short avcC")?) as usize;
+                out.push(avcc.get(*at + 2..*at + 2 + n).context("short avcC")?.to_vec());
+                *at += 2 + n;
+            }
+            Ok(out)
+        };
+        let sps = list(&mut at, (avcc[5] & 31) as usize)?;
+        let n_pps = *avcc.get(at).context("short avcC")? as usize;
+        at += 1;
+        let pps = list(&mut at, n_pps)?;
+        // As players read it: the `colr` box's, else the stream's own (x264
+        // and ffmpeg write it only there).
+        let matrix = colr.or_else(|| sps.first().and_then(|s| crate::h264::sps_matrix(s)).map(u16::from));
+        (TrackCodec::H264 { nal_length, sps, pps, avcc: avcc.to_vec() }, matrix)
+    } else if kind == *b"av01" {
+        let av1c = child(&body[78..], b"av1C").context("no av1C")?;
+        ensure!(av1c.len() >= 4, "short av1C");
+        let matrix = colr.or_else(|| crate::av1::av1c_matrix(av1c).map(u16::from));
+        (TrackCodec::Av1 { av1c: av1c.to_vec() }, matrix)
+    } else {
+        bail!("unsupported video track ({})", String::from_utf8_lossy(&kind));
     };
-    let sps = list(&mut at, (avcc[5] & 31) as usize)?;
-    let n_pps = *avcc.get(at).context("short avcC")? as usize;
-    at += 1;
-    let pps = list(&mut at, n_pps)?;
-    // As players read it: the `colr` box's, else the stream's own (x264
-    // and ffmpeg write it only there).
-    let matrix = colr.or_else(|| sps.first().and_then(|s| crate::h264::sps_matrix(s)).map(u16::from));
 
     // Sizes.
     let stsz = child(stbl, b"stsz").context("no stsz")?;
@@ -166,7 +192,7 @@ fn parse_video(mdia: &[u8]) -> Result<Index> {
             key: keys.as_ref().is_none_or(|k| k.binary_search(&(i as u32 + 1)).is_ok()),
         })
         .collect();
-    Ok(Index { width, height, timescale, samples, nal_length, sps, pps, avcc: avcc.to_vec(), matrix })
+    Ok(Index { width, height, timescale, samples, codec, matrix })
 }
 
 /// A top-level box's body, read into memory.
@@ -234,4 +260,24 @@ fn be32(b: &[u8]) -> u32 {
 
 fn be64(b: &[u8]) -> u64 {
     u64::from_be_bytes(b[..8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The clip the Linux decoder checks a card's AV1 with
+    /// (`linux/check_av1.mp4`, made by ffmpeg with SVT-AV1) reads as that
+    /// check takes it: AV1, 640×360, 12 frames, keyframes at 0 and 6.
+    #[test]
+    fn the_av1_check_clip_reads() {
+        let path = std::env::temp_dir().join(format!("hc-check-av1-{}.mp4", std::process::id()));
+        std::fs::write(&path, include_bytes!("linux/check_av1.mp4")).unwrap();
+        let index = Index::read(&path);
+        let _ = std::fs::remove_file(&path);
+        let index = index.unwrap();
+        assert!(matches!(index.codec, TrackCodec::Av1 { .. }));
+        assert_eq!((index.width, index.height, index.samples.len()), (640, 360, 12));
+        assert_eq!(index.keyframes(), [0, 6]);
+    }
 }

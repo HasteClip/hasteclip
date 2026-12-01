@@ -34,8 +34,10 @@ pub(crate) struct Track {
     /// A video track's size (as coded, from its sample entry).
     pub width: u32,
     pub height: u32,
+    /// Video track's codec (`H264`, `Av1`, or `Other`).
+    pub codec: crate::VideoCodec,
     /// A video track's colour matrix (H.273: 1 BT.709, 5/6 BT.601), from its
-    /// `colr` box or else its H.264 stream's SPS.
+    /// `colr` box or else its H.264 SPS / AV1 sequence header.
     pub matrix: Option<u8>,
     /// Whether it's to be shown turned or flipped (its `tkhd` matrix isn't
     /// the identity's: a phone's video held upright, say).
@@ -139,7 +141,7 @@ fn track(trak: &[u8], movie_timescale: u32) -> Result<Track> {
     let media = if timescale > 0 { duration as f64 / timescale as f64 } else { 0.0 };
     let end = start + shown.map_or(media, |s| media.min(s));
 
-    let (mut width, mut height, mut matrix) = (0, 0, None);
+    let (mut width, mut height, mut codec, mut matrix) = (0, 0, crate::VideoCodec::Other, None);
     if kind == Kind::Video
         && let Some(stsd) = child(stbl, b"stsd")
         && let Some(entry) = stsd.get(8..)
@@ -149,10 +151,20 @@ fn track(trak: &[u8], movie_timescale: u32) -> Result<Track> {
         let (size, kind) = (be32(Some(entry)).unwrap_or(0) as usize, &entry[4..8]);
         width = be16(&entry[32..]) as u32;
         height = be16(&entry[34..]) as u32;
+        codec = match kind {
+            b"avc1" | b"avc3" => crate::VideoCodec::H264,
+            b"av01" => crate::VideoCodec::Av1,
+            _ => crate::VideoCodec::Other,
+        };
         let boxes = entry.get(86..size.min(entry.len())).unwrap_or_default();
-        matrix = child(boxes, b"colr").filter(|c| c.get(..4) == Some(b"nclx") && c.len() >= 10).map(|c| be16(&c[8..]) as u8);
+        matrix = child(boxes, b"colr")
+            .filter(|c| c.get(..4) == Some(b"nclx") && c.len() >= 10)
+            .map(|c| be16(&c[8..]) as u8)
+            .filter(|&m| m != 2);
         if matrix.is_none() && (kind == b"avc1" || kind == b"avc3") {
             matrix = child(boxes, b"avcC").and_then(avcc_matrix);
+        } else if matrix.is_none() && kind == b"av01" {
+            matrix = child(boxes, b"av1C").and_then(capture::av1::av1c_matrix);
         }
     }
     // tkhd: the matrix after the times, track number and duration (wider in
@@ -166,7 +178,7 @@ fn track(trak: &[u8], movie_timescale: u32) -> Result<Track> {
             _ => false,
         }
     });
-    Ok(Track { kind, name, samples: count, bytes, seconds, start, end, width, height, matrix, turned })
+    Ok(Track { kind, name, samples: count, bytes, seconds, start, end, width, height, codec, matrix, turned })
 }
 
 /// The file comment: `udta/meta/ilst/©cmt` (MP4) or `udta/©cmt` (QuickTime).
@@ -281,4 +293,82 @@ fn times(header: &[u8]) -> Option<(u32, u64)> {
 /// MOV's that says so; anything else, not known to be).
 pub(crate) fn turned(path: &Path) -> bool {
     read(path).is_ok_and(|m| m.tracks.iter().any(|t| t.kind == Kind::Video && t.turned))
+}
+
+#[cfg(test)]
+mod tests {
+    fn mkbox(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn fullbox(kind: &[u8; 4], ver: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + body.len());
+        out.push(ver);
+        out.extend_from_slice(&flags.to_be_bytes()[1..4]);
+        out.extend_from_slice(body);
+        mkbox(kind, &out)
+    }
+
+    #[test]
+    fn fast_probe_reads_av1_codec_and_matrix_without_ffprobe() {
+        // Build a minimal MP4 with av01 + av1C (1920x1080, 60 fps, BT.601 in sequence header, no colr box).
+        let seq_obu = [0x0A, 0x0C, 0x00, 0x00, 0x00, 0x42, 0xAB, 0xBF, 0xC3, 0x77, 0x6B, 0x04, 0x04, 0x04];
+        let av1c = capture::av1::pack_sample(&seq_obu).config.unwrap();
+        let mut av01 = vec![0u8; 6];
+        av01.extend_from_slice(&1u16.to_be_bytes());
+        av01.extend_from_slice(&[0u8; 16]);
+        av01.extend_from_slice(&1920u16.to_be_bytes());
+        av01.extend_from_slice(&1080u16.to_be_bytes());
+        av01.extend_from_slice(&[0u8; 50]);
+        av01.extend_from_slice(&mkbox(b"av1C", av1c.record()));
+
+        let mut stsd = Vec::new();
+        stsd.extend_from_slice(&1u32.to_be_bytes());
+        stsd.extend_from_slice(&mkbox(b"av01", &av01));
+        let mut stts = Vec::new();
+        stts.extend_from_slice(&1u32.to_be_bytes());
+        stts.extend_from_slice(&60u32.to_be_bytes());
+        stts.extend_from_slice(&1000u32.to_be_bytes());
+        let mut stsz = Vec::new();
+        stsz.extend_from_slice(&1000u32.to_be_bytes());
+        stsz.extend_from_slice(&60u32.to_be_bytes());
+
+        let mut stbl = fullbox(b"stsd", 0, 0, &stsd);
+        stbl.extend_from_slice(&fullbox(b"stts", 0, 0, &stts));
+        stbl.extend_from_slice(&fullbox(b"stsz", 0, 0, &stsz));
+
+        let mut minf = fullbox(b"vmhd", 0, 1, &[0u8; 8]);
+        minf.extend_from_slice(&mkbox(b"stbl", &stbl));
+
+        let mut mdhd = vec![0u8; 16];
+        mdhd[8..12].copy_from_slice(&60_000u32.to_be_bytes());
+        mdhd[12..16].copy_from_slice(&60_000u32.to_be_bytes());
+        let mut hdlr = vec![0u8; 24];
+        hdlr[4..8].copy_from_slice(b"vide");
+        let mut mdia_body = fullbox(b"mdhd", 0, 0, &mdhd);
+        mdia_body.extend_from_slice(&fullbox(b"hdlr", 0, 0, &hdlr));
+        mdia_body.extend_from_slice(&mkbox(b"minf", &minf));
+
+        let trak = mkbox(b"trak", &mkbox(b"mdia", &mdia_body));
+        let mut mvhd = vec![0u8; 96];
+        mvhd[8..12].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        let mut moov_body = fullbox(b"mvhd", 0, 0, &mvhd);
+        moov_body.extend_from_slice(&trak);
+        let mut file_bytes = mkbox(b"ftyp", b"isom\0\0\x02\0isomav01mp41");
+        file_bytes.extend_from_slice(&mkbox(b"moov", &moov_body));
+
+        let path = std::env::temp_dir().join(format!("hc-media-av1-probe-{}.mp4", std::process::id()));
+        std::fs::write(&path, &file_bytes).unwrap();
+        let info = crate::probe_mp4(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(info.codec, crate::VideoCodec::Av1);
+        assert_eq!((info.width, info.height), (1920, 1080));
+        assert!((info.fps - 60.0).abs() < 0.01);
+        assert!(!info.bt601);
+    }
 }

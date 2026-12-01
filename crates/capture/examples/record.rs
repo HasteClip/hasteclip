@@ -71,7 +71,14 @@ default: {:?}", d.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), d.default_
         blend_shape: if env("SOFT").is_some_and(|v| v == "1") { capture::BlendShape::Soft } else { capture::BlendShape::Even },
         video_bitrate_kbps: 12000,
         size,
-        use_hardware: env("SOFTWARE").is_none(),
+        codec: if env("CODEC").as_deref() == Some("av1") { capture::VideoCodec::Av1 } else { capture::VideoCodec::H264 },
+        encoder: match env("ENCODER").as_deref() {
+            Some("hw") => capture::EncoderMode::HardwareOnly,
+            Some("sw") => capture::EncoderMode::Software,
+            Some("auto") => capture::EncoderMode::Auto,
+            _ if env("SOFTWARE").is_some() => capture::EncoderMode::Software,
+            _ => capture::EncoderMode::Auto,
+        },
         replay_seconds: 5,
         video: {
             // HOOK=0: never the game capture hook. ALLOW=<exe>[,…]: games
@@ -134,7 +141,7 @@ default: {:?}", d.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), d.default_
     // The webcam over the screen, or under it (SCREEN_FRONT=1).
     settings.layers = capture::layers::with_webcam(settings.webcam.as_ref(), settings.screen.lock().unwrap().in_front);
     rec.start(mode, &settings)?;
-    let secs: u64 = std::env::var("SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+    let secs: u64 = env("DURATION").or_else(|| env("SECS")).and_then(|s| s.parse().ok()).unwrap_or(4);
     for tick in 0..secs * 2 {
         // SWITCH_MIC=<device>: the first source (a mic) switches to it halfway.
         if tick == secs

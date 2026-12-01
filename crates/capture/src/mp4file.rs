@@ -7,18 +7,18 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 
 use crate::mixer::RATE;
-use crate::mp4mux::{AvcConfig, Data, Muxer, Spec};
+use crate::mp4mux::{Data, Muxer, Spec, VideoConfig};
 use crate::writer::Media;
 
-/// An encoded H.264 frame (AVCC), shared between the replay ring and the clips
-/// being saved from it.
+/// An encoded video frame (AVCC for H.264, normalized OBUs for AV1), shared
+/// between the replay ring and the clips being saved from it.
 #[derive(Clone)]
 pub(crate) struct VideoFrame(pub Arc<EncodedFrame>);
 
 pub(crate) struct EncodedFrame {
     pub data: Data,
-    /// Parameter sets; every keyframe carries them.
-    pub config: Option<AvcConfig>,
+    /// Parameter sets (`avcC`) or sequence header (`av1C`); keyframes carry them.
+    pub config: Option<VideoConfig>,
 }
 
 /// What the writer needs to create its outputs.
@@ -57,7 +57,7 @@ impl FileWriter {
                     if !key {
                         return Ok(());
                     }
-                    let config = frame.0.config.clone().context("the encoder gave no H.264 parameter sets")?;
+                    let config = frame.0.config.clone().context("the encoder gave no video configuration")?;
                     self.mux = Some(Muxer::create(&self.path, &self.spec, config, self.live)?);
                 }
                 self.mux.as_mut().unwrap().video(frame.0.data.clone(), pts - self.start, *key)

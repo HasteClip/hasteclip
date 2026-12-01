@@ -24,6 +24,49 @@ impl Encoder {
     }
 }
 
+impl From<Encoder> for capture::EncoderMode {
+    fn from(e: Encoder) -> Self {
+        match e {
+            Encoder::Auto => capture::EncoderMode::Auto,
+            // As before AV1: the graphics card's encoder, and the CPU's if
+            // none works (a card still busy, a driver missing), rather than
+            // no recording at all.
+            Encoder::Hardware => capture::EncoderMode::Auto,
+            Encoder::Software => capture::EncoderMode::Software,
+        }
+    }
+}
+
+/// Which video codec recordings and replay clips use. Live streaming always uses H.264.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VideoCodec {
+    /// Plays everywhere. The default.
+    #[default]
+    #[serde(alias = "h264")]
+    H264,
+    /// Smaller files at the same visual quality; newer hardware/players.
+    #[serde(alias = "av1")]
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Av1 => "AV1 (smaller, newer)",
+        }
+    }
+}
+
+impl From<VideoCodec> for capture::VideoCodec {
+    fn from(c: VideoCodec) -> Self {
+        match c {
+            VideoCodec::H264 => capture::VideoCodec::H264,
+            VideoCodec::Av1 => capture::VideoCodec::Av1,
+        }
+    }
+}
+
 /// A place to stream to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum StreamService {
@@ -1596,6 +1639,8 @@ pub struct RecordSettings {
     pub voice_samples: bool,
 
     // --- Advanced (collapsible; sane defaults) ---
+    #[serde(alias = "video_codec")]
+    pub codec: VideoCodec,
     pub encoder: Encoder,
     pub container: Container,
     pub rate_control: RateControl,
@@ -1717,6 +1762,7 @@ impl Default for RecordSettings {
             stream: StreamCfg::default(),
             voice_clip: false,
             voice_samples: false,
+            codec: VideoCodec::H264,
             encoder: Encoder::Auto,
             container: Container::Mp4,
             rate_control: RateControl::Cbr,
@@ -4496,5 +4542,11 @@ mod scene_tests {
         let output = SourceKind::Output { device: "Speakers (Realtek(R) Audio)".into() };
         assert_eq!(serde_json::to_string(&output).unwrap(), r#"{"type":"output","device":"Speakers (Realtek(R) Audio)"}"#);
         assert_eq!(serde_json::from_str::<SourceKind>(&serde_json::to_string(&output).unwrap()).unwrap(), output);
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_to_h264() {
+        let s = RecordSettings::from_json(br#"{"fps":60,"video_bitrate_mbps":20}"#).expect("legacy json loads");
+        assert_eq!(s.codec, VideoCodec::H264);
     }
 }

@@ -114,7 +114,7 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::Color32;
 use handoff::Handoff;
 use service::{CaptureService, Evt};
-use settings::{Encoder, RecordSettings, SourceKind};
+use settings::{RecordSettings, SourceKind, VideoCodec};
 
 /// `HASTECLIP_DEBUG_GPU=1`: print the renderer's (wgpu's) warnings and
 /// errors, which are otherwise silent: a failed draw just leaves the window blank.
@@ -910,6 +910,14 @@ impl App {
                         ctx.request_repaint();
                     }
                     let _ = p.set(found);
+                    // What makes and plays AV1 here, for Settings, Export,
+                    // Free up space and the player, which only read it:
+                    // trial encodes and decoders opened, so a moment, and
+                    // never on the window's thread.
+                    capture::av1_support();
+                    media::check_av1();
+                    capture::av1_decode_available();
+                    ctx.request_repaint();
                 });
                 problem
             },
@@ -1188,15 +1196,18 @@ impl App {
 
     /// Translate the UI's `RecordSettings` into the backend's `EncodeSettings`.
     fn encode_settings(&self) -> capture::EncodeSettings {
+        let codec = self.recording_codec();
+        let container_ext = if codec == VideoCodec::Av1 { "mp4" } else { self.settings.container.ext() };
         capture::EncodeSettings {
             output_dir: self.settings.output_dir.clone(),
-            container_ext: self.settings.container.ext().to_owned(),
+            container_ext: container_ext.to_owned(),
             fps: self.settings.fps,
             blend_samples: self.settings.blend_samples(),
             blend_shape: self.settings.blend_shape.into(),
-            video_bitrate_kbps: self.settings.video_bitrate_mbps * 1000,
+            video_bitrate_kbps: self.recording_mbps() * 1000,
             size: self.settings.video_size(),
-            use_hardware: self.settings.encoder != Encoder::Software,
+            codec: codec.into(),
+            encoder: self.settings.encoder.into(),
             replay_seconds: self.settings.replay_seconds,
             video: self.video_source(),
             away_screen: Some(self.away_screen.clone()),
@@ -2746,7 +2757,13 @@ impl App {
     /// that name instead of updating this clip's edit. `then`: once it's
     /// saved, free up the space the original takes this way.
     fn start_render(&mut self, target: store::EditTarget, info: media::ClipInfo, edit: media::Edit, new_name: Option<String>, then: Option<store::FreeUp>) {
-        let ext = target.clip.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or("mp4".into());
+        let mut ext = target.clip.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or("mp4".into());
+        // A new clip that's AV1 is an MP4: ffmpeg writes no AV1 into MOV.
+        // (Made in place, a MOV clip stays one, and so H.264: see
+        // `media::Output::made_here`.)
+        if new_name.is_some() && edit.output.resolved_codec(&info) == media::VideoCodec::Av1 && media::can_export_av1() != Some(false) {
+            ext = "mp4".into();
+        }
         // As new: straight to the new file, no history, next to the clip in
         // the same game's folder. In place: see `render_in_place`.
         let new_dest = match &new_name {

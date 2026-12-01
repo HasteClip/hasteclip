@@ -378,12 +378,12 @@ pub(crate) const LINK_MAX_MB: u32 = 100;
 /// fits and the biggest picture that bitrate carries. Only its mix goes up
 /// either way.
 pub fn default_output() -> media::Output {
-    media::Output { max_mb: Some(LINK_MAX_MB), mix_only: true, ..Default::default() }
+    media::Output { codec: Some(media::OutputCodec::H264), max_mb: Some(LINK_MAX_MB), mix_only: true, ..Default::default() }
 }
 
-/// `output` within what a link can be: never more than [`LINK_MAX_MB`].
+/// `output` within what a link can be: H.264 for browsers, never more than [`LINK_MAX_MB`].
 fn capped(output: &media::Output) -> media::Output {
-    media::Output { max_mb: Some(output.max_mb.map_or(LINK_MAX_MB, |mb| mb.min(LINK_MAX_MB))), ..*output }
+    media::Output { codec: Some(media::OutputCodec::H264), max_mb: Some(output.max_mb.map_or(LINK_MAX_MB, |mb| mb.min(LINK_MAX_MB))), ..*output }
 }
 
 /// Whether a copy of a clip `duration` seconds long at `fps` can fit in
@@ -1031,7 +1031,7 @@ impl UploadForm {
 
     /// It goes up as it is: nothing changes its picture, and it fits.
     fn as_it_is(&self) -> bool {
-        !reshapes(&self.info, &self.edit.output) && self.bytes <= u64::from(self.most()) << 20
+        !reshapes(&self.info, &capped(&self.edit.output)) && self.bytes <= u64::from(self.most()) << 20
     }
 
     /// Even a copy can't fit: it's too long for the size, at the frame
@@ -2003,12 +2003,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn av1_clip_always_transcodes_to_h264_for_web_links() {
+        let dir = std::env::temp_dir().join(format!("hc-av1-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("ClipAv1.mp4");
+        // With whichever AV1 encoder this ffmpeg has: SVT-AV1, else libaom's
+        // (the Windows release's ffmpeg has only that). Never skipped.
+        let made = [("libsvtav1", ["-preset", "9"]), ("libaom-av1", ["-cpu-used", "8"])].into_iter().any(|(encoder, speed)| {
+            media::ffmpeg()
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=128x128:r=30:d=1", "-f", "lavfi", "-i", "sine=f=440:d=1"])
+                .args(["-map", "0", "-map", "1", "-c:v", encoder])
+                .args(speed)
+                .args(["-c:a", "aac", "-shortest"])
+                .arg(&clip)
+                .status()
+                .unwrap()
+                .success()
+        });
+        assert!(made, "this ffmpeg makes no AV1 (neither SVT-AV1 nor libaom)");
+        let info = media::probe(&clip).unwrap();
+        assert_eq!(info.codec, media::VideoCodec::Av1);
+        let progress = Progress::default();
+        let out = made_to_upload(&clip, &dir, &default_output(), &progress).unwrap();
+        assert_ne!(out, clip, "small AV1 clip must still transcode to H.264 for web links");
+        assert_eq!(media::probe(&out).unwrap().codec, media::VideoCodec::H264);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The dialog says what goes up: the clip itself while it fits, a copy
     /// under the size once it doesn't, never more than a link can be, and
     /// when even a copy can't fit, that it's too long.
     #[test]
     fn the_dialog_says_what_goes_up() {
-        let info = media::ClipInfo { duration: 60.0, fps: 60.0, width: 1920, height: 1080, video_kbps: Some(40_000), audio: Vec::new(), id: None, bt601: false };
+        let info = media::ClipInfo { duration: 60.0, fps: 60.0, width: 1920, height: 1080, codec: media::VideoCodec::H264, video_kbps: Some(40_000), audio: Vec::new(), id: None, bt601: false };
         let mut edit = media::Edit::new(&info);
         edit.output = default_output();
         let form = |bytes: u64, edit: &media::Edit, duration: f64| UploadForm { info: media::ClipInfo { duration, ..info.clone() }, edit: edit.clone(), bytes, open: false };
@@ -2045,6 +2074,16 @@ mod tests {
         let mut thirty = long.edit.clone();
         thirty.output.fps = Some(30);
         assert!(!UploadForm { edit: thirty, ..long }.too_long());
+
+        // An AV1 clip always goes up as an H.264 copy for browsers, even when under 100 MB.
+        let av1_info = media::ClipInfo { duration: 18.0, codec: media::VideoCodec::Av1, video_kbps: Some(9_000), ..info };
+        let mut av1_edit = media::Edit::new(&av1_info);
+        av1_edit.output = default_output();
+        let av1_form = UploadForm { info: av1_info, edit: av1_edit, bytes: 20 << 20, open: false };
+        assert!(!av1_form.as_it_is());
+        let (av1_what, av1_pic) = av1_form.what();
+        assert!(av1_what.starts_with("A copy, about "), "{av1_what}");
+        assert_eq!(av1_pic, "1920×1080 · 60 fps · 14 Mbps");
     }
 
     #[test]

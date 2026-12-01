@@ -6,7 +6,7 @@ use std::mem::ManuallyDrop;
 use anyhow::{Context, Result, bail};
 use windows::Win32::Media::MediaFoundation::*;
 
-use super::h264::take_activates;
+use super::encode::take_activates;
 use crate::mixer::RATE;
 use crate::writer::AacPacket;
 

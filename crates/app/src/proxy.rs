@@ -330,7 +330,11 @@ fn start(ctx: &egui::Context, b: &Arc<Build>) {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     #[cfg(hw_decode)]
-    if std::env::var_os("HASTECLIP_NO_HW_DECODE").is_none() && hw::build(ctx, b) {
+    let can_hw = (capture::av1_decode_available()
+        || !media::probe(&b.source).is_ok_and(|info| info.codec == media::VideoCodec::Av1))
+        && std::env::var_os("HASTECLIP_NO_HW_DECODE").is_none();
+    #[cfg(hw_decode)]
+    if can_hw && hw::build(ctx, b) {
         return;
     }
     let mut slot = b.child.lock().unwrap();
@@ -347,13 +351,17 @@ fn start(ctx: &egui::Context, b: &Arc<Build>) {
     }
 }
 
+/// Whether `info` should use the proxy path instead of in-process decoding.
+pub fn needs_proxy(info: &media::ClipInfo) -> bool {
+    !cfg!(hw_decode)
+        || std::env::var_os("HASTECLIP_NO_HW_DECODE").is_some()
+        || (info.codec == media::VideoCodec::Av1 && !capture::av1_decode_available())
+}
+
 /// Build `source`'s proxy in the background and keep it, unless it's kept
 /// already: one clip at a time, in the order asked. Nothing where the
 /// hardware decoder scrubs.
 pub fn prebuild(ctx: &egui::Context, source: &Path) {
-    if cfg!(hw_decode) {
-        return;
-    }
     static QUEUE: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<PathBuf>>> = std::sync::OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
@@ -362,6 +370,9 @@ pub fn prebuild(ctx: &egui::Context, source: &Path) {
             for source in rx {
                 // The same numbers a player opening it uses.
                 let Ok(info) = media::probe(&source) else { continue };
+                if !needs_proxy(&info) {
+                    continue;
+                }
                 let total = (info.duration * info.fps).floor() as usize;
                 if cache::key(&source, info.fps, total).is_some_and(|k| cache::path(k).exists()) {
                     continue;
@@ -380,13 +391,22 @@ pub fn prebuild(ctx: &egui::Context, source: &Path) {
 }
 
 /// Where the hardware decoder scrubs, proxies kept from before it did (up to
-/// 5 GB) are of no more use: delete them, in the background.
+/// 5 GB) are of no more use: deleted, once (before anything builds one).
+/// Those kept since are for clips it can't decode (AV1 where this computer
+/// doesn't, [`needs_proxy`]), and stay, under the cache's cap like any.
 pub fn forget_kept() {
-    if cfg!(hw_decode) {
-        std::thread::spawn(|| {
-            let _ = std::fs::remove_dir_all(cache::dir());
-        });
+    if !cfg!(hw_decode) {
+        return;
     }
+    let done = cache::dir().with_file_name("proxy-forgotten");
+    if done.exists() {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(cache::dir());
+    if let Some(parent) = done.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&done, b"");
 }
 
 pub struct Proxy {

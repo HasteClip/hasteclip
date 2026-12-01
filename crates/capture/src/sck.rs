@@ -91,6 +91,9 @@ impl SckRecorder {
 
 impl Recorder for SckRecorder {
     fn start(&mut self, mode: Mode, settings: &EncodeSettings) -> Result<()> {
+        if mode != Mode::Stream && settings.codec == crate::VideoCodec::Av1 {
+            anyhow::bail!("AV1 recording isn't available on macOS");
+        }
         let live = self.live.clone();
         // AVAssetWriter writes MP4 and MOV by the file's name.
         self.outputs.start(mode, settings, |s, _mov| Session::start(s, &live))
@@ -270,7 +273,7 @@ impl Session {
             writer: Some(writer),
             fps: s.fps,
             size: (width, height),
-            hardware: s.use_hardware,
+            hardware: s.encoder != crate::EncoderMode::Software,
             source: s.video.clone(),
             blend: (looks, shutter),
             ctl: PacerCtl::default(),
@@ -1208,7 +1211,7 @@ fn stream_frame(sample: &CMSampleBuffer, rendition: usize) -> Result<StreamFrame
 impl Setup {
     /// A recording's, as `s` asks.
     fn of(s: &EncodeSettings) -> Self {
-        Self { fps: s.fps, kbps: s.video_bitrate_kbps, hardware: s.use_hardware, stream: None }
+        Self { fps: s.fps, kbps: s.video_bitrate_kbps, hardware: s.encoder != crate::EncoderMode::Software, stream: None }
     }
 }
 
@@ -1255,7 +1258,7 @@ pub(crate) fn is_keyframe(sample: &CMSampleBuffer) -> bool {
 pub(crate) fn probe_encoder(width: usize, height: usize) -> String {
     let s = EncodeSettings {
         output_dir: std::env::temp_dir(), container_ext: "mp4".into(), fps: 60, blend_samples: 1, blend_shape: Default::default(), video_bitrate_kbps: 20000, size: Default::default(),
-        use_hardware: true, replay_seconds: 5, video: crate::VideoSource::Screen { id: String::new(), hook: Default::default(), method: Default::default() },
+        codec: crate::VideoCodec::H264, encoder: crate::EncoderMode::Auto, replay_seconds: 5, video: crate::VideoSource::Screen { id: String::new(), hook: Default::default(), method: Default::default() },
         away_screen: None, webcam: None, layers: crate::layers::main_only(), screen: std::sync::Arc::new(std::sync::Mutex::new(crate::ScreenPlacement::whole(crate::Framing::Fit))), sources: Vec::new(),
         stream: None,
     };
@@ -1328,7 +1331,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let settings = EncodeSettings {
             output_dir: dir.clone(), container_ext: "mp4".into(), fps: 30, blend_samples: 1, blend_shape: Default::default(), video_bitrate_kbps: 6000,
-            size: crate::VideoSize { short_side: Some(720), shape: None, exact: None }, use_hardware: true, replay_seconds: 10,
+            size: crate::VideoSize { short_side: Some(720), shape: None, exact: None }, codec: crate::VideoCodec::H264, encoder: crate::EncoderMode::Auto, replay_seconds: 10,
             video: VideoSource::Screen { id: screen.id, hook: Default::default(), method: Default::default() },
             away_screen: None, webcam: None, layers: crate::layers::main_only(), screen: Arc::new(Mutex::new(crate::ScreenPlacement::whole(crate::Framing::Fit))),
             sources: vec![desktop.clone()], stream: None,
