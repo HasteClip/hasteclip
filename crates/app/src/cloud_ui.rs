@@ -997,7 +997,11 @@ impl App {
     fn start_down(&mut self, ctx: &egui::Context, doing: Doing) {
         let lib = self.settings.output_dir.clone();
         let job = match doing.clone() {
-            Doing::Download { id, to, why } => Job::start(ctx, doing, move |p| cloud::download(&id, &lib, &to, p).map(|(path, details)| Done::Downloaded { id, path, details, why })),
+            Doing::Download { id, to, why } => {
+                // Dated as its card was: when it was recorded, not today.
+                let recorded = self.cloud.remote_of(&id).and_then(Remote::recorded);
+                Job::start(ctx, doing, move |p| cloud::download(&id, &lib, &to, recorded, p).map(|(path, details)| Done::Downloaded { id, path, details, why }))
+            }
             Doing::Cache(id) => Job::start(ctx, doing, move |p| cloud::cache(&id, CACHE_KEEPS, p).map(|path| Done::Cached { id, path })),
             Doing::BackUp(_) => return,
         };
@@ -1178,7 +1182,7 @@ impl App {
             let path = cloud::free_name_among(&home, |p| taken.contains(p) || p.exists());
             taken.insert(path.clone());
             let folder = path.parent().filter(|d| *d != lib).and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
-            let recorded = r.recorded_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(SystemTime::from).unwrap_or(SystemTime::UNIX_EPOCH);
+            let recorded = r.recorded().unwrap_or(SystemTime::UNIX_EPOCH);
             out.push(Clip {
                 name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                 modified: recorded,

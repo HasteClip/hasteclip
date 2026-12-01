@@ -334,6 +334,12 @@ impl Remote {
     pub fn live(&self) -> bool {
         self.state == "ready" && self.deleted_at.is_none()
     }
+
+    /// When it was recorded: its file's time when it went up.
+    pub fn recorded(&self) -> Option<std::time::SystemTime> {
+        let t = chrono::DateTime::parse_from_rfc3339(self.recorded_at.as_deref()?).ok()?;
+        Some(t.into())
+    }
 }
 
 /// A collection in the cloud, as the server lists it (deleted ones too, so
@@ -739,9 +745,10 @@ struct Downloading {
 }
 
 /// Download cloud clip `id` into `lib`, decrypted, as `to` (its place in
-/// the library; a file there already is replaced, once it's all here):
+/// the library; a file there already is replaced, once it's all here),
+/// dated `recorded` (when it was recorded, as the cloud's list says):
 /// where it is, and its details (for its markers and collections).
-pub(crate) fn download(id: &str, lib: &Path, to: &Path, progress: &Progress) -> Result<(PathBuf, Details), String> {
+pub(crate) fn download(id: &str, lib: &Path, to: &Path, recorded: Option<std::time::SystemTime>, progress: &Progress) -> Result<(PathBuf, Details), String> {
     let d: Downloading = call("GET", &format!("/v1/cloud/clips/{id}/download"), None)?;
     let key: [u8; 32] = unbase64(&d.key).and_then(|k| k.try_into().ok()).ok_or("its key isn't right")?;
     progress.total.store([Some(&d.video), d.assets.as_ref(), d.original.as_ref()].into_iter().flatten().map(|f| encrypted_len(f.size)).sum(), Ordering::Relaxed);
@@ -783,6 +790,12 @@ pub(crate) fn download(id: &str, lib: &Path, to: &Path, progress: &Progress) -> 
             let _ = std::fs::remove_file(&part);
             return Err(e);
         }
+    }
+    // Its time as it was, before it's in the library: a clip whose name
+    // doesn't say when it was recorded is dated by its file's time, which
+    // would be the download's.
+    if let Some(at) = recorded {
+        let _ = std::fs::File::options().write(true).open(&part).and_then(|f| f.set_modified(at));
     }
     std::fs::rename(&part, &to).map_err(|e| e.to_string())?;
     Ok((to, d.meta))
@@ -1563,7 +1576,7 @@ mod tests {
     /// signed in to an account with a plan (`HASTECLIP_TEST_TOKEN`): an
     /// edited clip goes up, plays from its link (the clip itself, byte for
     /// byte, as Original quality), comes back down whole with its edit
-    /// folder, and goes for good.
+    /// folder and its date, and goes for good.
     #[test]
     #[ignore = "needs a server: HASTECLIP_API and HASTECLIP_TEST_TOKEN"]
     fn a_clip_goes_up_and_comes_back() {
@@ -1581,6 +1594,13 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success());
+        // Recorded the day before: it comes down dated then, not today.
+        let recorded: std::time::SystemTime = chrono::DateTime::parse_from_rfc3339("2026-11-30T10:00:00+01:00").unwrap().into();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(recorded).unwrap();
+        let dated = |p: &Path| {
+            let t = std::fs::metadata(p).unwrap().modified().unwrap();
+            t.duration_since(recorded).unwrap_or_else(|e| e.duration()) < Duration::from_secs(1)
+        };
         // Its edit folder: the recording it was cut from, and the edit.
         let edit_dir = crate::store::assets_dir(&lib, "e2eedit1");
         std::fs::create_dir_all(&edit_dir).unwrap();
@@ -1635,10 +1655,11 @@ mod tests {
         // On another computer: back as it was, with its edit folder.
         let there = root.join("there");
         let home = there.join("Counter-Strike 2").join(path.file_name().unwrap());
-        let (back, d) = download(&id, &there, &home, &Progress::default()).expect("it comes back");
+        let (back, d) = download(&id, &there, &home, listed.recorded(), &Progress::default()).expect("it comes back");
         assert_eq!(back, there.join("Counter-Strike 2").join(path.file_name().unwrap()));
         assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&path).unwrap());
         assert_eq!(d, details);
+        assert!(dated(&back), "dated when it was recorded, not when it came down");
         let restored = crate::store::assets_dir(&there, "e2eedit1");
         assert_eq!(std::fs::read(restored.join("original.mp4")).unwrap(), vec![7u8; 300_000]);
         assert_eq!(std::fs::read(restored.join("edit.json")).unwrap(), br#"{"trim":[1.0,7.0]}"#);
@@ -1657,7 +1678,8 @@ mod tests {
         assert_eq!(v2_listed.original_size, 300_000);
         let again = root.join("again");
         let home = again.join("Counter-Strike 2").join(path.file_name().unwrap());
-        download(&v2, &again, &home, &Progress::default()).expect("the new version comes down");
+        let (back, _) = download(&v2, &again, &home, v2_listed.recorded(), &Progress::default()).expect("the new version comes down");
+        assert!(dated(&back), "an edit is dated as its recording");
         let restored = crate::store::assets_dir(&again, "e2eedit1");
         assert_eq!(std::fs::read(restored.join("original.mp4")).unwrap(), vec![7u8; 300_000], "with the original it kept");
         assert_eq!(std::fs::read(restored.join("edit.json")).unwrap(), br#"{"trim":[2.0,6.0]}"#);
