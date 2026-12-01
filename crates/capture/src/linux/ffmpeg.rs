@@ -141,8 +141,11 @@ impl Codec {
                 }
             }
             Codec::OpenH264 => push(&["-rc_mode", "bitrate", "-allow_skip_frames", "0", "-b:v", &rate, "-maxrate", &max]),
+            // At the bitrate, as H.264's: a `-cq` would put NVENC in
+            // constant-quality mode, which drops the bitrate (and Quality
+            // with it), keeping only the peak.
             Codec::Av1Nvenc => push(&[
-                "-preset", "p4", "-tune", "ull", "-rc", "vbr", "-cq", "28", "-b:v", &rate, "-maxrate", &max, "-bufsize", &buf, "-spatial-aq", "1",
+                "-preset", "p4", "-tune", "ull", "-rc", if stream { "cbr" } else { "vbr" }, "-b:v", &rate, "-maxrate", &max, "-bufsize", &buf, "-spatial-aq", "1",
             ]),
             Codec::Av1Vaapi => push(&["-rc_mode", "VBR", "-b:v", &rate, "-maxrate", &max]),
             Codec::SvtAv1 => push(&["-preset", "9", "-svtav1-params", "pred-struct=1:rc=2", "-b:v", &rate]),
@@ -202,6 +205,11 @@ pub fn encoder(video_codec: crate::VideoCodec, mode: crate::EncoderMode) -> Resu
         (crate::VideoCodec::Av1, crate::EncoderMode::HardwareOnly) => &[Codec::Av1Nvenc, Codec::Av1Vaapi],
         (crate::VideoCodec::Av1, crate::EncoderMode::Software) => &[Codec::SvtAv1],
     };
+    // A card that didn't encode AV1 when the app looked ([`av1_support`])
+    // has no AV1 encoder (most don't), rather than a moment's hiccup: not
+    // tried again at every start, a second or two each.
+    let no_card_av1 = video_codec == crate::VideoCodec::Av1 && !crate::av1_support().hardware;
+    let candidates: Vec<Codec> = candidates.iter().copied().filter(|c| !(no_card_av1 && c.is_hardware())).collect();
     let listed = ffmpeg().arg("-encoders").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let found = candidates.iter().copied().filter(|c| listed.split_whitespace().any(|w| w == c.ffmpeg_name())).find(|c| {
         works(*c) || (c.is_hardware() && {
@@ -325,10 +333,19 @@ pub(crate) struct Video {
 impl Video {
     /// Start encoding `width`×`height` frames into `out`.
     pub(crate) fn start(width: u32, height: u32, s: &EncodeSettings, out: Sender<WriterCommand>) -> Result<Self> {
-        let codec = encoder(s.codec, s.encoder)?;
+        let (codec, kbps) = match encoder(s.codec, s.encoder) {
+            Ok(codec) => (codec, s.video_bitrate_kbps),
+            // No AV1 encoder works here: H.264, at the bitrate that keeps the
+            // same detail, rather than no recording.
+            Err(e) if s.codec == crate::VideoCodec::Av1 => {
+                eprintln!("{e:#}: recording H.264");
+                (encoder(crate::VideoCodec::H264, s.encoder)?, crate::VideoCodec::Av1.equivalent_kbps(s.video_bitrate_kbps, crate::VideoCodec::H264))
+            }
+            Err(e) => return Err(e),
+        };
         eprintln!("video encoder: {} ({}x{} at {} fps)", codec.label(), width, height, s.fps);
         let gop = crate::keyframe_every(s.fps);
-        let args = codec.args((width, height), (width, height), s.fps, s.video_bitrate_kbps.max(100), gop, false);
+        let args = codec.args((width, height), (width, height), s.fps, kbps.max(100), gop, false);
         Self::spawn(codec, args, s.fps, None, out)
     }
 
@@ -438,14 +455,16 @@ fn read_video(mut stdout: impl Read, codec: Codec, fps: u32, sent: &Mutex<VecDeq
         let mut last = -1i64;
         while let Some(_ivf_pts) = crate::av1::read_ivf_frame(&mut stdout, &mut pkt).context("reading AV1 IVF frame from ffmpeg")? {
             let sample = crate::av1::pack_sample(&pkt);
+            // A packet a frame: its number taken even when nothing of it is
+            // kept, so the frames after keep their times.
+            let n = sent.lock().unwrap().pop_front().unwrap_or(last + 1);
+            last = n;
             if sample.data.is_empty() {
                 continue;
             }
             if let Some(c) = sample.config {
                 config = Some(c);
             }
-            let n = sent.lock().unwrap().pop_front().unwrap_or(last + 1);
-            last = n;
             let key = sample.key;
             let mut data = sample.data;
             if key

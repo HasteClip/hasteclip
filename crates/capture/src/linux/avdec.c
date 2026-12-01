@@ -275,14 +275,21 @@ void hcav_vaapi_vendor(void *device, char *out, int len) {
     if (va) dlclose(va);
 }
 
+// An AV1 decoder that works without the card: dav1d, else libaom's.
+// libavcodec's own "av1" decoder only decodes on a card (through its
+// hwaccel): on the CPU, or on a card without AV1, it opens and then fails
+// every frame. NULL where there's neither.
+static const AVCodec *av1_on_cpu(void) {
+    if (!av.find_decoder_by_name) {
+        return NULL;
+    }
+    const AVCodec *codec = av.find_decoder_by_name("libdav1d");
+    return codec ? codec : av.find_decoder_by_name("libaom-av1");
+}
+
+// Whether AV1 decodes here whatever the card ([`av1_on_cpu`]).
 int hcav_has_av1(void) {
-    if (!av.loaded) {
-        return 0;
-    }
-    if (av.find_decoder_by_name && av.find_decoder_by_name("libdav1d")) {
-        return 1;
-    }
-    return av.find_decoder(AV_CODEC_ID_AV1) != NULL ? 1 : 0;
+    return av.loaded && av1_on_cpu() != NULL;
 }
 
 // A video decoder (`codec_id`: 0 = H.264, 1 = AV1) for a stream described by
@@ -297,14 +304,22 @@ void *hcav_open(int codec_id, const uint8_t *avcc, int avcc_len, int threads, in
     const char *codec_name = (codec_id == 1) ? "AV1" : "H.264";
     const AVCodec *codec = NULL;
     if (codec_id == 1) {
-        if (av.find_decoder_by_name) {
-            // Prefer libdav1d on CPU, and native "av1" for CUDA / VA-API
-            // (libavcodec lists libdav1d ahead of native av1, and libdav1d has
-            // no hardware configs).
-            codec = av.find_decoder_by_name(kind == HCAV_CPU ? "libdav1d" : "av1");
-        }
-        if (!codec) {
-            codec = av.find_decoder(AV_CODEC_ID_AV1);
+        if (kind == HCAV_CPU) {
+            codec = av1_on_cpu();
+            if (!codec) {
+                snprintf(err, errlen, "libavcodec has no AV1 decoder that works without the card (dav1d or libaom)");
+                return NULL;
+            }
+        } else {
+            // The card's, through libavcodec's own decoder (dav1d and libaom
+            // have no hardware configs). Whether the card decodes AV1 at all
+            // is the caller's to know (`Card::decodes_av1`).
+            if (av.find_decoder_by_name) {
+                codec = av.find_decoder_by_name("av1");
+            }
+            if (!codec) {
+                codec = av.find_decoder(AV_CODEC_ID_AV1);
+            }
         }
     } else {
         codec = av.find_decoder(AV_CODEC_ID_H264);

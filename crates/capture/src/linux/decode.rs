@@ -145,6 +145,9 @@ pub struct Card {
     way: Way,
     /// Frames made small on the card (`Output::Rgba`), made when first asked.
     shrink: OnceLock<wgpu::ComputePipeline>,
+    /// Whether it decodes AV1 ([`Card::decodes_av1`]), found out when the
+    /// first AV1 clip opens on it.
+    av1: OnceLock<bool>,
 }
 
 /// How a card decodes.
@@ -259,7 +262,7 @@ impl Card {
     /// Through NVIDIA's decoder, where the card is NVIDIA's.
     fn nvidia(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Arc<Self>> {
         let uuid = super::gpu::uuid_of(device).context("not on Vulkan")?;
-        let card = Arc::new(Self { device: device.clone(), queue: queue.clone(), way: Way::Nvidia(Cuda::on(uuid)?), shrink: OnceLock::new() });
+        let card = Arc::new(Self { device: device.clone(), queue: queue.clone(), way: Way::Nvidia(Cuda::on(uuid)?), shrink: OnceLock::new(), av1: OnceLock::new() });
         // A buffer shared and taken in once, to know it works.
         Slot::new(&card, 1 << 16).context("the card's memory can't be shared with CUDA")?;
         Ok(card)
@@ -274,7 +277,44 @@ impl Card {
         if nvidia_va(&va) && std::env::var("HASTECLIP_DECODE").as_deref() != Ok("vaapi") {
             bail!("NVIDIA's VA-API driver hands frames over before they're finished ({})", va.vendor);
         }
-        Ok(Arc::new(Self { device: device.clone(), queue: queue.clone(), way: Way::Vaapi(va, importer), shrink: OnceLock::new() }))
+        Ok(Arc::new(Self { device: device.clone(), queue: queue.clone(), way: Way::Vaapi(va, importer), shrink: OnceLock::new(), av1: OnceLock::new() }))
+    }
+
+    /// Whether the card decodes AV1, found out the first time it's asked
+    /// ([`Self::check_av1`]). libavcodec's AV1 decoder opens on a card
+    /// without AV1 just the same, then fails every frame: what isn't
+    /// decoded on the card is decoded on the CPU (dav1d).
+    fn decodes_av1(self: &Arc<Self>) -> bool {
+        *self.av1.get_or_init(|| match self.check_av1() {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("decoding: AV1 on the CPU, not the card ({e:#})");
+                false
+            }
+        })
+    }
+
+    /// A short AV1 clip (640×360, 12 frames, two keyframes) decoded on the
+    /// card: every frame comes out, and stays on the card.
+    fn check_av1(self: &Arc<Self>) -> Result<()> {
+        const CLIP: &[u8] = include_bytes!("check_av1.mp4");
+        const FRAMES: usize = 12;
+        // In memory, opened by its path (`/proc/self/fd/…`), as `check`'s.
+        // SAFETY: a name; the fd is ours.
+        let fd = unsafe { libc::memfd_create(c"hasteclip-check-av1".as_ptr(), libc::MFD_CLOEXEC) };
+        ensure!(fd >= 0, "no memory file for the check: {}", std::io::Error::last_os_error());
+        // SAFETY: a new fd, ours.
+        let mut file = File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        std::io::Write::write_all(&mut file, CLIP)?;
+        let path = std::path::PathBuf::from(format!("/proc/self/fd/{fd}"));
+        let mut dec = Decoder::open_unchecked(&path, Output::Screen, 1, Some((self, FRAMES)))?;
+        let mut n = 0;
+        while let Some(p) = dec.next()? {
+            ensure!(matches!(p.gpu, Some(Surface { nv12: Nv12::Card(_), .. })), "frame {n} didn't stay on the card");
+            n += 1;
+        }
+        ensure!(n == FRAMES, "{n} frames of {FRAMES} came out");
+        Ok(())
     }
 
     /// A short clip (1080p, B-frames, two keyframes) decoded on the card and
@@ -806,6 +846,20 @@ impl Decoder {
     }
 
     fn open_with(path: &Path, output: Output, threads: c_int, card: Option<(&Arc<Card>, usize)>) -> Result<Self> {
+        let dec = Self::open_unchecked(path, output, threads, card)?;
+        // An AV1 clip on a card that doesn't decode AV1: refused, and the
+        // caller decodes it on the CPU instead, as when a card won't open.
+        if let Some((card, _)) = card
+            && matches!(dec.index.codec, crate::mp4read::TrackCodec::Av1 { .. })
+            && !card.decodes_av1()
+        {
+            bail!("the card doesn't decode AV1");
+        }
+        Ok(dec)
+    }
+
+    /// [`Self::open_with`], whatever the clip and the card.
+    fn open_unchecked(path: &Path, output: Output, threads: c_int, card: Option<(&Arc<Card>, usize)>) -> Result<Self> {
         load()?;
         let index = Index::read(path)?;
         ensure!(!index.samples.is_empty(), "no video frames");

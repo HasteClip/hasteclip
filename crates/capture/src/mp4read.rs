@@ -261,3 +261,23 @@ fn be32(b: &[u8]) -> u32 {
 fn be64(b: &[u8]) -> u64 {
     u64::from_be_bytes(b[..8].try_into().unwrap())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The clip the Linux decoder checks a card's AV1 with
+    /// (`linux/check_av1.mp4`, made by ffmpeg with SVT-AV1) reads as that
+    /// check takes it: AV1, 640×360, 12 frames, keyframes at 0 and 6.
+    #[test]
+    fn the_av1_check_clip_reads() {
+        let path = std::env::temp_dir().join(format!("hc-check-av1-{}.mp4", std::process::id()));
+        std::fs::write(&path, include_bytes!("linux/check_av1.mp4")).unwrap();
+        let index = Index::read(&path);
+        let _ = std::fs::remove_file(&path);
+        let index = index.unwrap();
+        assert!(matches!(index.codec, TrackCodec::Av1 { .. }));
+        assert_eq!((index.width, index.height, index.samples.len()), (640, 360, 12));
+        assert_eq!(index.keyframes(), [0, 6]);
+    }
+}

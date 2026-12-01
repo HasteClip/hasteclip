@@ -327,7 +327,7 @@ fn check_now(gpu: &Arc<Gpu>) -> Result<()> {
         frames.push((frame.0.data.clone(), (pts * fps as f64).round() as i64, key));
     }
     ensure!(frames.len() == n as usize, "{} frames of {n} came out", frames.len());
-    let config = config.context("no parameter sets")?;
+    let Some(VideoConfig::Avc(config)) = config else { bail!("no H.264 parameter sets") };
     let frames: Vec<(&[u8], i64, bool)> = frames.iter().map(|(d, pts, key)| (&d[..], *pts, *key)).collect();
     let decoded = super::decode::decode_h264(&config.record(), &frames, (w, h))?;
     ensure!(decoded.len() == n as usize, "{} frames of {n} decode", decoded.len());
