@@ -580,10 +580,15 @@ pub(crate) fn back_up(clip: &crate::clips::Clip, details: &Details, replaces: Op
     let work = std::env::temp_dir().join(format!("hasteclip-cloud-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let result = (|| {
-        // The copy that plays in browsers and chats: the clip itself when it
-        // already does (none goes up then).
-        let web = crate::links::made_to_upload(&clip.path, &work, &crate::links::default_output(), progress)?;
-        let web = (web != clip.path).then_some(web);
+        // Its lighter version, for slower connections, chats and any
+        // browser (the players start with the clip itself): none when the
+        // clip already is that.
+        let video_size = std::fs::metadata(&clip.path).map_err(|e| e.to_string())?.len();
+        let web = crate::links::light_version(&clip.path, &info, video_size, &work, progress)?;
+        let web_picture = match &web {
+            Some(w) => media::probe(w).map(|i| Some((i.width, i.height))).map_err(|e| e.to_string())?,
+            None => None,
+        };
         let thumb = work.join("thumb.jpg");
         let thumb = crate::links::picture(&clip.path, info.duration, &thumb).then_some(thumb);
         // An edited clip's edit folder: its original recording on its own
@@ -595,7 +600,6 @@ pub(crate) fn back_up(clip: &crate::clips::Clip, details: &Details, replaces: Op
             None => None,
         };
         let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).map_err(|e| e.to_string());
-        let video_size = size(&clip.path)?;
         let web_size = web.as_deref().map(size).transpose()?;
         let thumb_size = thumb.as_deref().map(size).transpose()?;
         let assets_size = assets.as_deref().map(size).transpose()?;
@@ -616,8 +620,11 @@ pub(crate) fn back_up(clip: &crate::clips::Clip, details: &Details, replaces: Op
                 "width": info.width,
                 "height": info.height,
                 "fps": info.fps,
+                "codec": codec_name(info.codec),
                 "video_size": video_size,
                 "web_size": web_size,
+                "web_width": web_picture.map(|p| p.0),
+                "web_height": web_picture.map(|p| p.1),
                 "thumb_size": thumb_size,
                 "assets_size": assets_size,
                 "original_size": original_size,
@@ -654,6 +661,16 @@ pub(crate) fn back_up(clip: &crate::clips::Clip, details: &Details, replaces: Op
     })();
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+/// A clip's codec as the server's told it (ffprobe's names): the web player
+/// plays the clip itself only where the browser can. Others aren't named.
+fn codec_name(codec: media::VideoCodec) -> Option<&'static str> {
+    match codec {
+        media::VideoCodec::H264 => Some("h264"),
+        media::VideoCodec::Av1 => Some("av1"),
+        media::VideoCodec::Other => None,
+    }
 }
 
 /// How many points a clip's waveform has for the web player: plenty for a
@@ -1635,6 +1652,7 @@ mod tests {
         let before = storage().unwrap().used;
         let id = back_up(&clip, &details, None, &progress).expect("it goes up");
         assert!(progress.fraction() > 0.99, "{}", progress.fraction());
+        let first = progress.total.load(Ordering::Relaxed);
         let listed = list().unwrap().into_iter().find(|c| c.id == id).expect("listed");
         assert_eq!((listed.title.as_str(), listed.game.as_deref()), ("Ace", Some("Counter-Strike 2")));
         assert!(storage().unwrap().used > before);
@@ -1645,12 +1663,18 @@ mod tests {
         let mut got = Vec::new();
         res.body_mut().as_reader().read_to_end(&mut got).unwrap();
         assert_eq!(got, std::fs::read(&path).unwrap(), "Original quality is the clip");
-        // Under what a link plays (100 MB), no smaller copy goes up: the
-        // link plays the clip itself.
+        // A 1080p clip at 40 Mbit/s goes up with a 720p version too, but
+        // chats play the clip itself (H.264, under 100 MB): its link does.
         let mut res = agent(60).get(format!("{url}.mp4")).call().unwrap();
         let mut web = Vec::new();
         res.body_mut().as_reader().read_to_end(&mut web).unwrap();
         assert_eq!(web, got);
+        // Its page's lighter version: 720p.
+        let light = root.join("light.mp4");
+        let mut res = agent(60).get(format!("{url}.mp4?q=light")).call().unwrap();
+        std::io::copy(&mut res.body_mut().as_reader(), &mut std::fs::File::create(&light).unwrap()).unwrap();
+        let li = media::probe(&light).unwrap();
+        assert_eq!((li.width, li.height, li.codec), (1280, 720, media::VideoCodec::H264));
 
         // On another computer: back as it was, with its edit folder.
         let there = root.join("there");
@@ -1669,8 +1693,9 @@ mod tests {
         std::fs::write(edit_dir.join("edit.json"), br#"{"trim":[2.0,6.0]}"#).unwrap();
         let progress = Progress::default();
         let v2 = back_up(&clip, &details, Some(&id), &progress).expect("its new version goes up");
+        // All the first did, the 720p version too, but its 300 KB original.
         let sent = progress.total.load(Ordering::Relaxed);
-        assert!(sent < std::fs::metadata(&path).unwrap().len() + 100_000, "the original didn't go up again ({sent} bytes)");
+        assert!(sent < first - 200_000, "the original didn't go up again ({sent} bytes, {first} the first time)");
         let listed = list().unwrap();
         assert!(listed.iter().all(|c| c.id != id), "the old version's gone");
         let v2_listed = listed.iter().find(|c| c.id == v2).expect("the new one's there");

@@ -662,6 +662,88 @@ pub(crate) fn made_to_upload(clip: &Path, work: &Path, output: &media::Output, p
     }
 }
 
+/// About the bitrate of a cloud clip's lighter version at 60 fps, in kbps
+/// ([`media::rate_cost`] for other rates): 720p that's clean for games and
+/// plays on connections of a few Mbit/s.
+const LIGHT_KBPS: f64 = 5000.0;
+
+/// The most a lighter version's picture is, on its shorter side, and the
+/// sides it steps down through when its bitrate (a long clip's, to fit
+/// chats) doesn't carry a bigger one.
+const LIGHT_SIDES: [u32; 4] = [720, 540, 480, 360];
+
+/// How a cloud clip's lighter version is made, when it needs one: the
+/// version that plays where the clip itself can't, or can't smoothly, on
+/// slower connections, in chats and in every browser. H.264 at 720p and
+/// about [`LIGHT_KBPS`], with the mix, at the clip's own frame rate; under
+/// [`LINK_MAX_MB`] while a clip that long can be, with a smaller picture
+/// when that bitrate doesn't carry 720p. `None` when the clip already is
+/// all that: H.264, 720p at most, not much over that bitrate, and small
+/// enough for chats.
+pub(crate) fn light_output(info: &media::ClipInfo, size: u64) -> Option<media::Output> {
+    let fps = info.fps;
+    let target = (LIGHT_KBPS * media::rate_cost(fps)) as u32;
+    let fits_chats = fits_in(LINK_MAX_MB, info.duration, fps);
+    let audio = if info.audio.is_empty() { 0 } else { media::RENDER_AUDIO_KBPS };
+    let source_kbps = info.video_kbps.unwrap_or_else(|| ((size as f64 * 8.0 / 1000.0 / info.duration.max(0.1)) as u32).saturating_sub(audio));
+    let short = info.width.min(info.height).max(2);
+    let needed = info.codec != media::VideoCodec::H264
+        || short > LIGHT_SIDES[0]
+        || f64::from(source_kbps) > f64::from(target) * 1.5
+        || (size > u64::from(LINK_MAX_MB) << 20 && fits_chats);
+    if !needed {
+        return None;
+    }
+    let kbps = if fits_chats { target.min(media::fit_kbps(LINK_MAX_MB, info.duration, audio)) } else { target };
+    // The picture with `side` on its shorter side: even, the clip's shape.
+    let even = |x: f64| ((x / 2.0).round() as u32 * 2).max(2);
+    let frame = |side: u32| {
+        let k = f64::from(side) / f64::from(short);
+        (even(f64::from(info.width) * k), even(f64::from(info.height) * k))
+    };
+    let top = LIGHT_SIDES[0].min(short);
+    let side = std::iter::once(top)
+        .chain(LIGHT_SIDES.into_iter().filter(|&s| s < top))
+        .find(|&s| media::carries(f64::from(kbps), frame(s), fps, media::VideoCodec::H264))
+        .unwrap_or_else(|| LIGHT_SIDES[LIGHT_SIDES.len() - 1].min(top));
+    // Held to chats' size while it fits; else to what that bitrate makes,
+    // which keeps the encoder to it over short spans too (for streaming).
+    let max_mb = if fits_chats { LINK_MAX_MB } else { (f64::from(kbps + audio) * info.duration / (1024.0 * 1024.0 * 8.0 / 1000.0 * 0.9)).ceil() as u32 + 1 };
+    Some(media::Output { codec: Some(media::OutputCodec::H264), height: Some(frame(side).1), video_kbps: Some(kbps), max_mb: Some(max_mb), mix_only: true, ..Default::default() })
+}
+
+/// A cloud clip's lighter version ([`light_output`]), made in `work` and
+/// ready for browsers (as a link's file is, [`web_copy`]); `None` when the
+/// clip doesn't need one. A clip too long to fit chats gets one all the same.
+pub(crate) fn light_version(clip: &Path, info: &media::ClipInfo, size: u64, work: &Path, progress: &Progress) -> Result<Option<PathBuf>, String> {
+    let Some(output) = light_output(info, size) else { return Ok(None) };
+    let mut edit = media::Edit::new(info);
+    edit.output = output;
+    let for_chats = output.max_mb == Some(LINK_MAX_MB);
+    progress.making.store(true, Ordering::Relaxed);
+    let made = work.join("light-made.mp4");
+    loop {
+        progress.made.store(0, Ordering::Relaxed);
+        media::render_with_progress(clip, info, &edit, &made, None, |f| progress.made.store(f.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed))
+            .map_err(|e| format!("couldn't make its 720p version: {e}"))?;
+        progress.cancelled()?;
+        let bytes = std::fs::metadata(&made).map_err(|e| e.to_string())?.len();
+        // Over what chats take, as copies to share can come out (see
+        // `made_to_upload`): a smaller picture, until it fits. If not even
+        // the smallest does, it still plays everywhere else.
+        if !for_chats || bytes <= u64::from(LINK_MAX_MB) << 20 {
+            break;
+        }
+        let (_, h) = edit.output.size(info);
+        let Some(next) = SMALLER.into_iter().find(|&s| s < h) else { break };
+        edit.output.height = Some(next);
+    }
+    let light = work.join("light.mp4");
+    web_copy(&made, &light)?;
+    let _ = std::fs::remove_file(&made);
+    Ok(Some(light))
+}
+
 /// Why a clip can't go up: it doesn't fit in `mb` MB at `fps`, and whether
 /// it would at a lower frame rate (`slower_fits`), which is the user's to
 /// choose: a size never lowers it.
@@ -2301,6 +2383,79 @@ mod tests {
         assert_eq!(backoff(0), Duration::from_secs(30));
         assert_eq!(backoff(1), Duration::from_secs(60));
         assert_eq!(backoff(20), Duration::from_secs(30 * 60));
+    }
+
+    /// A cloud clip's lighter version: 720p at about 5 Mbit/s for a clip as
+    /// recorded by default, under 100 MB for chats while it can be, and
+    /// none for a clip that's already that light.
+    #[test]
+    fn the_lighter_version_is_720p_and_light() {
+        let mix = vec![media::AudioStream { index: 0, title: Some("Mix".into()), in_mix: true }];
+        let clip = |duration: f64, width: u32, height: u32, codec: media::VideoCodec, kbps: u32| media::ClipInfo { duration, fps: 60.0, width, height, codec, video_kbps: Some(kbps), audio: mix.clone(), id: None, bt601: false };
+        let bytes = |i: &media::ClipInfo| (f64::from(i.video_kbps.unwrap_or(0) + 192) * 1000.0 / 8.0 * i.duration) as u64;
+        let light = |i: &media::ClipInfo| light_output(i, bytes(i));
+
+        // A minute at 1440p and 40 Mbit/s (the default): 720p, 5 Mbit/s.
+        let minute = clip(60.0, 2560, 1440, media::VideoCodec::H264, 40_000);
+        let o = light(&minute).expect("it needs one");
+        assert_eq!((o.codec, o.height, o.video_kbps, o.max_mb, o.mix_only), (Some(media::OutputCodec::H264), Some(720), Some(5000), Some(LINK_MAX_MB), true));
+        assert_eq!(o.size(&minute), (1280, 720));
+        // Standing, it's 720 across.
+        let standing = clip(60.0, 1080, 1920, media::VideoCodec::H264, 40_000);
+        assert_eq!(light(&standing).unwrap().size(&standing), (720, 1280));
+        // Already light: none. AV1, however light: one every browser plays.
+        assert!(light(&clip(30.0, 1280, 720, media::VideoCodec::H264, 3000)).is_none());
+        assert!(light(&clip(30.0, 1280, 720, media::VideoCodec::Av1, 3000)).is_some());
+        // 720p, but heavy: a lighter bitrate at the same picture.
+        let heavy = clip(30.0, 1280, 720, media::VideoCodec::H264, 20_000);
+        assert_eq!(light(&heavy).map(|o| (o.size(&heavy), o.video_kbps)), Some(((1280, 720), Some(5000))));
+        // Ten minutes: still under 100 MB for chats, so a smaller picture
+        // carries the bitrate that fits.
+        let ten = clip(600.0, 2560, 1440, media::VideoCodec::H264, 40_000);
+        let o = light(&ten).unwrap();
+        assert_eq!(o.max_mb, Some(LINK_MAX_MB));
+        assert!(o.height.is_some_and(|h| h < 720), "{o:?}");
+        assert!(o.estimate_bytes(&ten, &media::Edit { output: o, ..media::Edit::new(&ten) }).unwrap() < u64::from(LINK_MAX_MB) << 20);
+        // Half an hour fits no chat: 720p at 5 Mbit/s all the same (its
+        // backup used to fail, trying to fit 100 MB).
+        let long = clip(1800.0, 1920, 1080, media::VideoCodec::H264, 40_000);
+        let o = light(&long).unwrap();
+        assert_eq!((o.height, o.video_kbps), (Some(720), Some(5000)));
+        assert!(o.max_mb.is_some_and(|mb| mb > LINK_MAX_MB));
+        assert_eq!(o.video_kbps_for(&long, &media::Edit { output: o, ..media::Edit::new(&long) }), Some(5000));
+    }
+
+    /// Made for real: H.264 at 720p, the clip's own frame rate, with its
+    /// mix and nothing else, its index at the front.
+    #[test]
+    fn the_lighter_version_is_made_for_browsers() {
+        let dir = std::env::temp_dir().join(format!("hc-light-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("Clip.mp4");
+        let made = media::ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=3:size=2560x1440:rate=60", "-f", "lavfi", "-i", "sine=f=440:d=3", "-f", "lavfi", "-i", "sine=f=880:d=3"])
+            .args(["-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "40M", "-c:a", "aac", "-metadata:s:a:0", "title=Mix", "-shortest"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        if !made.success() {
+            // An ffmpeg without x264 (an LGPL build) can't make the test clip.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let info = media::probe(&clip).unwrap();
+        let size = std::fs::metadata(&clip).unwrap().len();
+        let progress = Progress::default();
+        let light = light_version(&clip, &info, size, &dir, &progress).unwrap().expect("a 1440p clip at 40 Mbit/s gets one");
+        let got = media::probe(&light).unwrap();
+        let bytes = std::fs::read(&light).unwrap();
+        let at = |tag: &[u8]| bytes.windows(4).position(|w| w == tag).unwrap();
+        let faststart = at(b"moov") < at(b"mdat");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((got.codec, got.width, got.height, got.audio.len()), (media::VideoCodec::H264, 1280, 720, 1));
+        assert!((got.fps - 60.0).abs() < 0.5, "{}", got.fps);
+        assert!(faststart);
+        assert!(progress.making.load(Ordering::Relaxed));
     }
 
     #[test]

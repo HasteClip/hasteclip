@@ -715,7 +715,7 @@ const LEAST_BPP_AV1: f64 = 0.032;
 
 /// Whether `kbps` carries a `w`×`h` picture at `fps` in `codec`
 /// ([`LEAST_BPP_H264`], [`LEAST_BPP_AV1`]).
-fn carries(kbps: f64, (w, h): (u32, u32), fps: f64, codec: VideoCodec) -> bool {
+pub fn carries(kbps: f64, (w, h): (u32, u32), fps: f64, codec: VideoCodec) -> bool {
     let bpp = if codec == VideoCodec::Av1 { LEAST_BPP_AV1 } else { LEAST_BPP_H264 };
     kbps * 1000.0 >= bpp * w as f64 * h as f64 * 60.0 * rate_cost(fps)
 }
