@@ -151,6 +151,9 @@ pub(crate) struct CloudState {
     /// last didn't get to the cloud.
     listed: Option<Instant>,
     details_failed: Option<Instant>,
+    /// Clips whose waveforms were sent up this run, or tried (not again
+    /// until the app starts again).
+    waves_tried: HashSet<String>,
 }
 
 impl CloudState {
@@ -182,6 +185,7 @@ impl CloudState {
             details_landed: HashMap::new(),
             listed: None,
             details_failed: None,
+            waves_tried: HashSet::new(),
         }
     }
 
@@ -260,6 +264,7 @@ impl App {
         self.look(ctx);
         self.side_requests();
         self.send_details(ctx);
+        self.send_waves(ctx);
         self.due_deletes(ctx);
         self.jobs_done(ctx);
         self.made_smaller();
@@ -370,6 +375,15 @@ impl App {
                                 self.cloud.details_due.entry(id).or_insert_with(|| Instant::now() + DETAILS_RETRY);
                             }
                         }
+                    } else if let Some(id) = what.strip_prefix("wave:") {
+                        // Quietly: the clip's fine without one. Marked as
+                        // there, not looked for (one a clip, many clips).
+                        if r.is_ok()
+                            && let Some(c) = self.cloud.remote.as_mut().and_then(|l| l.iter_mut().find(|c| c.id == id))
+                        {
+                            c.has_wave = true;
+                        }
+                        continue;
                     } else if let Err(e) = r {
                         self.toast_error(e);
                     }
@@ -381,6 +395,23 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Clips in the cloud without a waveform for the web player (backed up
+    /// before there were any, or it didn't go up) whose file here is the one
+    /// up there: theirs go up, one at a time, never while a game's played.
+    fn send_waves(&mut self, ctx: &egui::Context) {
+        if self.playing() || self.cloud.side.iter().any(|(w, _)| w.starts_with("wave:")) {
+            return;
+        }
+        let Some(remote) = &self.cloud.remote else { return };
+        let next = remote.iter().filter(|r| r.live() && !r.has_wave && !self.cloud.waves_tried.contains(&r.id)).find_map(|r| {
+            let (path, e) = self.cloud.index.find(&r.id)?;
+            (!e.behind && e.version.is_some() && Version::of(&path) == e.version).then(|| (r.id.clone(), path))
+        });
+        let Some((id, path)) = next else { return };
+        self.cloud.waves_tried.insert(id.clone());
+        self.cloud_request(ctx, format!("wave:{id}"), move || cloud::wave_of(&path).and_then(|w| cloud::send_wave(&id, &w)));
     }
 
     /// Clips just deleted: their cloud copies to Recently deleted, at once

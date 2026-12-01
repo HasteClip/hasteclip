@@ -982,6 +982,59 @@ pub fn decode_audio(source: &Path, stream: usize) -> Result<Vec<f32>> {
     Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
 }
 
+/// A stream's sound summarised in `points` stretches of equal length (the
+/// clip is `duration` seconds long): each one's lowest and highest sample
+/// and mean square, both channels together, as [`sample_peaks`] gives them.
+/// Read from ffmpeg as it decodes, so a long recording is never held whole.
+pub fn audio_summary(source: &Path, stream: usize, duration: f64, points: usize) -> Result<Vec<[f32; 3]>> {
+    let frames = (duration.max(0.0) * PREVIEW_RATE as f64).ceil().max(1.0) as usize;
+    // Samples (two a frame) in each stretch.
+    let per = frames.div_ceil(points.max(1)).max(1) * 2;
+    let mut child = ffmpeg()
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(source)
+        .args(["-map", &format!("0:a:{stream}"), "-ac", "2", "-ar", &PREVIEW_RATE.to_string()])
+        .args(["-f", "f32le", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to run ffmpeg")?;
+    let mut out = child.stdout.take().context("no ffmpeg output")?;
+    let mut summary = Vec::with_capacity(points + 1);
+    let (mut lo, mut hi, mut sq, mut n) = (f32::MAX, f32::MIN, 0.0f64, 0usize);
+    let mut buf = vec![0u8; 1 << 16];
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        let got = out.read(&mut buf)?;
+        if got == 0 {
+            break;
+        }
+        carry.extend_from_slice(&buf[..got]);
+        let whole = carry.len() / 4 * 4;
+        for b in carry[..whole].chunks_exact(4) {
+            let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            lo = lo.min(v);
+            hi = hi.max(v);
+            sq += f64::from(v * v);
+            n += 1;
+            if n == per {
+                summary.push([lo, hi, (sq / n as f64) as f32]);
+                (lo, hi, sq, n) = (f32::MAX, f32::MIN, 0.0, 0);
+            }
+        }
+        carry.drain(..whole);
+    }
+    if n > 0 {
+        summary.push([lo, hi, (sq / n as f64) as f32]);
+    }
+    let status = child.wait()?;
+    if !status.success() && summary.is_empty() {
+        bail!("ffmpeg couldn't read the sound");
+    }
+    Ok(summary)
+}
+
 /// An RGBA frame.
 pub struct Frame {
     pub width: u32,
@@ -1925,6 +1978,34 @@ pub fn from_db(db: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_sound_is_summarised_as_it_decodes() {
+        // A second of a tone at half the full scale (both sides: a clip's
+        // sound is stereo), then a second of silence.
+        let dir = std::env::temp_dir().join(format!("hasteclip-summary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tone.m4a");
+        let made = super::ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=if(lt(t\\,1)\\,0.5*sin(2*PI*440*t)\\,0)|if(lt(t\\,1)\\,0.5*sin(2*PI*440*t)\\,0):d=2:s=48000", "-c:a", "aac"])
+            .arg(&file)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let points = super::audio_summary(&file, 0, 2.0, 4).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Four stretches (a fifth, partial, if the decoder adds a little).
+        assert!((4..=5).contains(&points.len()), "{}", points.len());
+        for &[lo, hi, ms] in &points[..2] {
+            // Where it stops, the encoder overshoots a little.
+            assert!(hi > 0.4 && hi < 0.7 && lo < -0.4 && lo > -0.7, "{lo} {hi}");
+            assert!((ms.sqrt() - 0.5 / 2f32.sqrt()).abs() < 0.05, "{points:?}");
+        }
+        for &[lo, hi, _] in &points[2..4] {
+            assert!(lo.abs() < 0.05 && hi.abs() < 0.05, "{lo} {hi}");
+        }
+    }
+
     #[test]
     fn discord_tracks_read_as_ours() {
         let track = |index, title: &str| AudioStream { index, title: Some(title.to_owned()), in_mix: true };

@@ -264,6 +264,9 @@ pub(crate) struct Remote {
     /// collections and markers.
     #[serde(default)]
     pub meta: Option<Details>,
+    /// It has a waveform for the web player.
+    #[serde(default)]
+    pub has_wave: bool,
 }
 
 impl Remote {
@@ -510,10 +513,49 @@ pub(crate) fn back_up(clip: &crate::clips::Clip, details: &Details, replaces: Op
             crate::links::put(&lane, &put.url, &bytes, Some("application/octet-stream"), progress)?;
         }
         call::<serde_json::Value>("POST", &format!("/v1/cloud/clips/{}/complete", up.id), Some(serde_json::json!({ "etags": etags })))?;
+        // Its waveform, for the web player: not worth failing the backup
+        // over (it goes up later instead, see `App::send_waves`).
+        if let Err(e) = wave_of(&clip.path).and_then(|w| send_wave(&up.id, &w)) {
+            eprintln!("cloud: {}'s waveform didn't go up: {e}", up.id);
+        }
         Ok(up.id)
     })();
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+/// How many points a clip's waveform has for the web player: plenty for a
+/// timeline across a wide screen.
+const WAVE_POINTS: usize = 1024;
+
+/// A clip's sound, summarised for the web player (see
+/// [`crate::waveform::wave_bytes`]).
+pub(crate) fn wave_of(path: &Path) -> Result<Vec<u8>, String> {
+    let info = media::probe(path).map_err(|e| e.to_string())?;
+    // Its first sound is the mix in our clips, as the player plays it.
+    let Some(stream) = info.audio.first().map(|a| a.index) else { return Ok(crate::waveform::wave_bytes(&[])) };
+    let points = media::audio_summary(path, stream, info.duration, WAVE_POINTS).map_err(|e| format!("{e:#}"))?;
+    Ok(crate::waveform::wave_bytes(&points))
+}
+
+/// Send cloud clip `id`'s waveform up (it's kept with the clip).
+pub(crate) fn send_wave(id: &str, wave: &[u8]) -> Result<(), String> {
+    let token = token()?;
+    let res = agent(60)
+        .put(format!("{}/v1/cloud/clips/{id}/wave", api()))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/octet-stream")
+        .send(wave);
+    let mut res = res.map_err(|_| OFFLINE.to_owned())?;
+    match res.status().as_u16() {
+        200..=299 => Ok(()),
+        401 => {
+            crate::account::lost(&token);
+            Err("you're signed out".into())
+        }
+        404 => Err(NOT_THERE.into()),
+        _ => Err(error_of(&mut res)),
+    }
 }
 
 /// Upload a file encrypted, part by part as it's read.
@@ -1423,6 +1465,7 @@ mod tests {
             width: 1920,
             height: 1080,
             meta: None,
+            has_wave: false,
         };
         // Edited twice on another computer: v1 became v3, w1 became w2.
         index.follow_versions(&[remote("v3", &["v1", "v2"]), remote("other", &[]), remote("w2", &["w1"])]);
@@ -1474,6 +1517,7 @@ mod tests {
             width: 1920,
             height: 1080,
             meta: None,
+            has_wave: false,
         };
         index.follow_versions(&[remote("v2", &["v1"]), remote("w2", &["w1"]), remote("k2", &["k1"])]);
         let mut got: Vec<String> = Index::load(&lib).pending().map(str::to_owned).collect();
