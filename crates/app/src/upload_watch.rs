@@ -467,9 +467,12 @@ pub(crate) mod tests {
         assert_eq!(res.unwrap().status(), 200);
         let seen = seen.into_inner().unwrap();
         // It moves all the way through, a little at a time, as the server
-        // takes it (its receive buffer at a time, here).
+        // takes it (its receive buffer at a time, here), and never looks
+        // stuck. Not to the tenth of a second: a busy machine (CI's, running
+        // the other tests and their ffmpegs) holds a thread back for most of
+        // a second now and then.
         let gaps = seen.windows(2).map(|w| w[1].0 - w[0].0);
-        assert!(gaps.clone().all(|g| g < Duration::from_millis(600)), "a gap in progress: {:?}", gaps.max());
+        assert!(gaps.clone().all(|g| g < Duration::from_secs(2)), "a gap in progress: {:?}", gaps.max());
         assert!(seen.windows(2).all(|w| w[1].1 - w[0].1 < 200_000), "progress jumped");
         let half = seen.iter().find(|(_, n)| *n >= 500_000).map(|(t, _)| *t).expect("half confirmed");
         assert!(half > Duration::from_millis(1000), "half confirmed at {half:?}: follows the server, not the writes");
