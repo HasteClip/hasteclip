@@ -470,10 +470,16 @@ fn from_build_folder() -> bool {
 }
 
 /// The Cargo build folder (`target`) this copy runs from, if it's a build of
-/// your own.
+/// your own: the folder Cargo tagged as its own (`CACHEDIR.TAG`), or the one
+/// holding a build's bookkeeping (`debug/.fingerprint`). Cargo tags only a
+/// folder it makes, not one that was there already (a mounted volume, or
+/// CI's cache put back before the build).
 pub(crate) fn build_folder() -> Option<std::path::PathBuf> {
+    use std::path::Path;
     let exe = std::env::current_exe().ok()?;
-    exe.ancestors().skip(1).take(3).find(|dir| dir.join("CACHEDIR.TAG").is_file()).map(std::path::Path::to_path_buf)
+    let mut up = exe.ancestors().skip(1).take(3);
+    let tagged = up.clone().find(|dir| dir.join("CACHEDIR.TAG").is_file());
+    tagged.or_else(|| up.find(|dir| dir.join(".fingerprint").is_dir()).and_then(Path::parent)).map(Path::to_path_buf)
 }
 
 /// A build of your own, started while another HasteClip runs (the installed
