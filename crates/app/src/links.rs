@@ -2009,16 +2009,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("ClipAv1.mp4");
-        let made = media::ffmpeg()
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=128x128:r=30:d=1", "-f", "lavfi", "-i", "sine=f=440:d=1"])
-            .args(["-map", "0", "-map", "1", "-c:v", "libsvtav1", "-preset", "9", "-c:a", "aac", "-shortest"])
-            .arg(&clip)
-            .status()
-            .unwrap();
-        if !made.success() {
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
+        // With whichever AV1 encoder this ffmpeg has: SVT-AV1, else libaom's
+        // (the Windows release's ffmpeg has only that). Never skipped.
+        let made = [("libsvtav1", ["-preset", "9"]), ("libaom-av1", ["-cpu-used", "8"])].into_iter().any(|(encoder, speed)| {
+            media::ffmpeg()
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=128x128:r=30:d=1", "-f", "lavfi", "-i", "sine=f=440:d=1"])
+                .args(["-map", "0", "-map", "1", "-c:v", encoder])
+                .args(speed)
+                .args(["-c:a", "aac", "-shortest"])
+                .arg(&clip)
+                .status()
+                .unwrap()
+                .success()
+        });
+        assert!(made, "this ffmpeg makes no AV1 (neither SVT-AV1 nor libaom)");
         let info = media::probe(&clip).unwrap();
         assert_eq!(info.codec, media::VideoCodec::Av1);
         let progress = Progress::default();

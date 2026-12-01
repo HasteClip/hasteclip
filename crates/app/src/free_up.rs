@@ -311,7 +311,8 @@ impl App {
                 };
                 // Original: each clip as it is, for several; for one, what it is.
                 let original = |what: String| if many { Choice::new("Original").note("each clip's own") } else { Choice::new("Original").shown(format!("Original ({what})")).note(what) };
-                if capture::av1_support().any() {
+                // Where an export can make AV1 (found out at start).
+                if media::can_export_av1() == Some(true) {
                     row(ui, "Codec", &mut |ui| {
                         let opts = [ui_kit::Seg::from("Keep original"), ui_kit::Seg::from("AV1")];
                         let chosen = usize::from(s.codec == Some(media::OutputCodec::Av1));

@@ -210,30 +210,39 @@ pub(crate) fn rows(ui: &mut egui::Ui, info: &ClipInfo, edit: &mut Edit, form: Fo
     };
     let level = level_of(o);
     if form.cap_mb.is_none() {
-        let av1_offered = capture::av1_support().any() || info.codec == VideoCodec::Av1;
+        // AV1 where an export can make it, found out at start (till then, as
+        // the clip or this edit has it). Where it can't (an edit saved on
+        // another computer, an AV1 clip here), it's H.264, as the export
+        // makes it, and the menu says so: never AV1 shown as H.264.
+        let can_av1 = media::can_export_av1();
+        if can_av1 == Some(false) && o.resolved_codec(info) == VideoCodec::Av1 {
+            o.codec = Some(OutputCodec::H264);
+        }
+        let av1_offered = can_av1.unwrap_or(info.codec == VideoCodec::Av1 || o.codec == Some(OutputCodec::Av1));
         row(ui, "Codec", &mut |ui| {
-            let orig_label = match info.codec {
-                VideoCodec::Av1 => "Original (AV1)",
-                VideoCodec::H264 => "Original (H.264)",
-                VideoCodec::Other => "Original",
+            let mut codecs = Vec::new();
+            let mut choices = Vec::new();
+            // The clip's own: AV1 kept only where it can be made (an AV1
+            // export is always encoded again).
+            let original = match info.codec {
+                VideoCodec::Av1 => av1_offered.then(|| Choice::new("Original").shown("Original (AV1)")),
+                VideoCodec::H264 => Some(Choice::new("Original").shown("Original (H.264)")),
+                VideoCodec::Other => Some(Choice::new("Original")),
             };
-            let mut choices = vec![Choice::new("Original").shown(orig_label).note("keep clip's codec"), Choice::new("H.264").note("plays everywhere")];
+            if let Some(c) = original {
+                codecs.push(None);
+                choices.push(c.note("keep clip's codec"));
+            }
+            codecs.push(Some(OutputCodec::H264));
+            choices.push(Choice::new("H.264").note(if info.codec == VideoCodec::Av1 && !av1_offered { "no AV1 encoder here" } else { "plays everywhere" }));
             if av1_offered {
+                codecs.push(Some(OutputCodec::Av1));
                 choices.push(Choice::new("AV1").note("smaller files"));
             }
-            let at = match o.codec {
-                None => Some(0),
-                Some(OutputCodec::H264) => Some(1),
-                Some(OutputCodec::Av1) if av1_offered => Some(2),
-                Some(OutputCodec::Av1) => Some(1),
-            };
+            let at = codecs.iter().position(|c| *c == o.codec);
             let field = ChoiceField { id: &id("codec"), choices, custom: None, width: FIELD_W };
             if let Some(Chosen::Choice(i)) = field.show(ui, at, 0) {
-                o.codec = match i {
-                    0 => None,
-                    1 => Some(OutputCodec::H264),
-                    _ => Some(OutputCodec::Av1),
-                };
+                o.codec = codecs[i];
             }
         });
     }

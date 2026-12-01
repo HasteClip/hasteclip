@@ -391,13 +391,22 @@ pub fn prebuild(ctx: &egui::Context, source: &Path) {
 }
 
 /// Where the hardware decoder scrubs, proxies kept from before it did (up to
-/// 5 GB) are of no more use: delete them, in the background.
+/// 5 GB) are of no more use: deleted, once (before anything builds one).
+/// Those kept since are for clips it can't decode (AV1 where this computer
+/// doesn't, [`needs_proxy`]), and stay, under the cache's cap like any.
 pub fn forget_kept() {
-    if cfg!(hw_decode) {
-        std::thread::spawn(|| {
-            let _ = std::fs::remove_dir_all(cache::dir());
-        });
+    if !cfg!(hw_decode) {
+        return;
     }
+    let done = cache::dir().with_file_name("proxy-forgotten");
+    if done.exists() {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(cache::dir());
+    if let Some(parent) = done.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&done, b"");
 }
 
 pub struct Proxy {

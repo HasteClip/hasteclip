@@ -28,7 +28,10 @@ impl From<Encoder> for capture::EncoderMode {
     fn from(e: Encoder) -> Self {
         match e {
             Encoder::Auto => capture::EncoderMode::Auto,
-            Encoder::Hardware => capture::EncoderMode::HardwareOnly,
+            // As before AV1: the graphics card's encoder, and the CPU's if
+            // none works (a card still busy, a driver missing), rather than
+            // no recording at all.
+            Encoder::Hardware => capture::EncoderMode::Auto,
             Encoder::Software => capture::EncoderMode::Software,
         }
     }

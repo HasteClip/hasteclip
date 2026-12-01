@@ -481,12 +481,12 @@ impl App {
     /// encodes it, and its format.
     fn file_group(&mut self, ui: &mut egui::Ui, f: &Filter) {
         let lock = self.lock();
-        let av1 = capture::av1_support();
+        // Found out at start, off this thread: until then, the choice as it is.
+        let av1 = capture::av1_support_now();
         let mut locked_click = false;
         ui_kit::list(ui, "video_file", |l| {
             if f.shows(CODEC_WORDS) {
-                let effective = if av1.any() { self.settings.codec } else { settings::VideoCodec::H264 };
-                let (note, warn) = codec_note(effective, self.settings.encoder, av1);
+                let (note, warn) = codec_note(self.settings.codec, self.settings.encoder, av1);
                 let row = Row::new("Video codec")
                     .tip(
                         "Video codec",
@@ -496,9 +496,13 @@ impl App {
                     .warn(warn)
                     .locked(lock.clone());
                 let (_, c) = l.row(row, |ui| {
-                    let chosen = usize::from(effective == settings::VideoCodec::Av1);
+                    let chosen = usize::from(self.settings.codec == settings::VideoCodec::Av1);
                     let opts = [Seg::from("H.264"), Seg::from("AV1")];
-                    if let Some(i) = ui_kit::segmented_opts(ui, "video_codec", &opts, chosen, None, ui.is_enabled() && av1.any()) {
+                    // AV1 can be picked where something here records it; set
+                    // where nothing does (settings brought from another
+                    // computer), H.264 can be picked back (the note says why).
+                    let can = av1.is_some_and(|a| a.any()) || self.settings.codec == settings::VideoCodec::Av1;
+                    if let Some(i) = ui_kit::segmented_opts(ui, "video_codec", &opts, chosen, None, ui.is_enabled() && can) {
                         let next = if i == 0 { settings::VideoCodec::H264 } else { settings::VideoCodec::Av1 };
                         if next != self.settings.codec {
                             let old_rec = self.recommended_mbps();
@@ -513,7 +517,7 @@ impl App {
             if f.shows(QUALITY_WORDS) {
                 let per_min = human_bytes(self.estimated_bytes(60.0));
                 let rec = self.recommended_mbps();
-                let preset = rec.and_then(|r| [("Smaller", round_mbps(r as f64 * 0.5)), ("Balanced", r), ("High", round_mbps(r as f64 * 2.0))].into_iter().position(|(_, m)| m == self.settings.video_bitrate_mbps));
+                let preset = rec.and_then(|r| preset_index(self.settings.video_bitrate_mbps, r));
                 let quality_note = format!("{}about {per_min} per minute", if preset.is_some() { "" } else { "Your own bitrate, " });
                 let (_, c) = l.row(Row::new("Quality").tip("Quality", "How much detail each second gets. Fast motion needs more, and files grow with it. Balanced looks good in fast motion at this size and frame rate.").note(quality_note).locked(lock.clone()), |ui| self.quality_field(ui, rec, preset));
                 locked_click |= c;
@@ -532,10 +536,9 @@ impl App {
                 locked_click |= c;
             }
             if f.shows(FORMAT_WORDS) {
-                let av1_locked = av1.any() && self.settings.codec == settings::VideoCodec::Av1;
-                if av1_locked {
-                    self.settings.container = Container::Mp4;
-                }
+                // MP4 while recordings are AV1 (ffmpeg writes no AV1 into
+                // MOV); the format chosen is kept for H.264.
+                let av1_locked = self.recording_codec() == settings::VideoCodec::Av1;
                 let mut row = Row::new("File format").tip("File format", "MP4 plays everywhere. MOV is for QuickTime and Final Cut.").locked(lock.clone());
                 if av1_locked {
                     row = row.note("AV1 recordings are saved as MP4");
@@ -1325,12 +1328,38 @@ impl App {
         capture::frame_size(&self.video_source(), self.settings.video_size())
     }
 
-    /// A bitrate that looks good for the recorded size, frame rate, and codec,
-    /// in Mbps, rounded to something readable.
+    /// A bitrate that looks good for the recorded size, frame rate, and the
+    /// codec chosen, in Mbps, rounded to something readable.
     fn recommended_mbps(&self) -> Option<u32> {
         let (w, h) = self.recorded_size()?;
-        let codec = if capture::av1_support().any() { self.settings.codec } else { settings::VideoCodec::H264 };
-        Some(recommended_mbps_for(w, h, self.settings.fps, codec))
+        Some(recommended_mbps_for(w, h, self.settings.fps, self.settings.codec))
+    }
+
+    /// The codec recordings use: AV1 where it's chosen and something here
+    /// records it with the encoder chosen ([`records_av1`]), else H.264 (the
+    /// note under Video codec says so). Not found out yet (it is at start):
+    /// AV1, and the capture makes H.264 itself where no AV1 encoder starts.
+    pub(crate) fn recording_codec(&self) -> settings::VideoCodec {
+        match (self.settings.codec, capture::av1_support_now()) {
+            (settings::VideoCodec::Av1, Some(av1)) if !records_av1(av1, self.settings.encoder) => settings::VideoCodec::H264,
+            (codec, _) => codec,
+        }
+    }
+
+    /// The bitrate recordings use, in Mbps: the one set, or where AV1 is set
+    /// but recordings are H.264 ([`Self::recording_codec`]), its H.264 match:
+    /// a quality preset the same preset, any other bitrate the same detail.
+    pub(crate) fn recording_mbps(&self) -> u32 {
+        let (set, used) = (self.settings.codec, self.recording_codec());
+        let mbps = self.settings.video_bitrate_mbps;
+        if set == used {
+            return mbps;
+        }
+        let rec = |c| self.recorded_size().map(|(w, h)| recommended_mbps_for(w, h, self.settings.fps, c));
+        match (rec(set).and_then(|r| preset_index(mbps, r)), rec(used)) {
+            (Some(i), Some(r)) => presets_for(r)[i],
+            _ => ((mbps as f64 * bits_per_pixel(used) / bits_per_pixel(set)).round() as u32).max(1),
+        }
     }
 
     /// One shortcut: its keys as keycaps (click, then press new ones), and
@@ -1406,7 +1435,7 @@ impl App {
     /// on average, spending less on a still screen and more on fast motion.
     fn estimated_bytes(&self, secs: f64) -> f64 {
         let tracks = capture::sources::track_layout(&self.capture_sources()).0.len() as f64;
-        let bits_per_s = self.settings.video_bitrate_mbps as f64 * 1e6 + tracks * capture::AUDIO_BITRATE as f64;
+        let bits_per_s = self.recording_mbps() as f64 * 1e6 + tracks * capture::AUDIO_BITRATE as f64;
         // ~1% for the container.
         bits_per_s / 8.0 * secs * 1.01
     }
@@ -1939,36 +1968,64 @@ pub(crate) fn round_mbps(mbps: f64) -> u32 {
     if mbps < 20.0 { (mbps.round() as u32).max(2) } else { ((mbps / 5.0).round() * 5.0) as u32 }
 }
 
-pub(crate) fn recommended_mbps_for(w: u32, h: u32, fps: u32, codec: settings::VideoCodec) -> u32 {
-    let bpp = match codec {
+/// Bits a pixel a frame that Balanced gives `codec`.
+fn bits_per_pixel(codec: settings::VideoCodec) -> f64 {
+    match codec {
         settings::VideoCodec::H264 => 0.12,
         settings::VideoCodec::Av1 => 0.075,
-    };
-    round_mbps(w as f64 * h as f64 * fps as f64 * bpp / 1e6)
+    }
+}
+
+pub(crate) fn recommended_mbps_for(w: u32, h: u32, fps: u32, codec: settings::VideoCodec) -> u32 {
+    round_mbps(w as f64 * h as f64 * fps as f64 * bits_per_pixel(codec) / 1e6)
+}
+
+/// The quality presets for the recommended (Balanced) bitrate `r`:
+/// Smaller, Balanced and High.
+fn presets_for(r: u32) -> [u32; 3] {
+    [round_mbps(r as f64 * 0.5), r, round_mbps(r as f64 * 2.0)]
+}
+
+/// Which preset `mbps` is for the recommended bitrate `r`: Balanced first
+/// where two are the same (a small picture's Smaller rounds up to 2, as
+/// Balanced may), so Balanced carries over as Balanced.
+fn preset_index(mbps: u32, r: u32) -> Option<usize> {
+    let presets = presets_for(r);
+    [1, 0, 2].into_iter().find(|&i| presets[i] == mbps)
 }
 
 fn carry_over_preset_mbps(current: u32, old_rec: Option<u32>, new_rec: Option<u32>) -> u32 {
     let Some((old, new)) = old_rec.zip(new_rec) else { return current };
-    let presets_for = |r: u32| [round_mbps(r as f64 * 0.5), r, round_mbps(r as f64 * 2.0)];
-    match presets_for(old).iter().position(|&m| m == current) {
-        Some(idx) => presets_for(new)[idx],
-        None => current,
+    preset_index(current, old).map_or(current, |i| presets_for(new)[i])
+}
+
+/// Whether AV1 is recorded here with `encoder`: Hardware takes the graphics
+/// card's encoder, Software SVT-AV1 on the CPU, Automatic either.
+pub(crate) fn records_av1(av1: capture::Av1Support, encoder: settings::Encoder) -> bool {
+    match encoder {
+        settings::Encoder::Auto => av1.any(),
+        settings::Encoder::Hardware => av1.hardware,
+        settings::Encoder::Software => av1.software,
     }
 }
 
-fn codec_note(codec: settings::VideoCodec, encoder: settings::Encoder, av1: capture::Av1Support) -> (&'static str, bool) {
+/// What Video codec says under it, and whether it's a warning: where AV1
+/// is set but recordings are H.264, why.
+fn codec_note(codec: settings::VideoCodec, encoder: settings::Encoder, av1: Option<capture::Av1Support>) -> (&'static str, bool) {
+    let av1_set = codec == settings::VideoCodec::Av1;
+    let Some(av1) = av1 else { return ("Looking for AV1 encoders…", false) };
+    if !capture::AV1_RECORDING {
+        return (if av1_set { "AV1 recording isn't on macOS yet: recordings are H.264" } else { "AV1 recording isn't on macOS yet" }, av1_set);
+    }
     if !av1.any() {
-        if cfg!(target_os = "macos") {
-            return ("Macs don't have a hardware AV1 encoder", false);
-        }
-        return ("No AV1 encoder is available on this computer", false);
+        return (if av1_set { "No AV1 encoder works on this computer: recordings are H.264" } else { "No AV1 encoder works on this computer" }, av1_set);
     }
     match codec {
         settings::VideoCodec::H264 => ("Plays everywhere", false),
         settings::VideoCodec::Av1 => match encoder {
-            settings::Encoder::Hardware if !av1.hardware => ("Your graphics card doesn't encode AV1; choose Automatic or Software under Encoder", true),
-            settings::Encoder::Auto if !av1.hardware && av1.software => ("Your graphics card doesn't encode AV1; uses CPU encoding", true),
-            settings::Encoder::Software if !av1.software => ("Software AV1 encoder isn't available; choose Automatic or Hardware", true),
+            settings::Encoder::Hardware if !av1.hardware => ("Your graphics card doesn't encode AV1: recordings are H.264 (Automatic or Software under Encoder records AV1 on the CPU)", true),
+            settings::Encoder::Auto if !av1.hardware => ("Your graphics card doesn't encode AV1: the CPU encodes it", true),
+            settings::Encoder::Software if !av1.software => ("No software AV1 encoder here: recordings are H.264 (Automatic or Hardware under Encoder records AV1)", true),
             _ => ("About 35% smaller files at the same quality", false),
         },
     }
@@ -2041,6 +2098,23 @@ mod search_tests {
         assert_eq!(carry_over_preset_mbps(15, Some(h264), Some(av1)), 9);
         assert_eq!(carry_over_preset_mbps(30, Some(h264), Some(av1)), 18);
         assert_eq!(carry_over_preset_mbps(42, Some(h264), Some(av1)), 42);
+        // 720p30: AV1's Smaller rounds up to its Balanced (2 Mbps both), and
+        // Balanced still carries over as Balanced, there and back.
+        let (h264, av1) = (recommended_mbps_for(1280, 720, 30, settings::VideoCodec::H264), recommended_mbps_for(1280, 720, 30, settings::VideoCodec::Av1));
+        assert_eq!((h264, av1), (3, 2));
+        assert_eq!(preset_index(2, av1), Some(1));
+        assert_eq!(carry_over_preset_mbps(2, Some(av1), Some(h264)), 3);
+        assert_eq!(carry_over_preset_mbps(3, Some(h264), Some(av1)), 2);
+    }
+
+    /// AV1 is recorded with an encoder that has it: Automatic takes either.
+    #[test]
+    fn which_encoder_records_av1() {
+        let card = capture::Av1Support { hardware: true, software: false };
+        let cpu = capture::Av1Support { hardware: false, software: true };
+        assert!(records_av1(card, settings::Encoder::Auto) && records_av1(card, settings::Encoder::Hardware) && !records_av1(card, settings::Encoder::Software));
+        assert!(records_av1(cpu, settings::Encoder::Auto) && !records_av1(cpu, settings::Encoder::Hardware) && records_av1(cpu, settings::Encoder::Software));
+        assert!(!records_av1(capture::Av1Support::default(), settings::Encoder::Auto));
     }
 
     /// Every group is on one pane, and the search finds what moved in with
