@@ -2605,6 +2605,7 @@ impl App {
 
     fn viewer_page(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let delete_label = self.viewer.as_ref().map(|v| self.delete_word(&[v.clip().to_path_buf()])).unwrap_or_default();
+        let delete_from_cloud = self.viewer.as_ref().and_then(|v| self.clips.iter().find(|c| c.path == v.clip())).is_some_and(|c| self.can_delete_from_cloud(c));
         let saving = self.viewer.as_ref().and_then(|v| self.renders.iter().find(|j| !j.as_new && j.source == v.clip())).map(|j| j.progress());
         let link = self.viewer.as_ref().and_then(|v| self.link_state(v.clip())).map(|s| {
             use egui_phosphor::regular as icon;
@@ -2638,6 +2639,7 @@ impl App {
             position: at.map(|i| (i + 1, list.len())),
             collections,
             delete_label,
+            delete_from_cloud,
             saving,
             linked: self.links.get(v.clip()).is_some(),
             link,
@@ -2711,6 +2713,10 @@ impl App {
             viewer::ViewerOutcome::Delete => {
                 let clip = v.clip().to_path_buf();
                 self.delete_clips(&[clip]);
+            }
+            viewer::ViewerOutcome::DeleteFromCloud => {
+                let clip = v.clip().to_path_buf();
+                self.confirm_from_cloud = Some(vec![clip]);
             }
             viewer::ViewerOutcome::FreeUp => {
                 let clip = v.clip().to_path_buf();

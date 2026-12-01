@@ -373,8 +373,14 @@ impl Account {
         }
     }
 
-    /// The web app (app.hasteclip.com), where people sign in and their
-    /// account page is.
+    /// Look at the account again now (something changed elsewhere: the
+    /// plan, say).
+    pub(crate) fn look_now(&mut self) {
+        self.looked = None;
+    }
+
+    /// The web app (clips.hasteclip.com, the shared clips' site too), where
+    /// people sign in and their account page is.
     pub(crate) fn account_url(&self) -> String {
         if let Some(me) = &self.me {
             return me.account_url.clone();
@@ -382,7 +388,7 @@ impl Account {
         if let Ok(u) = std::env::var("HASTECLIP_APP") {
             return u.trim_end_matches('/').to_owned();
         }
-        "https://app.hasteclip.com".into()
+        "https://clips.hasteclip.com".into()
     }
 
     /// Buy `plan`, billed every `interval` (`month` or `year`): Checkout

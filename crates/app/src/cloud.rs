@@ -299,6 +299,10 @@ pub(crate) struct Remote {
     /// by their names.
     #[serde(default)]
     pub held_on: Vec<String>,
+    /// Its details' version: a change made from it is saved only if it's
+    /// still the latest (else the server says so, and it's merged first).
+    #[serde(default)]
+    pub meta_version: i64,
 }
 
 fn everywhere() -> bool {
@@ -476,8 +480,27 @@ pub(crate) fn play_links(id: &str) -> Result<(String, Option<String>), String> {
     Ok((format!("{base}{}", l.video), l.original.map(|o| format!("{base}{o}"))))
 }
 
-pub(crate) fn rename(id: &str, details: &Details) -> Result<(), String> {
-    call::<serde_json::Value>("PATCH", &format!("/v1/cloud/clips/{id}"), Some(serde_json::json!({ "meta": details }))).map(drop)
+/// The clip's details were saved since the version a change was made from
+/// (on another computer, or the web): merged with those first, it goes
+/// again.
+pub(crate) const MOVED_ON: &str = "its details changed elsewhere meanwhile";
+
+/// New details for clip `id`, made from `version` of its details (the
+/// list's): saved since, it's [`MOVED_ON`].
+pub(crate) fn rename(id: &str, details: &Details, version: Option<i64>) -> Result<(), String> {
+    let token = token()?;
+    let body = serde_json::json!({ "meta": details, "version": version });
+    let mut res = agent(60).patch(&format!("{}/v1/cloud/clips/{id}", api())).header("Authorization", &format!("Bearer {token}")).send_json(body).map_err(|_| OFFLINE.to_owned())?;
+    match res.status().as_u16() {
+        401 => {
+            crate::account::lost(&token);
+            Err("you're signed out".into())
+        }
+        404 => Err(NOT_THERE.into()),
+        409 => Err(MOVED_ON.into()),
+        s if !(200..300).contains(&s) => Err(error_of(&mut res)),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -906,6 +929,11 @@ pub(crate) struct Home {
     /// as a clip's [`Entry::synced`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced: Option<Details>,
+    /// The file it was here, when it went from this computer without the
+    /// app (deleted in a file manager, say): put back (from the Bin), it's
+    /// this clip again, not a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<Version>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1025,7 +1053,8 @@ impl Index {
     pub fn set_home(&mut self, id: &str, clip: &Path, from: String) {
         let Some(at) = self.key(clip) else { return };
         let synced = self.homes.get(id).and_then(|h| h.synced.clone());
-        let home = Home { at, from, synced };
+        let version = self.homes.get(id).and_then(|h| h.version);
+        let home = Home { at, from, synced, version };
         if self.homes.get(id) != Some(&home) {
             self.homes.insert(id.to_owned(), home);
             self.changes += 1;
@@ -1054,10 +1083,35 @@ impl Index {
     pub fn moved_to_cloud(&mut self, clip: &Path, from: String) {
         let Some(k) = self.key(clip) else { return };
         if let Some(e) = self.clips.remove(&k) {
-            self.homes.insert(e.id, Home { at: k, from, synced: e.synced });
+            self.homes.insert(e.id, Home { at: k, from, synced: e.synced, version: None });
             self.changes += 1;
             self.save();
         }
+    }
+
+    /// The file at `clip` went from this computer without the app (deleted
+    /// in a file manager, say), and its clip's in the cloud: its card stays,
+    /// as one only in the cloud, as Keep only in the cloud leaves it. Put
+    /// back as it was, it's this clip again ([`Index::put_back`]).
+    pub fn file_gone(&mut self, clip: &Path, from: String) {
+        let Some(k) = self.key(clip) else { return };
+        if let Some(e) = self.clips.remove(&k) {
+            self.homes.insert(e.id, Home { at: k, from, synced: e.synced, version: e.version });
+            self.changes += 1;
+            self.save();
+        }
+    }
+
+    /// A file at `clip` that's the one a card only in the cloud was when it
+    /// went from here (put back from the Bin): that clip here again, by id.
+    pub fn put_back(&mut self, clip: &Path, version: Version) -> Option<String> {
+        let k = self.key(clip)?;
+        let id = self.homes.iter().find(|(_, h)| h.at == k && h.version == Some(version)).map(|(id, _)| id.clone())?;
+        let home = self.homes.remove(&id)?;
+        self.clips.insert(k, Entry { id: id.clone(), version: Some(version), synced: home.synced, used: Some(now_secs()), ..Entry::default() });
+        self.changes += 1;
+        self.save();
+        Some(id)
     }
 
     /// It was opened (or came here) just now.
@@ -1074,6 +1128,11 @@ impl Index {
     /// to Recently deleted at once (Undo restores it).
     pub fn deleted_cloud_only(&mut self, clip: &Path, id: &str) {
         let Some(key) = self.key(clip) else { return };
+        // Its collections and markers go from here with it: restored, its
+        // card takes the cloud's again (not "agreed on already").
+        if let Some(h) = self.homes.get_mut(id) {
+            h.synced = None;
+        }
         self.deleted.push(Gone { key, entry: Entry::new(id.to_owned(), None), at: now_secs(), cloud_only: true, sent: false });
         self.changes += 1;
         self.save();
@@ -1408,6 +1467,46 @@ mod tests {
     }
 
     #[test]
+    fn a_file_gone_without_the_app_stays_a_card_and_comes_back_as_itself() {
+        let dir = std::env::temp_dir().join(format!("hasteclip-cloud-gone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut idx = Index::load(&dir);
+        let a = dir.join("CS2").join("ace.mp4");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        std::fs::write(&a, "ace").unwrap();
+        let v = Version::of(&a).unwrap();
+        idx.set(&a, Entry::new("c1".into(), Some(v)));
+        // Deleted in a file manager: its card stays, only in the cloud.
+        idx.file_gone(&a, "CS2/ace.mp4".into());
+        assert!(idx.get(&a).is_none() && !idx.ids().contains("c1"));
+        assert_eq!(idx.home_of("c1"), Some(a.clone()));
+        // A different file there isn't it.
+        let other = dir.join("other.mp4");
+        std::fs::write(&other, "something else").unwrap();
+        assert_eq!(idx.put_back(&a, Version::of(&other).unwrap()), None);
+        // Put back from the Bin as it was: that clip again, not a new one.
+        assert_eq!(idx.put_back(&a, v).as_deref(), Some("c1"));
+        assert_eq!(idx.get(&a).map(|e| (e.id.as_str(), e.version)), Some(("c1", Some(v))));
+        assert_eq!(idx.home_of("c1"), None);
+    }
+
+    #[test]
+    fn a_cloud_card_deleted_here_takes_the_clouds_details_when_restored() {
+        let dir = std::env::temp_dir().join(format!("hasteclip-cloud-agreed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut idx = Index::load(&dir);
+        let a = dir.join("CS2").join("ace.mp4");
+        idx.set_home("c1", &a, "CS2/ace.mp4".into());
+        idx.set_home_synced("c1", Details { title: "Ace".into(), collections: vec!["best".into()], ..Details::default() });
+        assert!(idx.home_synced("c1").is_some());
+        // Deleted here (its collections and markers go from here with it):
+        // nothing's agreed on any more, so restored, it takes the cloud's.
+        idx.deleted_cloud_only(&a, "c1");
+        assert!(idx.home_synced("c1").is_none());
+        assert_eq!(idx.home_of("c1"), Some(a), "its card would come back where it was");
+    }
+
+    #[test]
     fn the_index_follows_and_holds_deletes_for_undo() {
         let dir = std::env::temp_dir().join(format!("hasteclip-cloud-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1596,6 +1695,7 @@ mod tests {
             has_wave: false,
             deleted_everywhere: true,
             held_on: Vec::new(),
+            meta_version: 0,
         };
         // Edited twice on another computer: v1 became v3, w1 became w2.
         index.follow_versions(&[remote("v3", &["v1", "v2"]), remote("other", &[]), remote("w2", &["w1"])]);
@@ -1650,6 +1750,7 @@ mod tests {
             has_wave: false,
             deleted_everywhere: true,
             held_on: Vec::new(),
+            meta_version: 0,
         };
         index.follow_versions(&[remote("v2", &["v1"]), remote("w2", &["w1"]), remote("k2", &["k1"])]);
         let mut got: Vec<String> = Index::load(&lib).pending().map(str::to_owned).collect();

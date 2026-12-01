@@ -61,6 +61,8 @@ pub enum ViewerOutcome {
     NewCollection,
     /// Delete the clip (to the Recycle Bin, or for good after asking).
     Delete,
+    /// "Delete from the cloud?" for the clip.
+    DeleteFromCloud,
     /// Ask how to free up the space its original takes.
     FreeUp,
     /// The picture was dragged: hand the clip to the OS to drop into an app.
@@ -83,6 +85,9 @@ pub struct Nav {
     pub collections: Vec<(String, String, bool)>,
     /// What deleting does, for its button: "Move to Recycle Bin" or "Delete…".
     pub delete_label: String,
+    /// "Delete from cloud…" is offered: the clip's in the cloud, and stays on
+    /// a computer (this one, or another).
+    pub delete_from_cloud: bool,
     /// The clip's edit being saved, 0..=1.
     pub saving: Option<f32>,
     /// The clip has a share link.
@@ -632,6 +637,9 @@ impl Viewer {
                             out = ViewerOutcome::Keys;
                         }
                         crate::ui_kit::menu_sep(ui);
+                    }
+                    if nav.delete_from_cloud && Item::new("Delete from cloud…").icon(icon::CLOUD_X).danger().enabled(ready).show(ui).clicked() {
+                        out = ViewerOutcome::DeleteFromCloud;
                     }
                     let del_key = Some(vec![if cfg!(target_os = "macos") { icon::BACKSPACE.to_owned() } else { "Del".to_owned() }]);
                     if Item::new(nav.delete_label.clone()).icon(icon::TRASH).danger().enabled(ready).keys(del_key).show(ui).clicked() {

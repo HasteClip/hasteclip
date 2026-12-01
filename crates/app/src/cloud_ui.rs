@@ -255,6 +255,12 @@ pub(crate) struct CloudState {
     /// signed out), and whether the server doesn't give it (an older one).
     watch: Option<Watch>,
     unwatched: bool,
+    /// Clips asked to be backed up before the list was in.
+    back_up_waiting: Vec<PathBuf>,
+    /// Files of clips in the cloud that went from this computer without the
+    /// app (a file manager), and since when (see `files_gone`).
+    missing: HashMap<PathBuf, Instant>,
+    missing_checked: Option<Instant>,
 }
 
 impl CloudState {
@@ -298,6 +304,9 @@ impl CloudState {
             held_checked: None,
             watch: None,
             unwatched: false,
+            back_up_waiting: Vec::new(),
+            missing: HashMap::new(),
+            missing_checked: None,
         }
     }
 
@@ -398,6 +407,7 @@ impl App {
         self.due_deletes(ctx);
         self.deleted_elsewhere(ctx);
         self.send_held(ctx);
+        self.files_gone();
         self.jobs_done(ctx);
         self.made_smaller();
         self.queue_backups();
@@ -461,6 +471,11 @@ impl App {
                 if fresh && let Some(r) = self.cloud.removing.take() {
                     self.finish_removing(&r.paths);
                 }
+                // Backed up before the list was in.
+                if !self.cloud.back_up_waiting.is_empty() {
+                    let waiting = std::mem::take(&mut self.cloud.back_up_waiting);
+                    self.back_up(&waiting);
+                }
             }
             Err(e) if fresh => {
                 self.cloud.removing = None;
@@ -503,6 +518,52 @@ impl App {
         }
         if changed {
             self.cloud.look_soon();
+            // A plan change is one too: the account's looked at again.
+            self.account.look_now();
+        }
+    }
+
+    /// Clips in the cloud whose files went from this computer without the
+    /// app (deleted in a file manager, say): gone for ten seconds, their
+    /// cards stay, as clips only in the cloud (their files put back, they're
+    /// those clips again); ones the cloud doesn't have now are forgotten.
+    /// Not while the library's folder isn't there (a drive taken out), nor
+    /// when most of them are gone at once (a network folder away).
+    fn files_gone(&mut self) {
+        if !cloud::due(self.cloud.missing_checked, Duration::from_secs(5)) {
+            return;
+        }
+        self.cloud.missing_checked = Some(Instant::now());
+        if self.cloud.remote.is_none() || !self.settings.output_dir.is_dir() {
+            self.cloud.missing.clear();
+            return;
+        }
+        let entries: Vec<(PathBuf, String)> = self.cloud.index.all().map(|(p, e)| (p, e.id.clone())).collect();
+        let coming = |p: &Path| self.cloud.down.as_ref().is_some_and(|j| matches!(&j.doing, Doing::Download { to, .. } if to == p));
+        let gone: Vec<(PathBuf, String)> = entries.into_iter().filter(|(p, _)| !p.exists() && !coming(p) && !self.renders.iter().any(|r| &r.dest == p || &r.source == p)).collect();
+        if gone.len() > 3 && gone.len() * 2 > self.cloud.index.all().count() {
+            self.cloud.missing.clear();
+            return;
+        }
+        let now = Instant::now();
+        self.cloud.missing.retain(|p, _| gone.iter().any(|(g, _)| g == p));
+        let mut changed = false;
+        for (p, id) in gone {
+            let since = *self.cloud.missing.entry(p.clone()).or_insert(now);
+            if now.duration_since(since) < Duration::from_secs(10) {
+                continue;
+            }
+            self.cloud.missing.remove(&p);
+            if self.cloud.remote_of(&id).is_some_and(Remote::live) {
+                let place = place_in_library(&self.settings.output_dir, &p);
+                self.cloud.index.file_gone(&p, place);
+            } else {
+                self.cloud.index.forget(&p);
+            }
+            changed = true;
+        }
+        if changed {
+            self.refresh_clips();
         }
     }
 
@@ -539,6 +600,14 @@ impl App {
                             }
                             // Deleted, or replaced by a new version, meanwhile.
                             Err(e) if e == cloud::NOT_THERE => self.cloud.index.set_pending(&id, false),
+                            // Saved elsewhere since (another computer, the
+                            // web): a new list now, merged, then it goes
+                            // again, so both changes are kept.
+                            Err(e) if e == cloud::MOVED_ON => {
+                                self.cloud.details_failed = Some(Instant::now());
+                                self.cloud.details_due.insert(id, Instant::now());
+                                self.cloud.look_soon();
+                            }
                             // Not reachable: again in a while (a newer change
                             // goes when it's due), with a new list.
                             Err(_) => {
@@ -766,10 +835,18 @@ impl App {
             if self.renders.iter().any(|r| r.dest == c.path || r.source == c.path) {
                 continue;
             }
-            let up = self.cloud.index.get(&c.path);
+            let up = self.cloud.index.get(&c.path).cloned();
             // A newer version's on its way here: this one isn't what changed.
             // Deleted from the cloud, kept here: not backed up by itself.
-            if up.is_some_and(|e| e.behind || e.kept_out) {
+            if up.as_ref().is_some_and(|e| e.behind || e.kept_out) {
+                continue;
+            }
+            // Put back from the Bin where it was, as it was: its clip again,
+            // not a new one.
+            if up.is_none()
+                && let Some(v) = Version::of(&c.path)
+                && self.cloud.index.put_back(&c.path, v).is_some()
+            {
                 continue;
             }
             if up.is_none_or(|e| e.version.is_some() && e.version != Version::of(&c.path)) {
@@ -875,6 +952,14 @@ impl App {
 
     fn up_done(&mut self, doing: Option<Doing>, result: Result<Done, String>) {
         match result {
+            Ok(Done::BackedUp { path, id, version, details }) if !path.exists() => {
+                // Deleted while it went up: its cloud copy goes too (to
+                // Recently deleted), as the clip went everywhere.
+                let _ = details;
+                let _ = version;
+                let ctx = self.ctx();
+                self.cloud_request(&ctx, format!("gone:{id}"), move || cloud::delete(&id, false));
+            }
             Ok(Done::BackedUp { path, id, version, details }) => {
                 // When it was last used stays (backing it up isn't using
                 // it), or it's now if it's open.
@@ -972,7 +1057,10 @@ impl App {
     /// Clips here the cloud has newer versions of: into the queue, to take
     /// their places.
     fn queue_newer(&mut self) {
-        let behind: Vec<(PathBuf, String)> = self.cloud.index.all().filter(|(_, e)| e.behind).map(|(p, e)| (p, e.id.clone())).collect();
+        // Not one that's in Recently deleted (deleted after it was made):
+        // what's here then is the deleted clip's to keep or put in the Bin.
+        let behind: Vec<(PathBuf, String)> =
+            self.cloud.index.all().filter(|(_, e)| e.behind && self.cloud.remote_of(&e.id).is_some_and(Remote::live)).map(|(p, e)| (p, e.id.clone())).collect();
         for (to, id) in behind {
             let doing = Doing::Download { id, to, why: Why::Newer };
             if !self.cloud.down_queue.contains(&doing) && self.cloud.down.as_ref().is_none_or(|j| j.doing != doing) {
@@ -1154,6 +1242,13 @@ impl App {
     /// cloud and kept here comes back out of Recently deleted, if it's there
     /// as it is here; otherwise it goes up again.
     pub(crate) fn back_up(&mut self, paths: &[PathBuf]) {
+        // What the cloud has isn't known yet (just started): once it is,
+        // one in Recently deleted comes back out instead of going up again.
+        if self.cloud.remote.is_none() {
+            self.cloud.back_up_waiting.extend(paths.iter().cloned());
+            self.cloud.look_soon();
+            return;
+        }
         let ctx = self.ctx();
         for p in paths {
             self.cloud.failed.remove(p);
@@ -1429,7 +1524,9 @@ impl App {
                     let details = *details;
                     self.cloud.details_sent.insert(id.clone(), details.clone());
                     let i = id.clone();
-                    self.cloud_request(ctx, format!("details:{id}"), move || cloud::rename(&i, &details));
+                    // Made from the cloud's details as the list has them.
+                    let version = self.cloud.remote_of(&id).map(|r| r.meta_version);
+                    self.cloud_request(ctx, format!("details:{id}"), move || cloud::rename(&i, &details, version));
                     going += 1;
                 }
                 Outgoing::Wait => {
