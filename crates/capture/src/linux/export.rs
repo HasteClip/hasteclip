@@ -8,7 +8,8 @@
 //! they're encoded by the recording's encoders (NVIDIA's, or the card's
 //! through Vulkan Video) into our MP4 writer; or, for a file that has to
 //! fit a size, read back and encoded by x264 through ffmpeg (the best in
-//! few bits). The sound is added after, by `media`, as before.
+//! few bits). AV1 only by NVIDIA's encoder, and not to fit a size: ffmpeg
+//! makes it otherwise. The sound is added after, by `media`, as before.
 //!
 //! ffmpeg's filters and x264 did all of it on the CPU: a minute of 1440p60
 //! made 1080p took 49 s, and blending 22 s of 540 fps down to 60, 64 s.
@@ -40,7 +41,10 @@ use crate::{Crop, Framing, ScreenPlacement};
 /// can't be made here (no graphics card to work on, a file the decoder
 /// can't open): ffmpeg makes it then.
 pub(crate) fn render_video(job: &Job, dest: &Path, progress: &dyn Fn(f32)) -> Result<bool> {
-    if job.codec == crate::VideoCodec::Av1 {
+    // AV1 by NVIDIA's encoder; not to fit a size, which ffmpeg's encoders
+    // keep under with a ceiling, as x264 does H.264's. ffmpeg makes the rest.
+    let only = std::env::var("HASTECLIP_ENCODER").ok();
+    if job.codec == crate::VideoCodec::Av1 && (job.fit || only.is_some_and(|o| o != "nvenc") || !super::nvenc::av1_works()) {
         return Ok(false);
     }
     let Some(card) = gpu::gpu() else { return Ok(false) };
@@ -664,18 +668,28 @@ enum Encoder {
 impl Encoder {
     fn start(job: &Job, src: &dyn Nv12Source, partial: &Path) -> Result<Self> {
         let (w, h) = job.size;
-        if !job.fit {
-            // NVIDIA's encoder makes B-frames (up to 3, so frames are shown up
-            // to 3 after they're decoded); Vulkan Video's here doesn't.
-            let writer = |reorder: u32| {
-                let spec = Spec { width: w, height: h, fps: job.out_fps, audio_titles: Vec::new(), audio_bitrate: 0, comment: String::new(), mov: false, reorder };
-                Writer::record(partial.to_path_buf(), Layout { spec }, job.out_fps)
+        // NVIDIA's encoder makes B-frames for H.264 (up to 3, so frames are
+        // shown up to 3 after they're decoded); for AV1, and Vulkan Video's
+        // here, none.
+        let writer = |reorder: u32| {
+            let spec = Spec { width: w, height: h, fps: job.out_fps, audio_titles: Vec::new(), audio_bitrate: 0, comment: String::new(), mov: false, reorder };
+            Writer::record(partial.to_path_buf(), Layout { spec }, job.out_fps)
+        };
+        // AV1: NVIDIA's encoder alone (`render_video` comes here only where
+        // it works; failing, ffmpeg makes it).
+        if job.codec == crate::VideoCodec::Av1 {
+            let wr = writer(0);
+            return match Nvenc::start(w, h, job.out_fps, job.kbps, crate::VideoCodec::Av1, wr.tx.clone(), Some(src), true)? {
+                Some(e) => Ok(Self::Nvenc(e, wr)),
+                None => bail!("NVIDIA's encoder doesn't make AV1 here"),
             };
+        }
+        if !job.fit {
             let only = std::env::var("HASTECLIP_ENCODER").ok();
             let wanted = |name: &str| only.as_deref().is_none_or(|o| o == name);
             if wanted("nvenc") {
                 let wr = writer(3);
-                match Nvenc::start(w, h, job.out_fps, job.kbps, wr.tx.clone(), Some(src), true) {
+                match Nvenc::start(w, h, job.out_fps, job.kbps, crate::VideoCodec::H264, wr.tx.clone(), Some(src), true) {
                     Ok(Some(e)) => return Ok(Self::Nvenc(e, wr)),
                     Ok(None) => {}
                     Err(e) => eprintln!("export: NVIDIA's encoder didn't start: {e:#}"),

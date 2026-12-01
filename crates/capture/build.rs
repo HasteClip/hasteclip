@@ -6,7 +6,10 @@
 //!
 //! And the NVENC shim for recording (`src/linux/nvenc.c`) and the CUDA one
 //! for decoding on NVIDIA's card (`src/linux/cuda.c`), against NVIDIA's
-//! headers in `src/linux/ffnvcodec/`: nothing to install.
+//! headers in `src/linux/ffnvcodec/`: nothing to install. The NVENC shim is
+//! built twice: for H.264 against those (API 11.1), and for AV1
+//! (`src/linux/nvenc_av1.c`) against API 12.0's (`src/linux/ffnvcodec12/`),
+//! its functions named `hcnv_av1_*`.
 
 use std::path::{Path, PathBuf};
 
@@ -15,9 +18,12 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=src/linux/nvenc.c");
+    println!("cargo:rerun-if-changed=src/linux/nvenc_av1.c");
     println!("cargo:rerun-if-changed=src/linux/cuda.c");
     println!("cargo:rerun-if-changed=src/linux/ffnvcodec");
+    println!("cargo:rerun-if-changed=src/linux/ffnvcodec12");
     cc::Build::new().file("src/linux/nvenc.c").compile("hcnvenc");
+    cc::Build::new().file("src/linux/nvenc_av1.c").compile("hcnvenc_av1");
     cc::Build::new().file("src/linux/cuda.c").compile("hccuda");
 
     println!("cargo:rerun-if-changed=src/linux/avdec.c");
