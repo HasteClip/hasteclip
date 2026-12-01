@@ -823,7 +823,7 @@ impl Ready {
             self.toggle_play();
             self.flash_play = Some((self.player.is_playing(), Instant::now()));
         }
-        if let Some(e) = &self.player.audio_error {
+        if let Some(e) = self.player.audio_error() {
             ui.colored_label(ui.visuals().warn_fg_color, format!("No sound: {e}"));
         }
     }

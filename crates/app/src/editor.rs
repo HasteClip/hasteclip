@@ -811,7 +811,7 @@ impl Ready {
 
         // --- Timeline: ruler, video and sound lanes on one time axis ---
         self.timeline(ui, timeline);
-        if let Some(e) = &self.player.audio_error {
+        if let Some(e) = self.player.audio_error() {
             ui.colored_label(crate::theme::pal(ui).warn, format!("No sound preview: {e}"));
         }
 
