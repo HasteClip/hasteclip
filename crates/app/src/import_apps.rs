@@ -1708,9 +1708,7 @@ mod tests {
 
     #[test]
     fn paths_from_settings_files() {
-        // A doubled \ is one separator where \ is one: Windows, whose apps'
-        // settings files are where such paths come from.
-        assert!(same_path(Path::new(r"E:\\Videos"), Path::new(r"E:\Videos")) || !cfg!(windows));
+        assert!(same_path(Path::new(r"E:\\Videos"), Path::new(r"E:\Videos")));
         assert!(same_path(Path::new("E:/Videos/obs_raw/"), Path::new(r"e:\videos\obs_raw")) || cfg!(target_os = "linux"));
         assert!(!same_path(Path::new(r"\\server\share"), Path::new(r"\server\share")), "a share isn't a folder at the root");
         assert!(within(Path::new("/a/b/c"), Path::new("/a/b")));

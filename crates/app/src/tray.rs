@@ -565,17 +565,22 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// A port of the test's own, for a HasteClip "already running" on it.
-    fn spare_port() -> u16 {
-        TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
+    /// A listener on a port no one else has, and its port: the system picks
+    /// it, and it stays taken (a port found free and let go of, then taken
+    /// again, can be another test's by then).
+    fn taken_port() -> (TcpListener, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
     }
 
     /// One already running answers "show" by showing itself, and "quit" by
     /// saying it will and quitting.
     #[test]
     fn answers_show_and_quit() {
-        let port = spare_port();
+        let (listener, port) = taken_port();
         let (tx, rx) = mpsc::channel();
-        serve(TcpListener::bind(("127.0.0.1", port)).unwrap(), &egui::Context::default(), tx, None);
+        serve(listener, &egui::Context::default(), tx, None);
         let mut show = TcpStream::connect(("127.0.0.1", port)).unwrap();
         show.write_all(b"show").unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Open));
@@ -593,8 +598,7 @@ mod tests {
     #[test]
     fn a_build_of_your_own_takes_over() {
         assert!(from_build_folder());
-        let port = spare_port();
-        let running = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (running, port) = taken_port();
         let quitting = std::thread::spawn(move || {
             let (mut stream, _) = running.accept().unwrap();
             let mut word = [0u8; 4];
@@ -612,8 +616,7 @@ mod tests {
     /// knows "show") is left running, and the build of your own exits, at once.
     #[test]
     fn an_older_one_is_left_running() {
-        let port = spare_port();
-        let running = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (running, port) = taken_port();
         std::thread::spawn(move || {
             for mut stream in running.incoming().flatten() {
                 let mut word = [0u8; 4];
