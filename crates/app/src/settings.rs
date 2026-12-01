@@ -91,12 +91,11 @@ impl StreamService {
     }
 
     /// The address everyone streams to, for a service that has one (Kick's
-    /// is your own, from its dashboard). Over RTMPS where ffmpeg can.
-    pub fn server(self, rtmps: bool) -> Option<&'static str> {
+    /// is your own, from its dashboard). YouTube's over RTMPS.
+    pub fn server(self) -> Option<&'static str> {
         match self {
             StreamService::Twitch => Some("rtmp://live.twitch.tv/app"),
-            StreamService::YouTube if rtmps => Some("rtmps://a.rtmps.youtube.com:443/live2"),
-            StreamService::YouTube => Some("rtmp://a.rtmp.youtube.com/live2"),
+            StreamService::YouTube => Some("rtmps://a.rtmps.youtube.com:443/live2"),
             StreamService::Kick | StreamService::Custom => None,
         }
     }
@@ -182,17 +181,17 @@ impl StreamDestination {
     }
 
     /// Its server: the service's own, or the one given.
-    pub fn server(&self, rtmps: bool) -> String {
-        self.service.server(rtmps).map_or_else(|| self.server.trim().to_owned(), str::to_owned)
+    pub fn server(&self) -> String {
+        self.service.server().map_or_else(|| self.server.trim().to_owned(), str::to_owned)
     }
 
     /// What's missing before it can be streamed to, if anything.
     pub fn missing(&self) -> Option<&'static str> {
-        let server = self.server(false);
-        if self.service.server(false).is_none() && server.is_empty() {
+        let server = self.server();
+        if self.service.server().is_none() && server.is_empty() {
             return Some("its server");
         }
-        if self.service.server(false).is_none() && !(server.starts_with("rtmp://") || server.starts_with("rtmps://")) {
+        if self.service.server().is_none() && !(server.starts_with("rtmp://") || server.starts_with("rtmps://")) {
             return Some("a server starting rtmp:// or rtmps://");
         }
         // Another server's key may be in its address already.
@@ -203,12 +202,12 @@ impl StreamDestination {
     }
 
     /// Where the capture sends it, when it's set up.
-    pub fn destination(&self, rtmps: bool) -> Option<capture::stream::Destination> {
+    pub fn destination(&self) -> Option<capture::stream::Destination> {
         if self.missing().is_some() {
             return None;
         }
         let key = self.key.trim().to_owned();
-        Some(capture::stream::Destination { name: self.name(), url: capture::stream::join(&self.server(rtmps), &key), secret: key, quality: self.quality() })
+        Some(capture::stream::Destination { name: self.name(), url: capture::stream::join(&self.server(), &key), secret: key, quality: self.quality() })
     }
 }
 
@@ -3264,20 +3263,19 @@ mod stream_tests {
     fn destinations_need_what_they_need() {
         let twitch = |key: &str| StreamDestination { key: key.into(), ..StreamDestination::new(StreamService::Twitch) };
         assert_eq!(twitch("").missing(), Some("its stream key"));
-        let d = twitch(" live_123 ").destination(true).unwrap();
+        let d = twitch(" live_123 ").destination().unwrap();
         assert_eq!((d.name.as_str(), d.url.as_str(), d.secret.as_str()), ("Twitch", "rtmp://live.twitch.tv/app/live_123", "live_123"));
         let youtube = StreamDestination { key: "abcd-efgh".into(), ..StreamDestination::new(StreamService::YouTube) };
-        assert_eq!(youtube.destination(true).unwrap().url, "rtmps://a.rtmps.youtube.com:443/live2/abcd-efgh");
-        assert_eq!(youtube.destination(false).unwrap().url, "rtmp://a.rtmp.youtube.com/live2/abcd-efgh");
+        assert_eq!(youtube.destination().unwrap().url, "rtmps://a.rtmps.youtube.com:443/live2/abcd-efgh");
         let mut kick = StreamDestination { key: "sk_us".into(), ..StreamDestination::new(StreamService::Kick) };
         assert_eq!(kick.missing(), Some("its server"));
         kick.server = "rtmps://abc.global-contribute.live-video.net/app".into();
-        assert_eq!(kick.destination(true).unwrap().url, "rtmps://abc.global-contribute.live-video.net/app/sk_us");
+        assert_eq!(kick.destination().unwrap().url, "rtmps://abc.global-contribute.live-video.net/app/sk_us");
         let mut own = StreamDestination::new(StreamService::Custom);
         own.server = "srt://nope".into();
         assert!(own.missing().is_some(), "only RTMP and RTMPS");
         own.server = "rtmp://my.server/live/stream".into();
-        assert_eq!(own.destination(true).unwrap().url, "rtmp://my.server/live/stream");
+        assert_eq!(own.destination().unwrap().url, "rtmp://my.server/live/stream");
         assert_eq!(own.name(), "Another server");
         own.name = "Restream".into();
         assert_eq!(own.name(), "Restream");

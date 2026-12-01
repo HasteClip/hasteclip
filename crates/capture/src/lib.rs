@@ -42,6 +42,7 @@ mod shutter;
 pub mod export;
 mod steady;
 pub mod stores;
+mod rtmp;
 pub mod stream;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod outputs;

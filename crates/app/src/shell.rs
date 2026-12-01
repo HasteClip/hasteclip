@@ -1005,11 +1005,15 @@ fn stop_key(mode: Mode) -> &'static str {
 }
 
 /// How a place streamed to is doing, in a few words: "Live 12:03",
-/// "Connecting…", "Trying again in 8 s".
+/// "Live 12:03 · can't keep up" (frames were left out in the last few
+/// seconds), "Connecting…", "Trying again in 8 s".
 pub(crate) fn link_words(d: &capture::stream::DestinationStatus) -> String {
     use capture::stream::Link;
     match d.link {
         Link::Connecting { .. } => "Connecting…".into(),
+        Link::Live { since } if d.dropped_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) => {
+            format!("Live {} · can't keep up", thumbs::format_duration(since.elapsed()))
+        }
         Link::Live { since } => format!("Live {}", thumbs::format_duration(since.elapsed())),
         Link::Waiting { at, .. } => format!("Trying again in {} s", at.saturating_duration_since(Instant::now()).as_secs().max(1)),
         Link::Ended => "Ended".into(),

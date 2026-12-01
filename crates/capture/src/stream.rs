@@ -5,26 +5,24 @@
 //! stream's size, frame rate and bitrate, constant bitrate and a keyframe
 //! every two seconds, as the services ask), so clips and recordings keep
 //! theirs; the sound is the clip's mix track as it's encoded for the file
-//! (AAC). Each destination has a thread and an ffmpeg of its own: the thread
-//! writes FLV into the ffmpeg's input, and ffmpeg sends it on over RTMP (or
-//! RTMPS) without encoding anything again. A destination that drops (its
-//! connection lost, its server gone away) is connected again, from the next
-//! keyframe, while the others go on; one whose connection can't keep up has
-//! frames left out up to the next keyframe, never the others'.
+//! (AAC). Each destination has a thread and a connection of its own
+//! ([`rtmp`](crate::rtmp)), which publishes the pictures and sound as they
+//! are, over RTMP or RTMPS. A destination that drops (its connection lost,
+//! its server gone away) is connected again, from the next keyframe, while
+//! the others go on; one whose connection can't keep up has frames left out
+//! up to the next keyframe, never the others', and it's said (in the log,
+//! and by how it's doing).
 //!
-//! The stream key is part of the address ffmpeg is given: it's taken out of
+//! The stream key is part of a destination's address: it's taken out of
 //! whatever is said about a destination ([`Destination::secret`]), and the
 //! address is never logged.
 
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use crate::rtmp::{self, Amf, Kind};
 
 /// The sound's AudioSpecificConfig: AAC-LC, 48 kHz, stereo (as the files
 /// have it: `mp4mux`).
@@ -164,10 +162,12 @@ pub enum Link {
 pub struct DestinationStatus {
     pub name: String,
     pub link: Link,
-    /// What went wrong last, as ffmpeg said it (the key taken out).
+    /// What went wrong last, in a few words (the key taken out).
     pub problem: Option<String>,
     /// Frames left out because its connection couldn't keep up.
     pub dropped: u64,
+    /// When the last of them was.
+    pub dropped_at: Option<Instant>,
 }
 
 /// How each destination of a stream is doing, shared between the stream
@@ -188,7 +188,7 @@ impl Status {
     /// The stream starts: these destinations, connecting.
     fn begin(&self, names: impl Iterator<Item = String>) {
         if let Ok(mut s) = self.0.lock() {
-            *s = names.map(|name| DestinationStatus { name, link: Link::Connecting { attempt: 0 }, problem: None, dropped: 0 }).collect();
+            *s = names.map(|name| DestinationStatus { name, link: Link::Connecting { attempt: 0 }, problem: None, dropped: 0, dropped_at: None }).collect();
         }
     }
 
@@ -223,14 +223,17 @@ enum Packet {
 }
 
 /// The ffmpeg shipped next to the app, else the one on `PATH`; on Windows,
-/// without a console window (the app is a GUI program).
-pub(crate) fn ffmpeg() -> Command {
+/// without a console window (the app is a GUI program). The tests' (the
+/// stream itself doesn't use ffmpeg any more): they make pictures with it,
+/// and stand it up as a server.
+#[cfg(test)]
+pub(crate) fn ffmpeg() -> std::process::Command {
     let bundled = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.join("ffmpeg").with_extension(std::env::consts::EXE_EXTENSION)))
         .filter(|p| p.is_file());
     #[allow(unused_mut)]
-    let mut cmd = Command::new(bundled.as_deref().unwrap_or(Path::new("ffmpeg")));
+    let mut cmd = std::process::Command::new(bundled.as_deref().unwrap_or(std::path::Path::new("ffmpeg")));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -238,21 +241,6 @@ pub(crate) fn ffmpeg() -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
-}
-
-/// Whether ffmpeg here can send over RTMPS (it's built with TLS). Asked
-/// once; call it off the UI thread first (it runs ffmpeg).
-pub fn rtmps() -> bool {
-    static CAN: OnceLock<bool> = OnceLock::new();
-    *CAN.get_or_init(|| {
-        ffmpeg()
-            .args(["-hide_banner", "-protocols"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "rtmps"))
-            .unwrap_or(false)
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -276,7 +264,17 @@ struct Feed {
     index: usize,
     /// Which of the stream's pictures it's sent.
     rendition: usize,
+    /// What it's called, to say frames were left out.
+    name: String,
+    /// When a frame was last left out, when it was last said, and how many
+    /// have been since.
+    left_out_at: Option<Instant>,
+    said_at: Instant,
+    unsaid: u64,
 }
+
+/// While a destination's frames are being left out, how often it's said.
+const SAY_EVERY: Duration = Duration::from_secs(10);
 
 impl Sink {
     /// Start sending to each destination (each connects on the first
@@ -298,8 +296,9 @@ impl Sink {
                 let meta = Meta { width: 0, height: 0, fps: r.fps, kbps: r.kbps, audio };
                 let (tx, rx) = mpsc::sync_channel(queue);
                 let (dest, status) = (dest.clone(), s.status.clone());
+                let name = dest.name.clone();
                 let thread = thread::Builder::new().name("stream".into()).spawn(move || send_loop(dest, rx, status, index, meta)).ok();
-                Feed { tx: Some(tx), thread, skipping: false, index, rendition }
+                Feed { tx: Some(tx), thread, skipping: false, index, rendition, name, left_out_at: None, said_at: Instant::now(), unsaid: 0 }
             })
             .collect();
         Self { feeds, audio, status: s.status.clone() }
@@ -309,13 +308,13 @@ impl Sink {
     pub(crate) fn video(&mut self, frame: &StreamFrame) {
         for f in self.feeds.iter_mut().filter(|f| f.rendition == frame.rendition) {
             if f.skipping && !frame.key {
-                self.status.set(f.index, |d| d.dropped += 1);
+                f.left_out(&self.status);
                 continue;
             }
             f.skipping = false;
             if !f.send(Packet::Video(frame.clone())) {
                 f.skipping = true;
-                self.status.set(f.index, |d| d.dropped += 1);
+                f.left_out(&self.status);
             }
         }
     }
@@ -335,21 +334,54 @@ impl Sink {
         }
     }
 
-    /// End the stream: each destination is told it's over (its ffmpeg
-    /// ends the stream properly), waited for a little, then let go.
+    /// End the stream: each destination is told it's over (it ends the
+    /// stream properly, its server told), waited for a few seconds in all;
+    /// one still connecting (or stuck writing) is let go, and ends by
+    /// itself.
     pub(crate) fn stop(mut self) {
         for f in &mut self.feeds {
             f.tx = None;
         }
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until && self.feeds.iter().any(|f| f.thread.as_ref().is_some_and(|t| !t.is_finished())) {
+            thread::sleep(Duration::from_millis(20));
+        }
         for f in &mut self.feeds {
-            if let Some(t) = f.thread.take() {
+            if let Some(t) = f.thread.take().filter(|t| t.is_finished()) {
                 let _ = t.join();
+            }
+        }
+        for d in self.status.get() {
+            if d.dropped > 0 {
+                eprintln!("stream to {}: {} frames left out in all", d.name, d.dropped);
             }
         }
     }
 }
 
 impl Feed {
+    /// A frame left out (its connection can't keep up): counted, and said
+    /// in the log when it starts, then now and then while it goes on.
+    fn left_out(&mut self, status: &Status) {
+        let now = Instant::now();
+        status.set(self.index, |d| {
+            d.dropped += 1;
+            d.dropped_at = Some(now);
+        });
+        let fresh = self.left_out_at.is_none_or(|t| now - t > SAY_EVERY);
+        self.left_out_at = Some(now);
+        if fresh {
+            eprintln!("stream to {}: its connection can't keep up: frames left out", self.name);
+            (self.said_at, self.unsaid) = (now, 0);
+            return;
+        }
+        self.unsaid += 1;
+        if now - self.said_at >= SAY_EVERY {
+            eprintln!("stream to {}: {} more frames left out in {} s", self.name, self.unsaid, (now - self.said_at).as_secs());
+            (self.said_at, self.unsaid) = (now, 0);
+        }
+    }
+
     /// Queue a packet for the destination's thread; false when its queue
     /// is full (or it's gone).
     fn send(&self, p: Packet) -> bool {
@@ -362,7 +394,7 @@ impl Feed {
     }
 }
 
-/// What a connection's FLV says about the stream, up front.
+/// What a connection says about the stream, up front.
 #[derive(Clone, Copy)]
 struct Meta {
     width: u32,
@@ -395,24 +427,21 @@ fn send_loop(dest: Destination, rx: Receiver<Packet>, status: Arc<Status>, i: us
     let mut attempt = 0u32;
     let mut retry_at: Option<Instant> = None;
     let mut avcc: Option<Arc<[u8]>> = None;
-    let fail = |conn: &mut Option<Conn>, attempt: &mut u32, retry_at: &mut Option<Instant>, problem: Option<String>| {
-        if let Some(c) = conn.take() {
-            if c.opened.elapsed() >= STEADY && c.live() {
-                *attempt = 0;
-            }
-            c.kill();
+    let fail = |conn: &mut Option<Conn>, attempt: &mut u32, retry_at: &mut Option<Instant>, problem: String| {
+        // One that was live a while made it: this failure is the first in a
+        // row again. (Dropped: its connection's closed.)
+        if conn.take().is_some_and(|c| c.opened.elapsed() >= STEADY) {
+            *attempt = 0;
         }
         *attempt += 1;
         let at = Instant::now() + retry_after(*attempt);
         *retry_at = Some(at);
-        let problem = problem.map(|p| dest.hide(&p));
-        eprintln!("stream to {}: lost, trying again in {} s{}", dest.name, retry_after(*attempt).as_secs(), problem.as_ref().map(|p| format!(" ({p})")).unwrap_or_default());
+        let problem = dest.hide(&problem);
+        eprintln!("stream to {}: lost, trying again in {} s ({problem})", dest.name, retry_after(*attempt).as_secs());
         let attempt = *attempt;
         status.set(i, |d| {
             d.link = Link::Waiting { attempt, at };
-            if problem.is_some() {
-                d.problem = problem;
-            }
+            d.problem = Some(problem);
         });
     };
     loop {
@@ -421,18 +450,11 @@ fn send_loop(dest: Destination, rx: Receiver<Packet>, status: Arc<Status>, i: us
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        // A connection that ended by itself (ffmpeg said why).
-        if let Some(c) = &mut conn {
-            if let Some(problem) = c.ended() {
-                fail(&mut conn, &mut attempt, &mut retry_at, Some(problem));
-            } else if c.became_live() {
-                let since = Instant::now();
-                status.set(i, |d| {
-                    d.link = Link::Live { since };
-                    d.problem = None;
-                });
-                eprintln!("stream to {}: live", dest.name);
-            }
+        // What the server's said meanwhile: it may have ended the stream.
+        if let Some(c) = &mut conn
+            && let Err(problem) = c.look()
+        {
+            fail(&mut conn, &mut attempt, &mut retry_at, problem);
         }
         let Some(packet) = packet else { continue };
         if let Packet::Video(f) = &packet
@@ -441,10 +463,8 @@ fn send_loop(dest: Destination, rx: Receiver<Packet>, status: Arc<Status>, i: us
             avcc = Some(c.clone());
         }
         if let Some(c) = &mut conn {
-            if let Err(e) = c.send(&packet) {
-                // Writing failed: ffmpeg went away. What it said, if it said.
-                let said = c.problem().unwrap_or_else(|| format!("{e:#}"));
-                fail(&mut conn, &mut attempt, &mut retry_at, Some(said));
+            if let Err(problem) = c.send(&packet) {
+                fail(&mut conn, &mut attempt, &mut retry_at, problem);
             }
             continue;
         }
@@ -460,16 +480,17 @@ fn send_loop(dest: Destination, rx: Receiver<Packet>, status: Arc<Status>, i: us
             (meta.width, meta.height) = (w, h);
         }
         status.set(i, |d| d.link = Link::Connecting { attempt });
-        match Conn::open(&dest, meta, config, frame.pts) {
-            Ok(mut c) => match c.send(&packet) {
-                Ok(()) => conn = Some(c),
-                Err(e) => {
-                    let said = c.problem().unwrap_or_else(|| format!("{e:#}"));
-                    conn = Some(c);
-                    fail(&mut conn, &mut attempt, &mut retry_at, Some(said));
-                }
-            },
-            Err(e) => fail(&mut conn, &mut attempt, &mut retry_at, Some(format!("{e:#}"))),
+        match Conn::open(&dest, meta, config, frame.pts).and_then(|mut c| c.send(&packet).map(|()| c)) {
+            Ok(c) => {
+                conn = Some(c);
+                let since = Instant::now();
+                status.set(i, |d| {
+                    d.link = Link::Live { since };
+                    d.problem = None;
+                });
+                eprintln!("stream to {}: live", dest.name);
+            }
+            Err(problem) => fail(&mut conn, &mut attempt, &mut retry_at, problem),
         }
     }
     if let Some(c) = conn {
@@ -479,189 +500,72 @@ fn send_loop(dest: Destination, rx: Receiver<Packet>, status: Arc<Status>, i: us
     eprintln!("stream to {}: ended", dest.name);
 }
 
-/// One connection: an ffmpeg sending what's written into it on to the
-/// destination.
+/// One connection: the stream published to a destination.
 struct Conn {
-    child: Child,
-    stdin: Option<ChildStdin>,
+    rtmp: rtmp::Publisher,
     /// The stream's time at the connection's first keyframe: its 0.
     t0: f64,
     /// The decoder set-up last sent.
     avcc: Arc<[u8]>,
-    log: Arc<Mutex<Said>>,
-    reader: Option<JoinHandle<()>>,
     opened: Instant,
-    /// Said live already.
-    told_live: bool,
-}
-
-/// What a connection's ffmpeg has said.
-#[derive(Default)]
-struct Said {
-    /// It's sending (it opened its output: connected, and publishing).
-    live: bool,
-    /// It ended (its output stopped).
-    ended: bool,
-    /// Its last few error lines, the key taken out.
-    lines: Vec<String>,
 }
 
 impl Conn {
-    fn open(dest: &Destination, meta: Meta, avcc: &Arc<[u8]>, t0: f64) -> Result<Self> {
-        let mut child = ffmpeg()
-            .args(["-hide_banner", "-nostats", "-loglevel", "info"])
-            // Its streams are known from the FLV's start (its set-up
-            // tags): no need to read seconds of it first, which would
-            // hold the stream back that long.
-            .args(["-probesize", "65536", "-analyzeduration", "500000", "-f", "flv", "-i", "pipe:0"])
-            .args(["-map", "0", "-c", "copy", "-f", "flv", "-flvflags", "no_duration_filesize"])
-            .arg(&dest.url)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("couldn't start ffmpeg")?;
-        let stdin = child.stdin.take();
-        let stderr = child.stderr.take();
-        let log = Arc::new(Mutex::new(Said::default()));
-        let (log2, dest2) = (log.clone(), dest.clone());
-        let reader = stderr.and_then(|e| thread::Builder::new().name("stream-log".into()).spawn(move || read_log(e, &dest2, &log2)).ok());
-        let mut conn = Self { child, stdin, t0, avcc: avcc.clone(), log, reader, opened: Instant::now(), told_live: false };
-        let mut head = flv_header(meta.audio);
-        head.extend(script_tag(&meta));
-        head.extend(video_tag(0, true, true, avcc));
-        if meta.audio {
-            head.extend(audio_tag(0, true, &AAC_CONFIG));
-        }
-        conn.write(&head)?;
-        Ok(conn)
+    /// Connect, start publishing, and send what goes first: the stream's
+    /// description, then its pictures' and sound's set-ups.
+    fn open(dest: &Destination, meta: Meta, avcc: &Arc<[u8]>, t0: f64) -> Result<Self, String> {
+        let addr = rtmp::Address::parse(&dest.url)?;
+        let mut publisher = rtmp::Publisher::connect(&addr)?;
+        let head = |p: &mut rtmp::Publisher| -> std::io::Result<()> {
+            p.send(Kind::Data, 0, &metadata(&meta))?;
+            p.send(Kind::Video, 0, &video_body(true, true, avcc))?;
+            if meta.audio {
+                p.send(Kind::Audio, 0, &audio_body(true, &AAC_CONFIG))?;
+            }
+            Ok(())
+        };
+        head(&mut publisher).map_err(|e| rtmp::write_problem(publisher.server(), &e))?;
+        Ok(Self { rtmp: publisher, t0, avcc: avcc.clone(), opened: Instant::now() })
     }
 
-    /// Write a picture or sound into the connection.
-    fn send(&mut self, p: &Packet) -> std::io::Result<()> {
+    /// A picture or sound: Err says what went wrong.
+    fn send(&mut self, p: &Packet) -> Result<(), String> {
+        self.write(p).map_err(|e| rtmp::write_problem(self.rtmp.server(), &e))
+    }
+
+    fn write(&mut self, p: &Packet) -> std::io::Result<()> {
         match p {
             Packet::Video(f) => {
                 let ms = ms(f.pts - self.t0);
-                let mut out = Vec::with_capacity(f.data.len() + 64);
                 // Its set-up changed (the encoder said so): sent again first.
                 if let Some(c) = f.avcc.as_ref().filter(|c| c[..] != self.avcc[..]) {
-                    out.extend(video_tag(ms, true, true, c));
+                    self.rtmp.send(Kind::Video, ms, &video_body(true, true, c))?;
                     self.avcc = c.clone();
                 }
-                out.extend(video_tag(ms, f.key, false, &f.data));
-                self.write(&out)
+                self.rtmp.send(Kind::Video, ms, &video_body(f.key, false, &f.data))
             }
             Packet::Audio(data, at) => {
                 // Sound from before the connection's first picture is left out.
                 if *at < self.t0 {
                     return Ok(());
                 }
-                self.write(&audio_tag(ms(at - self.t0), false, data))
+                self.rtmp.send(Kind::Audio, ms(at - self.t0), &audio_body(false, data))
             }
         }
     }
 
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        match self.stdin.as_mut() {
-            Some(s) => s.write_all(bytes),
-            None => Err(std::io::ErrorKind::BrokenPipe.into()),
-        }
+    /// What the server's said meanwhile: Err once it's ended the stream.
+    fn look(&mut self) -> Result<(), String> {
+        self.rtmp.look()
     }
 
-    /// Whether ffmpeg has said it's sending.
-    fn live(&self) -> bool {
-        self.log.lock().is_ok_and(|l| l.live)
-    }
-
-    /// It's sending, newly: true once.
-    fn became_live(&mut self) -> bool {
-        if self.told_live || !self.live() {
-            return false;
-        }
-        self.told_live = true;
-        true
-    }
-
-    /// Why it ended, once ffmpeg has stopped.
-    fn ended(&mut self) -> Option<String> {
-        let gone = self.log.lock().is_ok_and(|l| l.ended) || matches!(self.child.try_wait(), Ok(Some(_)));
-        gone.then(|| self.problem().unwrap_or_else(|| "the connection closed".into()))
-    }
-
-    /// What ffmpeg said went wrong, if it said.
-    fn problem(&self) -> Option<String> {
-        let log = self.log.lock().ok()?;
-        problem_of(&log.lines)
-    }
-
-    /// The stream is over: its input closed, ffmpeg ends it properly (up to
-    /// a few seconds), else it's stopped.
-    fn finish(mut self) {
-        drop(self.stdin.take());
-        let since = Instant::now();
-        while since.elapsed() < Duration::from_secs(3) {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        self.kill();
-    }
-
-    fn kill(mut self) {
-        drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(r) = self.reader.take() {
-            let _ = r.join();
-        }
+    /// The stream's over: its server's told, and the connection closed.
+    fn finish(self) {
+        self.rtmp.finish();
     }
 }
 
-/// Read what a connection's ffmpeg says: whether it's sending, and its
-/// errors, the key taken out. Nothing it says is logged as it is (the
-/// address has the key).
-fn read_log(stderr: std::process::ChildStderr, dest: &Destination, log: &Mutex<Said>) {
-    for line in BufReader::new(stderr).lines() {
-        let Ok(line) = line else { break };
-        let Ok(mut l) = log.lock() else { break };
-        // "Output #0, flv, to 'rtmp://…'": its output is open (connected and
-        // publishing).
-        if line.starts_with("Output #0") {
-            l.live = true;
-            continue;
-        }
-        if is_problem(&line) {
-            l.lines.push(dest.hide(line.trim()));
-            if l.lines.len() > 6 {
-                l.lines.remove(0);
-            }
-        }
-    }
-    if let Ok(mut l) = log.lock() {
-        l.ended = true;
-    }
-}
-
-/// Whether a line ffmpeg wrote says something went wrong.
-fn is_problem(line: &str) -> bool {
-    let l = line.to_ascii_lowercase();
-    ["error", "failed", "refused", "unable", "invalid", "broken pipe", "timed out", "not found", "cannot", "could not", "denied", "reset"].iter().any(|w| l.contains(w))
-}
-
-/// The most telling of what ffmpeg said went wrong, in a few words: an
-/// RTMP server's own words first, then the last thing said.
-fn problem_of(lines: &[String]) -> Option<String> {
-    let pick = lines.iter().rev().find(|l| l.contains("Server error")).or_else(|| lines.last())?;
-    // "[rtmp @ 0000021f…] Server error: …" → "Server error: …".
-    let text = match pick.strip_prefix('[') {
-        Some(rest) => rest.split_once("] ").map_or(pick.as_str(), |(_, t)| t),
-        None => pick.as_str(),
-    };
-    Some(text.trim().to_owned())
-}
-
-/// Milliseconds from the connection's start, as FLV counts them.
+/// Milliseconds from the connection's start, as RTMP counts them.
 fn ms(secs: f64) -> u32 {
     (secs.max(0.0) * 1000.0).round() as u32
 }
@@ -675,64 +579,44 @@ fn avc_size(avcc: &[u8]) -> Option<(u32, u32)> {
 }
 
 // ---------------------------------------------------------------------------
-// FLV
+// What's sent: the bodies of FLV's tags, which RTMP carries as they are
 // ---------------------------------------------------------------------------
-
-/// FLV's own header, and the size of the (no) tag before the first.
-fn flv_header(audio: bool) -> Vec<u8> {
-    let flags = 0x01 | if audio { 0x04 } else { 0 };
-    vec![b'F', b'L', b'V', 1, flags, 0, 0, 0, 9, 0, 0, 0, 0]
-}
-
-/// A tag of `kind` (8 sound, 9 picture, 18 script) at `ms`, then its size.
-fn tag(kind: u8, ms: u32, body: &[u8]) -> Vec<u8> {
-    let len = body.len() as u32;
-    let mut t = Vec::with_capacity(body.len() + 15);
-    t.push(kind);
-    t.extend_from_slice(&len.to_be_bytes()[1..]);
-    t.extend_from_slice(&ms.to_be_bytes()[1..]);
-    t.push((ms >> 24) as u8);
-    t.extend_from_slice(&[0, 0, 0]);
-    t.extend_from_slice(body);
-    t.extend_from_slice(&(len + 11).to_be_bytes());
-    t
-}
 
 /// A picture: its NAL units (`set_up`: the decoder's set-up, an `avcC`
 /// record, instead).
-fn video_tag(ms: u32, key: bool, set_up: bool, data: &[u8]) -> Vec<u8> {
+fn video_body(key: bool, set_up: bool, data: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(data.len() + 5);
     body.push(if key { 0x17 } else { 0x27 });
     body.push(if set_up { 0 } else { 1 });
     // Shown as decoded: no B-frames.
     body.extend_from_slice(&[0, 0, 0]);
     body.extend_from_slice(data);
-    tag(9, ms, &body)
+    body
 }
 
 /// A packet of sound (`set_up`: its AudioSpecificConfig instead).
-fn audio_tag(ms: u32, set_up: bool, data: &[u8]) -> Vec<u8> {
+fn audio_body(set_up: bool, data: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(data.len() + 2);
     // AAC (10), "44 kHz" (always, for AAC), 16-bit, stereo.
     body.push(0xAF);
     body.push(if set_up { 0 } else { 1 });
     body.extend_from_slice(data);
-    tag(8, ms, &body)
+    body
 }
 
-/// The stream's description (`onMetaData`): its size, rate and codecs, so
-/// what reads it needn't work them out from the first seconds.
-fn script_tag(m: &Meta) -> Vec<u8> {
+/// The stream's description (`@setDataFrame` `onMetaData`, as encoders
+/// send it): its size, rate and codecs, so what reads it needn't work them
+/// out from the first seconds.
+fn metadata(m: &Meta) -> Vec<u8> {
     let mut b = Vec::new();
-    amf_string(&mut b, "onMetaData");
-    let mut fields: Vec<(&str, Amf)> = vec![
-        ("duration", Amf::Number(0.0)),
-        ("width", Amf::Number(m.width as f64)),
-        ("height", Amf::Number(m.height as f64)),
-        ("framerate", Amf::Number(m.fps as f64)),
-        ("videocodecid", Amf::Number(7.0)),
-        ("videodatarate", Amf::Number(m.kbps as f64)),
-    ];
+    rtmp::put(&mut b, &Amf::Str("@setDataFrame".into()));
+    rtmp::put(&mut b, &Amf::Str("onMetaData".into()));
+    let mut fields: Vec<(&str, Amf)> = Vec::new();
+    if m.width > 0 {
+        fields.push(("width", Amf::Number(m.width as f64)));
+        fields.push(("height", Amf::Number(m.height as f64)));
+    }
+    fields.extend([("framerate", Amf::Number(m.fps as f64)), ("videocodecid", Amf::Number(7.0)), ("videodatarate", Amf::Number(m.kbps as f64))]);
     if m.audio {
         fields.extend([
             ("audiocodecid", Amf::Number(10.0)),
@@ -741,40 +625,16 @@ fn script_tag(m: &Meta) -> Vec<u8> {
             ("stereo", Amf::Bool(true)),
         ]);
     }
-    if m.width == 0 {
-        fields.retain(|(k, _)| *k != "width" && *k != "height");
-    }
-    b.push(0x08);
-    b.extend_from_slice(&(fields.len() as u32).to_be_bytes());
-    for (k, v) in fields {
-        b.extend_from_slice(&(k.len() as u16).to_be_bytes());
-        b.extend_from_slice(k.as_bytes());
-        match v {
-            Amf::Number(n) => {
-                b.push(0x00);
-                b.extend_from_slice(&n.to_be_bytes());
-            }
-            Amf::Bool(on) => b.extend_from_slice(&[0x01, on as u8]),
-        }
-    }
-    b.extend_from_slice(&[0, 0, 9]);
-    tag(18, 0, &b)
-}
-
-enum Amf {
-    Number(f64),
-    Bool(bool),
-}
-
-fn amf_string(b: &mut Vec<u8>, s: &str) {
-    b.push(0x02);
-    b.extend_from_slice(&(s.len() as u16).to_be_bytes());
-    b.extend_from_slice(s.as_bytes());
+    fields.push(("encoder", Amf::Str("HasteClip".into())));
+    rtmp::put_ecma(&mut b, &fields);
+    b
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn addresses() {
@@ -791,8 +651,6 @@ mod tests {
         let d = Destination { name: "Twitch".into(), url: "rtmp://live.twitch.tv/app/live_123_abc".into(), secret: "live_123_abc".into(), quality: Quality { short_side: None, fps: 60, kbps: 6000 } };
         assert_eq!(d.hide("[rtmp @ 0x1] rtmp://live.twitch.tv/app/live_123_abc: I/O error"), "[rtmp @ 0x1] Twitch: I/O error");
         assert_eq!(d.hide("Server error: bad key live_123_abc"), "Server error: bad key ••••");
-        assert_eq!(problem_of(&["[rtmp @ 0000021f] Server error: Invalid stream key".into(), "Error opening output Twitch: I/O error".into()]).unwrap(), "Server error: Invalid stream key");
-        assert_eq!(problem_of(&["[out#0/flv @ 1] Error opening output Twitch: I/O error".into()]).unwrap(), "Error opening output Twitch: I/O error");
     }
 
     /// Each stream frame is one of the capture's: a whole fraction of its
@@ -843,27 +701,23 @@ mod tests {
         assert_eq!(secs, [2, 4, 8, 15, 30, 30, 30]);
     }
 
-    /// Tags as FLV has them: type, size, time (its top byte last), stream
-    /// 0, the body, then the tag's whole size.
+    /// What's sent is what FLV's tags carry: a picture's frame type and
+    /// codec, whether it's the set-up, no composition time, then the
+    /// picture; sound's format byte, then the packet; the description as
+    /// encoders send it.
     #[test]
-    fn flv_tags() {
-        assert_eq!(flv_header(true), [b'F', b'L', b'V', 1, 5, 0, 0, 0, 9, 0, 0, 0, 0]);
-        assert_eq!(flv_header(false)[4], 1);
-        let t = video_tag(0x0102_0304, true, false, &[0, 0, 0, 1, 0x65]);
-        assert_eq!(t[0], 9);
-        assert_eq!(&t[1..4], &[0, 0, 10], "5 bytes of header and 5 of picture");
-        assert_eq!(&t[4..8], &[0x02, 0x03, 0x04, 0x01], "the time's top byte comes last");
-        assert_eq!(&t[8..11], &[0, 0, 0]);
-        assert_eq!(&t[11..16], &[0x17, 1, 0, 0, 0]);
-        assert_eq!(&t[16..21], &[0, 0, 0, 1, 0x65]);
-        assert_eq!(&t[21..], &(21u32).to_be_bytes());
-        assert_eq!(video_tag(40, false, false, &[1])[11], 0x27);
-        assert_eq!(&video_tag(0, true, true, &[1])[11..13], &[0x17, 0]);
-        let a = audio_tag(23, true, &AAC_CONFIG);
-        assert_eq!((a[0], &a[11..15]), (8, &[0xAF, 0, 0x11, 0x90][..]));
-        let s = script_tag(&Meta { width: 1920, height: 1080, fps: 60, kbps: 6000, audio: true });
-        assert_eq!(s[0], 18);
-        assert_eq!(&s[11..24], b"\x02\x00\x0aonMetaData");
+    fn bodies_as_flv_has_them() {
+        assert_eq!(video_body(true, false, &[0, 0, 0, 1, 0x65]), [0x17, 1, 0, 0, 0, 0, 0, 0, 1, 0x65]);
+        assert_eq!(video_body(false, false, &[1])[0], 0x27);
+        assert_eq!(&video_body(true, true, &[1])[..2], &[0x17, 0]);
+        assert_eq!(audio_body(true, &AAC_CONFIG), [0xAF, 0, 0x11, 0x90]);
+        assert_eq!(audio_body(false, &[7, 7]), [0xAF, 1, 7, 7]);
+        let m = metadata(&Meta { width: 1920, height: 1080, fps: 60, kbps: 6000, audio: true });
+        assert!(m.starts_with(b"\x02\x00\x0d@setDataFrame\x02\x00\x0aonMetaData\x08"), "{m:?}");
+        let fields = |m: &[u8]| String::from_utf8_lossy(m).into_owned();
+        assert!(fields(&m).contains("width") && fields(&m).contains("audiosamplerate"));
+        let no_size = metadata(&Meta { width: 0, height: 0, fps: 30, kbps: 3000, audio: false });
+        assert!(!fields(&no_size).contains("width") && !fields(&no_size).contains("audiocodecid"));
     }
 
     /// Pictures and sound as the encoders make them, from ffmpeg: 640×360
@@ -910,28 +764,39 @@ mod tests {
         (frames, packets)
     }
 
-    /// Our FLV, through an ffmpeg of ours, to an RTMP server (an ffmpeg
-    /// listening for it): it says it's live, and what the server got plays,
-    /// pictures and sound, as long as what was sent.
+    /// The stream, published by us, to an RTMP server that isn't ours (an
+    /// ffmpeg listening for it): it says it's live, and what the server got
+    /// plays, pictures and sound, as long as what was sent.
     #[test]
     fn streams_to_a_server() {
+        streams_to(false);
+    }
+
+    /// The same over RTMPS: through a TLS front, as the services' is.
+    #[test]
+    fn streams_over_rtmps() {
+        streams_to(true);
+    }
+
+    fn streams_to(tls: bool) {
         if ffmpeg().arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
             eprintln!("no ffmpeg here: skipped");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("hc-stream-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hc-stream-test-{}-{tls}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (frames, packets) = encoded(&dir, 4);
         assert_eq!(frames.len(), 120);
         assert!(frames[0].key && frames[0].avcc.is_some() && !frames[1].key);
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let url = format!("rtmp://127.0.0.1:{port}/live/sk_test_key");
+        let listen = format!("rtmp://127.0.0.1:{port}/live/sk_test_key");
         let got = dir.join("got.flv");
-        let mut server = ffmpeg().args(["-v", "error", "-y", "-timeout", "20", "-i"]).arg(&url).args(["-c", "copy"]).arg(&got).stdin(Stdio::null()).spawn().unwrap();
+        let mut server = ffmpeg().args(["-v", "error", "-y", "-timeout", "20", "-i"]).arg(&listen).args(["-c", "copy"]).arg(&got).stdin(Stdio::null()).spawn().unwrap();
         thread::sleep(Duration::from_millis(700));
+        let url = if tls { format!("rtmps://127.0.0.1:{}/live/sk_test_key", crate::rtmp::tests::tls_front(port)) } else { listen };
         let status = Status::new();
         let settings = StreamSettings {
-            destinations: vec![Destination { name: "Test".into(), url: url.clone(), secret: "sk_test_key".into(), quality: Quality { short_side: None, fps: 30, kbps: 1000 } }],
+            destinations: vec![Destination { name: "Test".into(), url, secret: "sk_test_key".into(), quality: Quality { short_side: None, fps: 30, kbps: 1000 } }],
             status: status.clone(),
         };
         let mut sink = Sink::start(&settings, true, 30);
@@ -969,7 +834,37 @@ mod tests {
         assert!(said.contains("codec_name=aac"), "{said}");
         let duration: f64 = said.lines().find_map(|l| l.strip_prefix("duration=")).and_then(|d| d.parse().ok()).unwrap_or(0.0);
         assert!((3.8..4.3).contains(&duration), "{duration} s: {said}");
+        assert_eq!(status.get()[0].dropped, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A destination that can't keep up (here: a server that never answers,
+    /// so its thread waits): once its few seconds of queue are full, frames
+    /// are left out to the next keyframe, counted; and ending the stream
+    /// doesn't wait for it.
+    #[test]
+    fn frames_left_out_are_counted() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status = Status::new();
+        let settings = StreamSettings {
+            destinations: vec![Destination { name: "Slow".into(), url: format!("rtmp://127.0.0.1:{port}/live/k"), secret: "k".into(), quality: Quality { short_side: None, fps: 30, kbps: 1000 } }],
+            status: status.clone(),
+        };
+        let mut sink = Sink::start(&settings, false, 30);
+        let config: Arc<[u8]> = Arc::from(&[1u8, 0x64, 0, 0x1F, 0xFF, 0xE1, 0, 0][..]);
+        for n in 0..1000 {
+            let key = n % 60 == 0;
+            sink.video(&StreamFrame { rendition: 0, data: Arc::from(&[0u8; 64][..]), avcc: key.then(|| config.clone()), pts: n as f64 / 30.0, key });
+        }
+        let all = status.get();
+        let d = &all[0];
+        assert!(d.dropped > 400, "{d:?}");
+        assert!(d.dropped_at.is_some());
+        let stopping = Instant::now();
+        sink.stop();
+        assert!(stopping.elapsed() < Duration::from_secs(5), "waited {:?} for a destination stuck connecting", stopping.elapsed());
+        drop(listener);
     }
 
     /// The picture's size is read from its set-up.
