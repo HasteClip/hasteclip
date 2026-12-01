@@ -41,6 +41,17 @@ use crate::links::Version;
 use crate::theme::{self, W, icon};
 use crate::ui_kit::{self, Btn, Kind, Row};
 
+/// A card's cloud mark ([`App::cloud_mark`]): its icon and words, what it
+/// means, whether it's a warning (its icon in amber), and how far it's come
+/// while going up or coming down (a bar along the picture's bottom).
+pub(crate) struct CloudMark {
+    pub glyph: &'static str,
+    pub words: String,
+    pub tip: String,
+    pub warn: bool,
+    pub progress: Option<f32>,
+}
+
 /// What finds the Cloud storage pane in Settings' search.
 pub(crate) const CLOUD_WORDS: &[&str] = &[
     "cloud", "storage", "back up", "backup", "automatic", "upload", "sync", "keep on this computer", "free up", "space", "room", "download",
@@ -1199,38 +1210,106 @@ impl App {
         out
     }
 
-    /// The mark on a clip's card, with cloud storage: where it is. Here and
-    /// in the cloud; only in the cloud; going up or coming down (how far);
-    /// waiting to go up; or not backed up, and why. No mark: only on this
-    /// computer.
-    /// (Its text, what it means, and whether it's the filled cloud: only in
-    /// the cloud, told apart at a glance from the outlined ones.)
-    pub(crate) fn cloud_badge(&self, clip: &Clip) -> Option<(String, String, bool)> {
+    /// The mark on a clip's card, with cloud storage: only what isn't as
+    /// usual, in words. As usual, no mark: backed up while clips back up by
+    /// themselves, only on this computer while they don't (then the ones
+    /// backed up say so). Where a clip is, here or only in the cloud, isn't
+    /// marked: the library's views show it, and its size says it on hover
+    /// ([`Self::where_tip`]). Marked: going up or coming down (how far, and a
+    /// bar), waiting to go up, and not backed up (why: a failure in amber).
+    pub(crate) fn cloud_mark(&self, clip: &Clip) -> Option<CloudMark> {
         let pct = |f: f32| ((f * 100.0) as u32).min(99);
+        let mark = |glyph: &'static str, words: String, tip: &str, warn: bool, progress: Option<f32>| Some(CloudMark { glyph, words, tip: tip.to_owned(), warn, progress });
         if let Some(job) = &self.cloud.up
             && job.doing == Doing::BackUp(clip.path.clone())
         {
-            return Some((format!("{} {}%", icon::CLOUD_ARROW_UP, pct(job.progress.fraction())), "Backing up to the cloud".into(), false));
+            let f = job.progress.fraction();
+            return mark(icon::CLOUD_ARROW_UP, format!("{}%", pct(f)), "Backing up to the cloud", false, Some(f));
         }
         if let Some(job) = &self.cloud.down
             && matches!(&job.doing, Doing::Download { to, why, .. } if *to == clip.path && *why != Why::Newer)
         {
-            return Some((format!("{} {}%", icon::CLOUD_ARROW_DOWN, pct(job.progress.fraction())), "Downloading to this computer".into(), false));
+            let f = job.progress.fraction();
+            return mark(icon::CLOUD_ARROW_DOWN, format!("{}%", pct(f)), "Downloading to this computer", false, Some(f));
         }
-        if clip.cloud_only() {
-            return Some((egui_phosphor::fill::CLOUD.to_owned(), "Only in the cloud: it plays from there. Download keeps it on this computer".into(), true));
-        }
-        if self.cloud.queue.contains(&clip.path) {
-            let when = if self.playing() { "Backs up when you're done playing" } else { "Backs up in a moment" };
-            return Some((icon::CLOUD_ARROW_UP.to_owned(), when.into(), false));
+        // Screenshots stay here; a clip only in the cloud is in it.
+        if clip.cloud_only() || clip.is_image() {
+            return None;
         }
         if let Some(why) = self.cloud.failed.get(&clip.path) {
-            return Some((icon::CLOUD_WARNING.to_owned(), format!("Didn't back up: {why}. Back up (in its menu) tries again"), false));
+            return mark(icon::WARNING, "Not backed up".into(), &format!("Didn't back up: {why}. Back up (in its menu) tries again"), true, None);
         }
-        // Up as it is now (as the library last found its file).
-        let e = self.cloud.index.get(&clip.path)?;
-        let up = e.version == Some(Version::of_clip(clip)) && self.cloud.remote.as_ref().is_some_and(|r| r.iter().any(|c| c.id == e.id && c.live()));
-        up.then(|| (icon::CLOUD_CHECK.to_owned(), "On this computer and in the cloud".into(), false))
+        let waiting = |tip: &str| mark(icon::CLOUD_ARROW_UP, "Waiting".into(), tip, false, None);
+        if self.cloud.queue.contains(&clip.path) {
+            return waiting(if self.playing() { "Backs up when you're done playing" } else { "Backs up in a moment" });
+        }
+        let up = self.backed_up(clip);
+        let auto = self.can_back_up() && self.settings.cloud_backup;
+        match (auto, up) {
+            (true, true) | (false, false) => None,
+            (false, true) => mark(icon::CLOUD_CHECK, "Backed up".into(), "On this computer and in the cloud", false, None),
+            (true, false) => {
+                let e = self.cloud.index.get(&clip.path);
+                if e.is_some_and(|e| e.kept_out) {
+                    return mark(icon::CLOUD_SLASH, "Not backed up".into(), "Not backed up: it was deleted from the cloud. Back up (in its menu) puts it back", false, None);
+                }
+                // A newer version on its way here, or an edit being saved (its
+                // card says so), or made smaller with its cloud copy kept:
+                // nothing to say. Else it's about to be found, and goes up.
+                let busy = e.is_some_and(|e| e.behind) || self.cloud.keep_cloud_copy.contains(&clip.path) || self.renders.iter().any(|r| r.dest == clip.path || r.source == clip.path);
+                if busy { None } else { waiting("Backs up in a moment") }
+            }
+        }
+    }
+
+    /// Whether the clip here is in the cloud as it is now (as the library
+    /// last found its file).
+    pub(crate) fn backed_up(&self, clip: &Clip) -> bool {
+        self.cloud.index.get(&clip.path).is_some_and(|e| e.version == Some(Version::of_clip(clip)) && self.cloud.remote.as_ref().is_some_and(|r| r.iter().any(|c| c.id == e.id && c.live())))
+    }
+
+    /// Where a clip is, in words, said on hover over its size: only in the
+    /// cloud, here and in the cloud, or (with cloud storage) only here.
+    pub(crate) fn where_tip(&self, clip: &Clip) -> Option<&'static str> {
+        if clip.cloud_only() {
+            return Some("Only in the cloud: it plays from there. Download keeps it on this computer");
+        }
+        if clip.is_image() {
+            return self.can_back_up().then_some("Screenshots stay on this computer");
+        }
+        if self.backed_up(clip) {
+            return Some("On this computer and in the cloud");
+        }
+        self.can_back_up().then_some("Only on this computer")
+    }
+
+    /// The library's backup in a line (the foot of the Clips panel), with
+    /// cloud storage: clips going up, ones that didn't, or how many are
+    /// backed up. Its icon and words, what it means, and whether it's a
+    /// warning.
+    pub(crate) fn backup_summary(&self) -> Option<(&'static str, String, &'static str, bool)> {
+        if !self.can_back_up() {
+            return None;
+        }
+        let clips: Vec<&Clip> = self.clips.iter().filter(|c| !c.is_image()).collect();
+        let n = clips.len();
+        if n == 0 {
+            return None;
+        }
+        let words = |n: usize| if n == 1 { "1 clip".to_owned() } else { format!("{n} clips") };
+        let going = self.cloud.queue.len() + usize::from(self.cloud.up.as_ref().is_some_and(|j| matches!(j.doing, Doing::BackUp(_))));
+        if going > 0 {
+            return Some((icon::CLOUD_ARROW_UP, format!("Backing up {}", words(going)), "One at a time, never while you're playing", false));
+        }
+        let failed = clips.iter().filter(|c| self.cloud.failed.contains_key(&c.path)).count();
+        if failed > 0 {
+            return Some((icon::WARNING, format!("{} didn't back up", words(failed)), "Their cards say why. Back up, in a clip's menu, tries again", true));
+        }
+        // Each clip's check, against the cloud's clips found once.
+        let live: HashSet<&str> = self.cloud.remote.as_ref().map(|r| r.iter().filter(|c| c.live()).map(|c| c.id.as_str()).collect()).unwrap_or_default();
+        let up = clips.iter().filter(|c| c.cloud_only() || self.cloud.index.get(&c.path).is_some_and(|e| e.version == Some(Version::of_clip(c)) && live.contains(e.id.as_str()))).count();
+        let (glyph, text) = if up == n { (icon::CLOUD_CHECK, format!("All {} backed up", words(n))) } else { (icon::CLOUD, format!("{up} of {} backed up", words(n))) };
+        Some((glyph, text, "Cloud storage, in Settings", false))
     }
 
     /// A cloud-only card's picture: asked for from the cloud the first time

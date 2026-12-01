@@ -52,6 +52,11 @@ pub(crate) enum Filter {
     Collection(String),
     /// The clips shared with a link: what anyone with their links can watch.
     Shared,
+    /// The clips on this computer (screenshots too): what plays without the
+    /// internet, and edits at once.
+    Here,
+    /// The clips only in the cloud: they play from there.
+    CloudOnly,
     /// Recently deleted: clips deleted from the cloud, kept there for 30
     /// days (its own page).
     Deleted,
@@ -85,6 +90,8 @@ impl Filter {
             Filter::Loose => clip.folder.is_none(),
             Filter::Collection(id) => cols.contains(id, &clip.path),
             Filter::Shared => links.get(&clip.path).is_some(),
+            Filter::Here => !clip.cloud_only(),
+            Filter::CloudOnly => clip.cloud_only(),
             Filter::Deleted => false,
         }
     }
@@ -282,6 +289,8 @@ pub(crate) enum Action {
     Deselect,
     /// Delete the selected clips.
     TrashSelected,
+    /// Settings' Cloud storage pane (from the backup line under the views).
+    CloudSettings,
     /// Ask how to free up the space these edited clips' originals take.
     FreeUp(Vec<PathBuf>),
     /// "Delete from the cloud?" for these clips.

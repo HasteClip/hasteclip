@@ -408,6 +408,8 @@ impl App {
             .to_owned(),
             Filter::All => "All clips".to_owned(),
             Filter::Shared => "Shared".to_owned(),
+            Filter::Here => "On this computer".to_owned(),
+            Filter::CloudOnly => "Only in the cloud".to_owned(),
             Filter::Deleted => "Recently deleted".to_owned(),
             Filter::Loose => "Other".to_owned(),
             Filter::Folder(name) => name.clone(),
@@ -477,8 +479,12 @@ impl App {
         let card = Rect::from_min_max(Pos2::new(inner.left(), head.bottom()), inner.max);
         let view = self.glass_view;
         crate::glass::paint(ui, card, self, view);
-        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(card.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
-        cui.set_clip_rect(card.intersect(ui.clip_rect()));
+        // With cloud storage, the library's backup in a line along its foot.
+        let summary = self.backup_summary();
+        let foot_h = if summary.is_some() { 36.0 } else { 0.0 };
+        let views = Rect::from_min_max(card.min, Pos2::new(card.right(), card.bottom() - foot_h));
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(views.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+        cui.set_clip_rect(views.intersect(ui.clip_rect()));
         egui::ScrollArea::vertical().id_salt("library_panel_scroll").auto_shrink([false, false]).show(&mut cui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let all = View { filter: Filter::All, label: if self.shown.any_shots { "All" } else { "All clips" }.into(), count: self.clips.len() };
@@ -489,6 +495,13 @@ impl App {
             if self.shown.shared > 0 {
                 let shared = View { filter: Filter::Shared, label: "Shared".into(), count: self.shown.shared };
                 if let Some(a) = self.filter_row(ui, &shared) {
+                    action = Some(a);
+                }
+            }
+            // Where they are, while some are here and some only in the cloud
+            // (or one's showing).
+            for view in self.where_views() {
+                if let Some(a) = self.filter_row(ui, &view) {
                     action = Some(a);
                 }
             }
@@ -532,7 +545,36 @@ impl App {
                 });
             }
         });
+        if let Some((glyph, words, tip, warn)) = summary {
+            let foot = Rect::from_min_max(Pos2::new(card.left(), card.bottom() - foot_h), card.max).shrink2(vec2(6.0, 4.0));
+            ui.painter().hline(foot.x_range().shrink(6.0), foot.top() - 2.0, Stroke::new(1.0, p.line));
+            let resp = ui.interact(foot, ui.id().with("backup_line"), Sense::click());
+            let hv = theme::toggle(ui.ctx(), resp.id.with("hv"), resp.hovered(), theme::FAST);
+            if hv > 0.0 {
+                ui.painter().rect_filled(foot, ui_kit::RADIUS, theme::fade(p.sb_hover, hv));
+            }
+            let mut job = egui::text::LayoutJob::default();
+            job.append(glyph, 0.0, egui::TextFormat::simple(theme::font(13.0, W::Regular), if warn { p.warn } else { p.text3 }));
+            job.append(&format!("  {words}"), 0.0, egui::TextFormat::simple(theme::font(12.5, W::Regular), theme::mix(p.text3, p.text2, hv)));
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(Pos2::new(foot.left() + 10.0, foot.center().y - g.size().y / 2.0), g, p.text3);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                action = Some(Action::CloudSettings);
+            }
+        }
         action
+    }
+
+    /// The views of where clips are, on this computer and only in the
+    /// cloud: while there are some of each, or one of them is showing.
+    fn where_views(&self) -> Vec<View> {
+        let cloud = self.shown.cloud_only;
+        let here = self.clips.len() - cloud;
+        let showing = matches!(self.library_filter, Filter::Here | Filter::CloudOnly);
+        if !showing && (here == 0 || cloud == 0) {
+            return Vec::new();
+        }
+        vec![View { filter: Filter::Here, label: "On this computer".into(), count: here }, View { filter: Filter::CloudOnly, label: "Only in the cloud".into(), count: cloud }]
     }
 
     /// One filter: its picture, name and number of clips. The chosen one is
@@ -594,6 +636,8 @@ impl App {
                 p.text(rect.center(), Align2::CENTER_CENTER, icon::LINK, FontId::proportional(18.0), color);
             }
             Filter::Deleted => bare(egui_phosphor::fill::TRASH, 17.0),
+            Filter::Here => bare(egui_phosphor::fill::DESKTOP, 17.0),
+            Filter::CloudOnly => bare(egui_phosphor::fill::CLOUD, 18.0),
             Filter::Loose => bare(egui_phosphor::fill::FOLDER_SIMPLE, 17.0),
             Filter::Folder(name) => match self.folder_icon(ui.ctx(), name) {
                 Some(tex) => {
@@ -632,7 +676,7 @@ impl App {
             return false;
         }
         let label = match filter {
-            Filter::All | Filter::Shared | Filter::Deleted => return false,
+            Filter::All | Filter::Shared | Filter::Deleted | Filter::Here | Filter::CloudOnly => return false,
             Filter::Collection(id) if drag.files.iter().all(|p| self.collections.contains(id, p)) => return false,
             Filter::Collection(id) => format!("Add to {}", self.collections.get(id).map(|c| c.name.clone()).unwrap_or_default()),
             Filter::Folder(_) | Filter::Loose => {
@@ -743,6 +787,9 @@ impl App {
             pick(ui, &all);
             if self.shown.shared > 0 {
                 pick(ui, &View { filter: Filter::Shared, label: "Shared".into(), count: self.shown.shared });
+            }
+            for view in self.where_views() {
+                pick(ui, &view);
             }
             let deleted = self.cloud.deleted_count();
             if deleted > 0 {
@@ -1054,12 +1101,18 @@ impl App {
                     action = Some(Action::Share(clip.path.clone(), crate::library::ShareChoice::Link));
                 }
             }
-            // Where it is: here and in the cloud, only in the cloud, going up
-            // or coming down (how far), or not backed up (why).
-            if let Some((text, tip, filled)) = self.cloud_badge(clip) {
+            // With cloud storage, only what isn't as usual: going up or coming
+            // down (how far, and a bar), waiting, or not backed up (why).
+            if let Some(m) = self.cloud_mark(clip) {
                 let at = Pos2::new(left, thumb_rect.bottom() - 7.0);
-                let r = if filled { pill_filled(&painter, at, Align2::LEFT_BOTTOM, &text) } else { pill(&painter, at, Align2::LEFT_BOTTOM, &text) };
-                ui.interact(r, resp.id.with("cloud"), Sense::hover()).on_hover_text(tip);
+                let r = pill_marked(&painter, at, Align2::LEFT_BOTTOM, m.glyph, if m.warn { p.warn } else { Color32::WHITE }, &m.words);
+                ui.interact(r, resp.id.with("cloud"), Sense::hover()).on_hover_text(m.tip);
+                if let Some(f) = m.progress {
+                    let bar = Rect::from_min_max(Pos2::new(thumb_rect.left(), thumb_rect.bottom() - 3.0), thumb_rect.max);
+                    painter.rect_filled(bar, 0, Color32::from_white_alpha(46));
+                    painter.rect_filled(Rect::from_min_max(bar.min, Pos2::new(bar.left() + bar.width() * f, bar.bottom())), 0, Color32::WHITE);
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                }
             }
         }
         // Selection circle: always while selecting, on hover otherwise.
@@ -1150,6 +1203,11 @@ impl App {
             )
         } else {
             when
+        };
+        // Where it is, with cloud storage (its card doesn't say).
+        let size_tip = match self.where_tip(clip) {
+            Some(place) => format!("{size_tip}\n{place}"),
+            None => size_tip,
         };
         ui.interact(size_rect, resp.id.with("size"), Sense::hover()).on_hover_text(size_tip);
 
@@ -1488,7 +1546,7 @@ impl App {
                 DropOn::View(Filter::Folder(f)) => self.move_clips(ctx, &files, Some(f)),
                 DropOn::View(Filter::Loose) => self.move_clips(ctx, &files, None),
                 DropOn::View(Filter::Collection(id)) => self.put_in_collection(&files, &id, true),
-                DropOn::View(Filter::All | Filter::Shared | Filter::Deleted) => {}
+                DropOn::View(Filter::All | Filter::Shared | Filter::Deleted | Filter::Here | Filter::CloudOnly) => {}
                 DropOn::NewCollection => self.new_collection_with(files),
             },
             Action::Edit(p) => self.open_editor(p),
@@ -1529,6 +1587,7 @@ impl App {
             }
             Action::SelectAll => self.selection.paths = shown.iter().map(|c| c.path.clone()).collect(),
             Action::Deselect => self.selection.clear(),
+            Action::CloudSettings => self.open_settings(crate::settings_ui::Pane::Cloud),
             Action::TrashSelected => {
                 let paths: Vec<PathBuf> = self.clips.iter().filter(|c| self.selection.paths.contains(&c.path)).map(|c| c.path.clone()).collect();
                 self.delete_clips(&paths);
@@ -1654,20 +1713,16 @@ fn new_collection_row(ui: &mut egui::Ui, dragging: bool) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A small dark label on a picture (a clip's length, an upload).
-/// A [`pill`] with a filled icon in it.
-fn pill_filled(p: &egui::Painter, pos: Pos2, anchor: Align2, glyph: &str) -> Rect {
-    let g = p.layout_no_wrap(glyph.to_owned(), FontId::new(12.5, theme::fill_family()), Color32::WHITE);
-    // As tall as a pill of words, so they line up side by side.
-    let r = anchor.anchor_size(pos, vec2(g.size().x + 12.0, pill_height(p)));
+/// A [`pill`] of an icon (in `glyph_color`) and words: an amber warning.
+fn pill_marked(p: &egui::Painter, pos: Pos2, anchor: Align2, glyph: &str, glyph_color: Color32, words: &str) -> Rect {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(glyph, 0.0, egui::TextFormat::simple(theme::font(11.5, W::Semibold), glyph_color));
+    job.append(&format!(" {words}"), 0.0, egui::TextFormat::simple(theme::font(11.5, W::Semibold), Color32::WHITE));
+    let g = p.layout_job(job);
+    let r = anchor.anchor_size(pos, g.size() + vec2(12.0, 4.0));
     p.rect_filled(r, 4, Color32::from_black_alpha(158));
-    p.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
+    p.galley(r.min + vec2(6.0, 2.0), g, Color32::WHITE);
     r
-}
-
-/// How tall a [`pill`] is.
-fn pill_height(p: &egui::Painter) -> f32 {
-    p.layout_no_wrap("0".to_owned(), theme::font(11.5, W::Semibold), Color32::WHITE).size().y + 4.0
 }
 
 fn pill(p: &egui::Painter, pos: Pos2, anchor: Align2, text: &str) -> Rect {
@@ -1865,7 +1920,7 @@ fn view_menu(ui: &mut egui::Ui, filter: &Filter) -> Option<Action> {
                 action = Some(Action::DeleteCollection(id.clone()));
             }
         }
-        Filter::All | Filter::Shared | Filter::Loose | Filter::Deleted => {}
+        Filter::All | Filter::Shared | Filter::Loose | Filter::Deleted | Filter::Here | Filter::CloudOnly => {}
     }
     action
 }
