@@ -1651,6 +1651,11 @@ mod tests {
                     let len: usize = text.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
                     if refuse {
                         let _ = c.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        // Read the part before hanging up. A connection
+                        // closed with data unread is reset, and the app,
+                        // still sending, can get that instead of this answer
+                        // and try again.
+                        let _ = std::io::copy(&mut c.take(len as u64), &mut std::io::sink());
                         return;
                     }
                     let t0 = std::time::Instant::now();
