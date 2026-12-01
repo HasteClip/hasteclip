@@ -77,7 +77,8 @@ impl App {
         let mut folders: Vec<String> = games.iter().filter_map(|c| if let Filter::Folder(f) = &c.filter { Some(f.clone()) } else { None }).collect();
         folders.sort_by_key(|f| f.to_lowercase());
 
-        let mut action = self.selection_keys(ui);
+        // Recently deleted picks its own (see `deleted_page`).
+        let mut action = if self.library_filter == Filter::Deleted { None } else { self.selection_keys(ui) };
         if let Some(a) = self.follow_drag(ui.ctx()) {
             action = Some(a);
         }
@@ -1748,7 +1749,7 @@ fn saving_label(ui: &egui::Ui, thumb: Rect, text: &str, f: f32) {
 
 /// A card's selection circle: hollow when not selected, a filled check when
 /// it is. `t`: how shown it is (it fades in on hover).
-fn check_circle(p: &egui::Painter, c: Pos2, sel: f32, hovered: bool, t: f32) {
+pub(crate) fn check_circle(p: &egui::Painter, c: Pos2, sel: f32, hovered: bool, t: f32) {
     let dark = Color32::from_rgb(20, 21, 24);
     p.circle_filled(c, 11.0, theme::fade(Color32::from_black_alpha(if hovered { 110 } else { 64 }), t * (1.0 - sel)));
     p.circle_stroke(c, 10.25, Stroke::new(1.5, theme::fade(Color32::WHITE, t * 0.92)));

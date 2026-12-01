@@ -296,6 +296,10 @@ pub(crate) struct CloudState {
     missing_checked: Option<Instant>,
     /// Clips in Recently deleted waiting for "Delete for good?" (by id).
     pub(crate) confirm_purge: Option<Vec<String>>,
+    /// The clips picked in Recently deleted (by id), and the last one picked
+    /// or let go, where a Shift-click's range starts.
+    deleted_picked: HashSet<String>,
+    deleted_anchor: Option<String>,
 }
 
 impl CloudState {
@@ -345,6 +349,8 @@ impl CloudState {
             missing: HashMap::new(),
             missing_checked: None,
             confirm_purge: None,
+            deleted_picked: HashSet::new(),
+            deleted_anchor: None,
         }
     }
 
@@ -2066,17 +2072,48 @@ impl App {
         }
         ui.add(egui::Label::new(theme::text("Clips deleted from your library go for good 30 days after they're deleted. Restored, they're back in your library, and their links work again.", 13.5, W::Regular).color(p.text3)).wrap());
         ui.add_space(12.0);
-        // All of them at once, while there are several.
+        // Picked ones that went (restored, or deleted for good) aren't.
+        self.cloud.deleted_picked.retain(|id| deleted.iter().any(|c| &c.id == id));
+        let several = deleted.len() > 1;
+        // Cmd/Ctrl+A picks them all, Esc lets them go: as in the library, not while
+        // a box is typed in or a dialog's up (whose Esc it is).
+        if several && !ui_kit::overlay_open(ui.ctx()) && !ui.ctx().egui_wants_keyboard_input() {
+            let picking = !self.cloud.deleted_picked.is_empty();
+            let (all_keys, esc) = ui.ctx().input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::A), picking && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
+            if all_keys {
+                self.cloud.deleted_picked = deleted.iter().map(|c| c.id.clone()).collect();
+            } else if esc {
+                self.cloud.deleted_picked.clear();
+            }
+        }
+        let picked: Vec<String> = deleted.iter().filter(|c| self.cloud.deleted_picked.contains(&c.id)).map(|c| c.id.clone()).collect();
+        let selecting = !picked.is_empty();
+        // All of them at once while there are several, or the ones picked.
         let mut all: Option<DeletedPick> = None;
-        if deleted.len() > 1 {
+        if several {
             ui.horizontal(|ui| {
-                ui.label(theme::text(format!("{} clips", deleted.len()), 13.5, W::Medium).color(p.text2));
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if selecting {
+                    ui.label(theme::text(format!("{} selected", picked.len()), 13.5, W::Medium).color(p.text));
+                    if picked.len() < deleted.len() && Btn::ghost("Select all").small().tip("Every clip here").keys(Some(crate::shortcuts::command("A"))).show(ui).clicked() {
+                        all = Some(DeletedPick::Select { range: false });
+                    }
+                    if Btn::ghost("Deselect").small().tip("Let them go").keys(Some(vec!["Esc".to_owned()])).show(ui).clicked() {
+                        all = Some(DeletedPick::Play);
+                    }
+                } else {
+                    ui.label(theme::text(format!("{} clips", deleted.len()), 13.5, W::Medium).color(p.text2));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if Btn::new(Kind::DangerText, "Delete all…").small().tip("Gone for good: they can't be restored").show(ui).clicked() {
+                    let (delete, restore, gone, back) = if selecting {
+                        ("Delete…", "Restore", "Gone for good: they can't be restored", "Back in your library, with their links")
+                    } else {
+                        ("Delete all…", "Restore all", "Gone for good: they can't be restored", "Back in your library, with their links")
+                    };
+                    if Btn::new(Kind::DangerText, delete).small().tip(gone).show(ui).clicked() {
                         all = Some(DeletedPick::DeleteNow);
                     }
-                    if Btn::normal("Restore all").small().tip("Back in your library, with their links").show(ui).clicked() {
+                    if Btn::normal(restore).small().tip(back).show(ui).clicked() {
                         all = Some(DeletedPick::Restore);
                     }
                 });
@@ -2087,24 +2124,51 @@ impl App {
         ui_kit::scroll(ui, "deleted_page", |ui| {
             for c in &deleted {
                 let detail = clip_words(c, self.still_on(c).map(|on| format!("Still on {on}")));
-                if let Some(x) = self.deleted_row(ui, c, &detail) {
+                let look = RowLook { several, selecting, picked: self.cloud.deleted_picked.contains(&c.id) };
+                if let Some(x) = self.deleted_row(ui, c, &detail, look) {
                     pick = Some((c.id.clone(), x));
                 }
             }
             ui.add_space(28.0);
         });
-        let ids = || deleted.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        // What the bar does: to the ones picked, else to all of them.
+        let ids = if selecting { picked.clone() } else { deleted.iter().map(|c| c.id.clone()).collect::<Vec<_>>() };
         match all {
-            Some(DeletedPick::Restore) => self.restore_all(&ctx, ids()),
-            Some(DeletedPick::DeleteNow) => self.cloud.confirm_purge = Some(ids()),
-            _ => {}
+            Some(DeletedPick::Restore) => {
+                self.restore_all(&ctx, ids);
+                self.cloud.deleted_picked.clear();
+            }
+            Some(DeletedPick::DeleteNow) => self.cloud.confirm_purge = Some(ids),
+            Some(DeletedPick::Select { .. }) => self.cloud.deleted_picked = deleted.iter().map(|c| c.id.clone()).collect(),
+            Some(DeletedPick::Play) => self.cloud.deleted_picked.clear(),
+            None => {}
         }
         match pick {
             Some((id, DeletedPick::Play)) => self.play_deleted(&id),
             Some((id, DeletedPick::Restore)) => self.restore(&ctx, id),
             Some((id, DeletedPick::DeleteNow)) => self.cloud.confirm_purge = Some(vec![id]),
+            Some((id, DeletedPick::Select { range })) => self.pick_deleted(&deleted, id, range),
             None => {}
         }
+    }
+
+    /// Pick a clip in Recently deleted, or let it go; with Shift, every clip
+    /// from the last one picked to it.
+    fn pick_deleted(&mut self, deleted: &[Remote], id: String, range: bool) {
+        let at = |id: &str| deleted.iter().position(|c| c.id == id);
+        let span = self.cloud.deleted_anchor.as_deref().and_then(at).zip(at(&id)).filter(|_| range);
+        match span {
+            Some((a, b)) => {
+                let (a, b) = (a.min(b), a.max(b));
+                self.cloud.deleted_picked.extend(deleted[a..=b].iter().map(|c| c.id.clone()));
+            }
+            None => {
+                if !self.cloud.deleted_picked.remove(&id) {
+                    self.cloud.deleted_picked.insert(id.clone());
+                }
+            }
+        }
+        self.cloud.deleted_anchor = Some(id);
     }
 
     /// Where a clip in Recently deleted goes back to in the library: where
@@ -2127,11 +2191,15 @@ impl App {
 
     /// One clip in Recently deleted: its picture (with the days it has
     /// left), name and details, Delete now and Restore. Clicked on (not its
-    /// buttons), it plays.
-    fn deleted_row(&mut self, ui: &mut egui::Ui, c: &Remote, detail: &str) -> Option<DeletedPick> {
+    /// buttons), it plays; while clips are picked, a click picks it (as the
+    /// library's cards do), and its own buttons step aside for the bar's.
+    fn deleted_row(&mut self, ui: &mut egui::Ui, c: &Remote, detail: &str, look: RowLook) -> Option<DeletedPick> {
         let p = theme::pal(ui);
         let tex = self.deleted_picture(ui.ctx(), &c.id);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
+        if look.picked {
+            ui.painter().rect_filled(rect.expand2(vec2(6.0, 0.0)), ui_kit::RADIUS, p.sb_sel);
+        }
         let pic = Rect::from_min_size(rect.left_top() + vec2(0.0, 4.0), vec2(96.0, 54.0));
         ui.painter().rect_filled(pic, ui_kit::RADIUS, p.raise);
         if let Some(t) = tex {
@@ -2146,24 +2214,41 @@ impl App {
         let mut out = None;
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(egui::pos2(text_left, rect.top()), rect.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
         row.spacing_mut().item_spacing.x = 6.0;
-        if Btn::new(Kind::DangerText, "Delete now…").small().tip("Gone for good: it can't be restored").show(&mut row).clicked() {
-            out = Some(DeletedPick::DeleteNow);
+        if !look.selecting {
+            if Btn::new(Kind::DangerText, "Delete now…").small().tip("Gone for good: it can't be restored").show(&mut row).clicked() {
+                out = Some(DeletedPick::DeleteNow);
+            }
+            if Btn::normal("Restore").small().tip("Back in your library, with its link").show(&mut row).clicked() {
+                out = Some(DeletedPick::Restore);
+            }
         }
-        if Btn::normal("Restore").small().tip("Back in your library, with its link").show(&mut row).clicked() {
-            out = Some(DeletedPick::Restore);
-        }
-        // Its picture and words play it.
-        let play = Rect::from_min_max(rect.min, egui::pos2(row.min_rect().left() - 8.0, rect.max.y));
+        // Its picture and words play it (or pick it).
+        let right = if look.selecting { rect.right() } else { row.min_rect().left() - 8.0 };
+        let play = Rect::from_min_max(rect.min, egui::pos2(right, rect.max.y));
         let resp = ui.interact(play, ui.id().with(("deleted_row", &c.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        if resp.hovered() {
+        let (shift, command) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
+        if resp.hovered() && !look.selecting {
             ui.painter().rect_filled(pic, ui_kit::RADIUS, egui::Color32::from_black_alpha(90));
             ui.painter().text(pic.center(), egui::Align2::CENTER_CENTER, egui_phosphor::fill::PLAY, egui::FontId::new(20.0, theme::fill_family()), egui::Color32::WHITE);
         }
         ui.painter().rect_filled(tag, 4, egui::Color32::from_black_alpha(158));
         ui.painter().galley(tag.min + vec2(5.0, 1.0), g, egui::Color32::WHITE);
         ui.interact(tag, ui.id().with(("deleted_left", &c.id)), Sense::hover()).on_hover_text(gone_words(c.deleted_at.as_deref()));
-        if resp.clicked() {
-            out = Some(DeletedPick::Play);
+        // Its circle, to pick it: always while picking, on hover otherwise.
+        let show = theme::toggle(ui.ctx(), ui.id().with(("deleted_chk", &c.id)), look.several && (resp.hovered() || look.selecting), theme::FAST);
+        let mut circle_hit = false;
+        if show > 0.0 {
+            let at = pic.left_top() + vec2(16.0, 16.0);
+            let r = ui.interact(Rect::from_center_size(at, egui::Vec2::splat(28.0)), ui.id().with(("deleted_pick", &c.id)), Sense::click());
+            let sel = theme::toggle(ui.ctx(), ui.id().with(("deleted_sel", &c.id)), look.picked, theme::FAST);
+            crate::library_view::check_circle(ui.painter(), at, sel, r.hovered(), show);
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if look.picked { "Deselect" } else { "Select" }).clicked() {
+                circle_hit = true;
+                out = Some(DeletedPick::Select { range: shift });
+            }
+        }
+        if resp.clicked() && !circle_hit {
+            out = Some(if look.several && (look.selecting || command) { DeletedPick::Select { range: shift } } else { DeletedPick::Play });
         }
         let room = (row.min_rect().left() - text_left - 12.0).max(40.0);
         let title = ui.painter().layout_job(ui_kit::single_line_job(&c.title, theme::font(14.0, W::Medium), p.text, room));
@@ -2217,11 +2302,23 @@ fn each_clip(ids: &[String], work: impl Fn(&str) -> Result<(), String>, done: &s
     }
 }
 
-/// What's done with a clip in Recently deleted.
+/// What's done with a clip in Recently deleted (or, from the bar above
+/// them, with all of them or the ones picked: Play lets them go).
 enum DeletedPick {
     Play,
     Restore,
     DeleteNow,
+    /// Pick it, or let it go; `range`, with Shift, from the last one picked.
+    Select { range: bool },
+}
+
+/// How a row in Recently deleted is drawn: with others to pick among,
+/// while some are picked, and whether it is.
+#[derive(Clone, Copy)]
+struct RowLook {
+    several: bool,
+    selecting: bool,
+    picked: bool,
 }
 
 /// Where a clip only in the cloud goes in the library, from its details:
