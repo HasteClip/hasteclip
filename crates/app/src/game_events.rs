@@ -379,8 +379,17 @@ pub(crate) fn steam_dir() -> Option<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
+        // Steam's own install, then Flathub's and the Snap Store's (each
+        // keeps Steam in a home of its own).
         let home = dirs::home_dir()?;
-        [home.join(".steam").join("steam"), home.join(".local").join("share").join("Steam")].into_iter().find(|d| d.is_dir())
+        [
+            home.join(".steam").join("steam"),
+            home.join(".local").join("share").join("Steam"),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+            home.join("snap/steam/common/.local/share/Steam"),
+        ]
+        .into_iter()
+        .find(|d| d.is_dir())
     }
 }
 

@@ -114,7 +114,7 @@ impl Filter {
 /// it's on this system at all).
 fn group_matches(name: &str, f: &Filter) -> bool {
     match name {
-        "Clipping" => f.shows(&["clip length", "replay buffer duration", "start clipping when hasteclip opens", "auto start", "memory"]),
+        "Clipping" => f.shows(&["clip length", "replay buffer duration", "start clipping when hasteclip opens", "auto start", "memory"]) || f.shows(STEAM_WORDS),
         "Video" => f.shows(RESOLUTION_WORDS) || f.shows(SHAPE_WORDS),
         "Motion" => f.shows(FPS_WORDS) || capture::frame_blending() && f.shows(BLEND_WORDS),
         "File" => f.shows(CODEC_WORDS) || f.shows(QUALITY_WORDS) || f.shows(ENCODER_WORDS) || f.shows(FORMAT_WORDS),
@@ -371,7 +371,28 @@ impl App {
             if f.shows(&["start clipping when hasteclip opens", "auto start"]) {
                 l.row(Row::new("Start clipping when HasteClip opens"), |ui| ui_kit::switch(ui, &mut self.settings.auto_start_buffer));
             }
+            if f.shows(STEAM_WORDS) {
+                l.row(Row::new("Pause while Steam records").tip("Pause while Steam records", STEAM_TIP).note(self.steam_note()), |ui| ui_kit::switch(ui, &mut self.settings.pause_for_steam));
+            }
         });
+    }
+
+    /// Pause while Steam records' note: what Steam is recording now, or
+    /// what its Game Recording is set to.
+    fn steam_note(&self) -> String {
+        use crate::steam_recording::Mode;
+        let mode = self.steam.mode();
+        if let Some(r) = self.steam.recording() {
+            let game = r.game.unwrap_or_else(|| "a game".into());
+            return if self.steam_pause.paused() { format!("Steam is recording {game}, so clipping is paused") } else { format!("Steam is recording {game}") };
+        }
+        match mode {
+            None => String::new(),
+            Some(Mode::NoSteam) => "Steam isn't installed".into(),
+            Some(Mode::Off) => "Steam's Game Recording is off".into(),
+            Some(Mode::Background) => "Steam records in the background".into(),
+            Some(Mode::Manual) => "Steam records when you start it".into(),
+        }
     }
 
     /// Video's first group: the picture's size and shape.
@@ -1853,6 +1874,9 @@ const ENCODER_WORDS: &[&str] = &["encoder", "hardware", "software", "gpu"];
 const FORMAT_WORDS: &[&str] = &["file format", "mp4", "mov", "container"];
 /// What finds Game capture in the search.
 const GAME_CAPTURE_WORDS: &[&str] = &["game capture", "anti-cheat", "anticheat", "obs", "fullscreen"];
+/// What finds Pause while Steam records in the search.
+const STEAM_WORDS: &[&str] = &["pause while steam records", "steam", "game recording", "background recording"];
+const STEAM_TIP: &str = "While Steam's own Game Recording is recording a game, HasteClip stops clipping, so the game isn't recorded twice. When Steam stops, clipping starts again, if it was on. Start clipping yourself to clip anyway: it stays on until Steam's next recording. Recording and going live aren't paused.";
 
 /// The screen capture setting shows: Windows, where there's a choice.
 const SCREEN_CAPTURE: bool = cfg!(target_os = "windows");
