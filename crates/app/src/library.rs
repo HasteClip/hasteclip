@@ -284,6 +284,8 @@ pub(crate) enum Action {
     TrashSelected,
     /// Ask how to free up the space these edited clips' originals take.
     FreeUp(Vec<PathBuf>),
+    /// "Delete from the cloud?" for these clips.
+    DeleteFromCloud(Vec<PathBuf>),
 }
 
 impl App {
@@ -313,7 +315,7 @@ impl App {
         };
         let what = if paths.len() == 1 { "it" } else { "them" };
         let shared = paths.iter().filter(|p| self.links.get(p).is_some()).count();
-        let in_cloud = paths.iter().filter(|p| self.in_cloud(p)).count();
+        let in_cloud = paths.iter().filter(|p| self.in_places(p) || self.clips.iter().any(|c| c.path == **p && c.cloud_only())).count();
         let title = match (permanently, paths.len()) {
             (true, 1) => "Delete for good?".to_owned(),
             (true, n) => format!("Delete {n} clips for good?"),
@@ -339,8 +341,8 @@ impl App {
             // Its cloud copy is the same clip: it goes too (for 30 days).
             match (in_cloud, paths.len()) {
                 (0, _) => {}
-                (_, 1) => ui_kit::dialog_text(ui, "It's in your cloud storage too: it goes to Recently deleted there, for 30 days. To keep it there, choose Remove from this computer instead."),
-                (n, _) => ui_kit::dialog_text(ui, &format!("{n} of them are in your cloud storage too: they go to Recently deleted there, for 30 days.")),
+                (_, 1) => ui_kit::dialog_text(ui, "It goes everywhere: to Recently deleted in the cloud, for 30 days, and from your other computers. To keep it in the cloud, choose Keep only in the cloud instead."),
+                (n, _) => ui_kit::dialog_text(ui, &format!("{n} of them go everywhere: to Recently deleted in the cloud, for 30 days, and from your other computers.")),
             }
             ui_kit::dialog_buttons(ui, |ui| {
                 let label = if permanently { "Delete".to_owned() } else { format!("Move to {bin}") };
@@ -359,7 +361,7 @@ impl App {
     }
 
     /// Delete clips now, everywhere: here, and their cloud copies (to
-    /// Recently deleted, once Undo's had its moment). The player moves on to
+    /// Recently deleted at once, Undo restoring them). The player moves on to
     /// the next clip if it was showing one of them.
     pub(crate) fn delete_now(&mut self, paths: &[PathBuf]) {
         self.delete_as(paths, Deleting::Everywhere);
@@ -387,6 +389,9 @@ impl App {
             media::pcm::release(p);
             crate::proxy::release(p);
         }
+        // Which are in the cloud, counted before their files go (a file
+        // that's gone has no version to compare).
+        let was_in_cloud: Vec<PathBuf> = paths.iter().filter(|p| self.in_cloud(p)).cloned().collect();
         let mut library = self.clips.clone();
         let (mut moved, mut busy) = (Vec::new(), 0);
         let mut error = None;
@@ -397,11 +402,12 @@ impl App {
         for path in paths {
             let Some(i) = library.iter().position(|c| &c.path == path) else { continue };
             // Only in the cloud: no file here. Deleted, its cloud copy goes to
-            // Recently deleted once Undo's had its moment.
+            // Recently deleted at once (Undo restores it).
             if let Some(id) = library[i].cloud.clone() {
                 if how == Deleting::Everywhere {
                     let clip = library.remove(i);
                     let kept = (crate::moments::of(&clip.path), self.collections.list().iter().filter(|c| self.collections.contains(&c.id, &clip.path)).map(|c| c.id.clone()).collect::<Vec<_>>());
+                    binned.entries.push((clip.path.clone(), crate::cloud::Entry::new(id.clone(), None), false));
                     self.cloud.index.deleted_cloud_only(&clip.path, &id);
                     binned.clips.push((clip.path.clone(), kept.0, kept.1));
                     binned.cloud.push(clip.path.clone());
@@ -461,7 +467,7 @@ impl App {
         // is its cloud copy's: it pauses with it in Recently deleted, and
         // comes back if it's restored.
         let shared = moved.iter().filter(|p| self.links.get(p).is_some()).count();
-        let in_cloud = moved.iter().filter(|p| self.in_cloud(p) || binned.cloud.contains(p)).count();
+        let in_cloud = moved.iter().filter(|p| was_in_cloud.contains(p) || binned.cloud.contains(p)).count();
         for p in &moved {
             match self.links.get(p).cloned() {
                 Some(l) if l.cloud.is_some() => {
@@ -470,7 +476,10 @@ impl App {
                 }
                 _ => self.links.deleted(p),
             }
-            // Its cloud copy too (it's the same clip), once Undo's had its moment.
+            // Its cloud copy too (it's the same clip): to Recently deleted.
+            if let Some(e) = self.cloud.index.get(p) {
+                binned.entries.push((p.clone(), e.clone(), true));
+            }
             self.cloud.index.deleted(p);
         }
         let bin = store::bin_name();
@@ -521,9 +530,11 @@ impl App {
                         self.collections.add(&id, std::slice::from_ref(&path));
                     }
                     // Its link too, if it hasn't stopped yet, and its place
-                    // in the cloud.
+                    // in the cloud (and its cloud copy back out of Recently
+                    // deleted, however long ago that went).
                     self.links.undeleted(&path);
-                    self.cloud_undeleted(&path);
+                    let entry = binned.entries.iter().find(|(p, ..)| *p == path).map(|(_, e, file)| (e.clone(), *file));
+                    self.cloud_undeleted(&path, entry);
                 }
                 for (path, link) in binned.links {
                     self.links.set(&path, link);
@@ -534,13 +545,137 @@ impl App {
         }
     }
 
-    /// "Move to Recycle Bin" or "Delete…" (it asks), for `n` clips if given.
-    pub(crate) fn delete_label(&self, n: Option<usize>) -> String {
-        match (self.settings.delete_permanently, n) {
-            (true, Some(n)) => format!("Delete {n} clips…"),
-            (true, None) => "Delete…".to_owned(),
-            (false, Some(n)) => format!("Move {n} clips to {}", store::bin_name()),
-            (false, None) => format!("Move to {}", store::bin_name()),
+    /// Whether a clip is in more than one place: here and in the cloud, or
+    /// only in the cloud and on another of the account's computers too.
+    /// Deleting it deletes it everywhere.
+    pub(crate) fn in_places(&self, path: &Path) -> bool {
+        match self.clips.iter().find(|c| c.path == path).and_then(|c| c.cloud.clone()) {
+            Some(id) => self.cloud.remote_of(&id).is_some_and(|r| r.live() && !r.held_on.is_empty()),
+            None => self.in_cloud(path),
+        }
+    }
+
+    /// What deleting these clips says: "Delete everywhere" for clips in more
+    /// than one place, "Delete" for one only in the cloud, else "Move to
+    /// Recycle Bin"; "…" where it asks first (deleting for good).
+    pub(crate) fn delete_word(&self, paths: &[PathBuf]) -> String {
+        let n = paths.len();
+        let asks = if self.settings.delete_permanently { "…" } else { "" };
+        let cloud_only = paths.iter().all(|p| self.clips.iter().any(|c| c.path == *p && c.cloud_only()));
+        if paths.iter().any(|p| self.in_places(p)) {
+            return if n == 1 { format!("Delete everywhere{asks}") } else { format!("Delete {n} clips everywhere{asks}") };
+        }
+        match (self.settings.delete_permanently || cloud_only, n) {
+            (true, 1) => format!("Delete{asks}"),
+            (true, n) => format!("Delete {n} clips{asks}"),
+            (false, 1) => format!("Move to {}", store::bin_name()),
+            (false, n) => format!("Move {n} clips to {}", store::bin_name()),
+        }
+    }
+
+    /// Clips deleted everywhere elsewhere (on another computer, or on the
+    /// web): their copies here to the Bin (always: they're in Recently
+    /// deleted in the cloud), leaving the library, their collections and
+    /// markers, as a delete here does. Nothing goes to the cloud (it has
+    /// it), and Undo brings back the files and their cloud copies.
+    pub(crate) fn bin_deleted_elsewhere(&mut self, paths: &[PathBuf]) {
+        let library = self.clips.clone();
+        let mut binned = Binned::default();
+        let mut moved = Vec::new();
+        for path in paths {
+            let Some(clip) = library.iter().find(|c| &c.path == path) else { continue };
+            media::pcm::release(path);
+            crate::proxy::release(path);
+            let rest: Vec<clips::Clip> = library.iter().filter(|c| &c.path != path).cloned().collect();
+            let kept = (crate::moments::of(&clip.path), self.collections.list().iter().filter(|c| self.collections.contains(&c.id, &clip.path)).map(|c| c.id.clone()).collect::<Vec<_>>());
+            match delete_when_free(clip, &rest, false) {
+                Ok(trashed) => {
+                    binned.items.extend(trashed);
+                    binned.clips.push((clip.path.clone(), kept.0, kept.1));
+                    if let Some(e) = self.cloud.index.forget(path) {
+                        binned.entries.push((path.clone(), e, true));
+                    }
+                    moved.push(path.clone());
+                }
+                // Not now (in use): looked at again in a moment.
+                Err(e) => eprintln!("couldn't put {} in the Bin as it was deleted everywhere: {e}", path.display()),
+            }
+        }
+        if moved.is_empty() {
+            return;
+        }
+        self.collections.forget(&moved);
+        crate::moments::forget(&moved);
+        for p in &moved {
+            match self.links.get(p).cloned() {
+                Some(l) if l.cloud.is_some() => {
+                    binned.links.push((p.clone(), l));
+                    self.links.remove(p);
+                }
+                _ => self.links.deleted(p),
+            }
+        }
+        self.selection.paths.retain(|p| !moved.contains(p));
+        self.refresh_clips();
+        let bin = store::bin_name();
+        let words = match moved.as_slice() {
+            [one] => {
+                let title = crate::clips::title_for_stem(&one.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+                format!("{title} was deleted everywhere, so it's in the {bin} here too")
+            }
+            _ => format!("{} clips were deleted everywhere, so they're in the {bin} here too", moved.len()),
+        };
+        self.toast_action(egui_phosphor::regular::TRASH, words, "Undo", crate::shell::ToastAction::Undelete(binned));
+    }
+
+    /// "Delete from the cloud?", while clips wait for it: where they stay,
+    /// the room it frees, and a link that stops. Enter confirms.
+    pub(crate) fn delete_from_cloud_dialog(&mut self, ctx: &egui::Context) {
+        let Some(paths) = self.confirm_from_cloud.clone() else { return };
+        let picked: Vec<clips::Clip> = paths.iter().filter_map(|p| self.clips.iter().find(|c| &c.path == p).cloned()).collect();
+        let one = match picked.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        };
+        let mut on: Vec<String> = picked.iter().map(|c| self.kept_on(c)).collect();
+        on.sort();
+        on.dedup();
+        let room: i64 = picked.iter().filter_map(|c| c.cloud.clone().or_else(|| self.cloud.index.get(&c.path).map(|e| e.id.clone()))).filter_map(|id| self.cloud.remote_of(&id).map(|r| r.size)).sum();
+        let shared = picked.iter().filter(|c| self.links.get(&c.path).is_some_and(|l| l.cloud.is_some()) || c.cloud.as_ref().is_some_and(|id| self.cloud.remote_of(id).is_some_and(|r| r.link.is_some()))).count();
+        let title = if picked.len() == 1 { "Delete from the cloud?".to_owned() } else { format!("Delete {} clips from the cloud?", picked.len()) };
+        let tex = one.as_ref().and_then(|c| self.thumbs.get(ctx, c).and_then(|t| t.texture.clone()));
+        let (mut yes, mut no) = (false, false);
+        let modal = ui_kit::dialog(ctx, "confirm_from_cloud", 380.0, |ui| {
+            ui_kit::dialog_title(ui, &title);
+            if let Some(c) = &one {
+                clip_row(ui, c, tex.as_ref(), None);
+                ui.add_space(8.0);
+            }
+            let (it, stays) = if picked.len() == 1 { ("It", "stays") } else { ("They", "stay") };
+            let where_ = match on.as_slice() {
+                [only] => format!("{it} {stays} on {only}"),
+                _ => format!("{it} {stays} on the computers that have them"),
+            };
+            let here = picked.iter().any(|c| c.cloud.is_none());
+            let again = if here { ", and isn't backed up again unless you choose Back up" } else { "" };
+            ui_kit::dialog_text(ui, &format!("{where_}{again}. Its {} of cloud storage is free now, and Recently deleted keeps the cloud copy for 30 days.", crate::cloud_ui::size_words(room)));
+            match shared {
+                0 => {}
+                1 if picked.len() == 1 => ui_kit::dialog_text(ui, "It's shared with a link: the link stops working too."),
+                1 => ui_kit::dialog_text(ui, "One of them is shared with a link: that link stops working too."),
+                n => ui_kit::dialog_text(ui, &format!("{n} of them are shared with a link: those links stop working too.")),
+            }
+            ui_kit::dialog_buttons(ui, |ui| {
+                yes = ui.add(ui_kit::danger_button("Delete from cloud")).clicked();
+                no = ui.add(ui_kit::button("Cancel", false).ghost()).clicked();
+            });
+            yes |= ui.input(|i| i.key_pressed(egui::Key::Enter));
+        });
+        if yes {
+            self.confirm_from_cloud = None;
+            self.delete_from_cloud(&paths);
+        } else if no || modal.dismissed() {
+            self.confirm_from_cloud = None;
         }
     }
 
@@ -1057,6 +1192,11 @@ pub struct Binned {
     clips: Vec<(PathBuf, crate::moments::Moments, Vec<String>)>,
     cloud: Vec<PathBuf>,
     links: Vec<(PathBuf, crate::links::Link)>,
+    /// The clips' places in the cloud's index (and whether each had a file
+    /// here): Undo puts them back and the cloud copies out of Recently
+    /// deleted, however long after (a delete sent long ago, or one made
+    /// elsewhere).
+    entries: Vec<(PathBuf, crate::cloud::Entry, bool)>,
 }
 
 /// How clips are deleted.

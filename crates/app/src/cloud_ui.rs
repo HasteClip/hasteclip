@@ -14,8 +14,14 @@
 //!   says, just then, that it has it as it is here. Its card stays where it
 //!   is. Keep on this computer does it by itself for clips not opened in a
 //!   while.
-//! - **Delete** is the clip, everywhere (see `library.rs`): to the Bin here,
-//!   and to Recently deleted in the cloud, once Undo's had its moment.
+//! - **Delete everywhere** is the clip, everywhere (see `library.rs`): to
+//!   the Bin here, to Recently deleted in the cloud at once (Undo restores
+//!   it), and to the Bin on the account's other computers that have it, once
+//!   they've seen it for half a minute (`cloud_sync::plan_elsewhere`).
+//! - **Delete from cloud** frees a clip's cloud storage: to Recently deleted
+//!   there, kept on the computers that have it (not backed up again by
+//!   itself; Back up brings it back). Only for a clip one of them has: each
+//!   says which clips it has (`send_held`), and the list names them.
 //! - **Another computer's changes** come here: a newer version (an edit)
 //!   comes down in place of the clip here, never mid-game; new names,
 //!   folders, markers and collections apply here (see `cloud_sync.rs`). A
@@ -163,6 +169,16 @@ pub(crate) struct CloudState {
     /// to the front and looked.
     focused: bool,
     focus_looked: Option<Instant>,
+    /// Clips deleted everywhere elsewhere (another computer, the web), by
+    /// id: when that was first seen here (see `cloud_sync::plan_elsewhere`),
+    /// and when that was last looked at.
+    deleted_seen: HashMap<String, Instant>,
+    elsewhere_at: Option<Instant>,
+    /// The clips this computer said it has, and when; those on their way;
+    /// and when they were last counted.
+    held_sent: Option<(Vec<String>, Instant)>,
+    held_sending: Option<Vec<String>>,
+    held_checked: Option<Instant>,
 }
 
 impl CloudState {
@@ -199,6 +215,11 @@ impl CloudState {
             collections_sent: HashMap::new(),
             focused: true,
             focus_looked: None,
+            deleted_seen: HashMap::new(),
+            elsewhere_at: None,
+            held_sent: None,
+            held_sending: None,
+            held_checked: None,
         }
     }
 
@@ -287,6 +308,8 @@ impl App {
         self.send_details(ctx);
         self.send_waves(ctx);
         self.due_deletes(ctx);
+        self.deleted_elsewhere(ctx);
+        self.send_held(ctx);
         self.jobs_done(ctx);
         self.made_smaller();
         self.queue_backups();
@@ -405,6 +428,25 @@ impl App {
                     } else if let Some(id) = what.strip_prefix("collection:").map(str::to_owned) {
                         self.collection_sent(&id, r);
                         continue;
+                    } else if what == "held" {
+                        // Quietly: said again in a while if it didn't get there.
+                        let sent = self.cloud.held_sending.take();
+                        if r.is_ok() {
+                            self.cloud.held_sent = sent.map(|s| (s, Instant::now()));
+                        }
+                        continue;
+                    } else if let Some(ids) = what.strip_prefix("unload:").map(str::to_owned) {
+                        // Didn't go: as it was (the next look says what did).
+                        if let Err(e) = r {
+                            for id in ids.split(',') {
+                                if let Some((path, _)) = self.cloud.index.find(id) {
+                                    self.cloud.index.update(&path, |e| e.kept_out = false);
+                                }
+                                self.mark_deleted(id, false);
+                            }
+                            self.refresh_clips();
+                            self.toast_error(format!("Couldn't delete it from the cloud: {e}"));
+                        }
                     } else if let Some(id) = what.strip_prefix("wave:") {
                         // Quietly: the clip's fine without one. Marked as
                         // there, not looked for (one a clip, many clips).
@@ -464,6 +506,102 @@ impl App {
     fn mark_deleted(&mut self, id: &str, deleted: bool) {
         if let Some(c) = self.cloud.remote.as_mut().and_then(|l| l.iter_mut().find(|c| c.id == id)) {
             c.deleted_at = deleted.then(|| chrono::Utc::now().to_rfc3339());
+            c.deleted_everywhere = true;
+        }
+    }
+
+    /// The same, deleted from the cloud only.
+    fn mark_deleted_from_cloud(&mut self, id: &str) {
+        if let Some(c) = self.cloud.remote.as_mut().and_then(|l| l.iter_mut().find(|c| c.id == id)) {
+            c.deleted_at = Some(chrono::Utc::now().to_rfc3339());
+            c.deleted_everywhere = false;
+        }
+    }
+
+    /// The clips this computer has as they are in the cloud (by id): their
+    /// files here are the versions there, deleted from it or not.
+    fn held_ids(&self) -> Vec<String> {
+        let files: HashMap<&Path, &Clip> = self.clips.iter().filter(|c| !c.cloud_only()).map(|c| (c.path.as_path(), c)).collect();
+        let mut ids: Vec<String> =
+            self.cloud.index.all().filter_map(|(p, e)| files.get(p.as_path()).filter(|c| !e.behind && e.version == Some(Version::of_clip(c))).map(|_| e.id.clone())).collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Say which clips this computer has, when that changed (and once a
+    /// day): the web says where a clip stays when it's deleted from the
+    /// cloud, and offers that only for a clip a computer has.
+    fn send_held(&mut self, ctx: &egui::Context) {
+        if self.cloud.remote.is_none() || self.cloud.held_sending.is_some() || !cloud::due(self.cloud.held_checked, Duration::from_secs(10)) {
+            return;
+        }
+        self.cloud.held_checked = Some(Instant::now());
+        let ids = self.held_ids();
+        if self.cloud.held_sent.as_ref().is_some_and(|(sent, at)| *sent == ids && at.elapsed() < Duration::from_secs(12 * 60 * 60)) {
+            return;
+        }
+        self.cloud.held_sending = Some(ids.clone());
+        self.cloud_request(ctx, "held".into(), move || cloud::put_held(&ids));
+    }
+
+    /// Clips here whose cloud copies were deleted elsewhere (on another
+    /// computer, or the web), or came back: deleted everywhere, the copy here
+    /// goes to the Bin; from the cloud only, it stays, not backed up again by
+    /// itself (see `cloud_sync::plan_elsewhere`). Every second or so.
+    fn deleted_elsewhere(&mut self, ctx: &egui::Context) {
+        if !cloud::due(self.cloud.elsewhere_at, Duration::from_secs(1)) {
+            return;
+        }
+        self.cloud.elsewhere_at = Some(Instant::now());
+        let Some(remote) = self.cloud.remote.clone() else { return };
+        let now = Instant::now();
+        let everywhere: HashSet<&str> = remote.iter().filter(|r| r.deleted_at.is_some() && r.deleted_everywhere).map(|r| r.id.as_str()).collect();
+        self.cloud.deleted_seen.retain(|id, _| everywhere.contains(id.as_str()));
+        for id in &everywhere {
+            self.cloud.deleted_seen.entry((*id).to_owned()).or_insert(now);
+        }
+        let any = remote.iter().any(|r| r.deleted_at.is_some()) || self.cloud.index.all().any(|(_, e)| e.kept_out);
+        if !any {
+            return;
+        }
+        let files: HashMap<&Path, &Clip> = self.clips.iter().filter(|c| !c.cloud_only()).map(|c| (c.path.as_path(), c)).collect();
+        let open = self.viewer.as_ref().map(|v| v.clip().to_path_buf());
+        let entries: Vec<(PathBuf, Entry)> = self.cloud.index.all().filter(|(p, _)| files.contains_key(p.as_path())).map(|(p, e)| (p, e.clone())).collect();
+        let mine: Vec<crate::cloud_sync::Mine> = entries
+            .iter()
+            .map(|(p, e)| {
+                let asked = |w: &str| w.strip_prefix("restore:") == Some(e.id.as_str()) || w.strip_prefix("unload:").is_some_and(|ids| ids.split(',').any(|i| i == e.id));
+                let busy = open.as_ref() == Some(p)
+                    || self.renders.iter().any(|r| &r.source == p || &r.dest == p)
+                    || self.backing_up_soon(p)
+                    || self.cloud.down.as_ref().is_some_and(|j| matches!(&j.doing, Doing::Download { to, .. } if to == p))
+                    || self.cloud.side.iter().any(|(w, _)| asked(w));
+                crate::cloud_sync::Mine { path: p, entry: e, unchanged: files.get(p.as_path()).is_some_and(|c| e.version == Some(Version::of_clip(c))), busy }
+            })
+            .collect();
+        let mut bin = Vec::new();
+        for step in crate::cloud_sync::plan_elsewhere(&mine, &remote, &self.cloud.deleted_seen, now) {
+            match step {
+                crate::cloud_sync::Elsewhere::KeepOut(p) => self.cloud.index.update(&p, |e| e.kept_out = true),
+                crate::cloud_sync::Elsewhere::Clear(p) => self.cloud.index.update(&p, |e| e.kept_out = false),
+                // The file as the index has it, read again now (not as the
+                // library last found it): only then does it go.
+                crate::cloud_sync::Elsewhere::Bin(p) => {
+                    if self.cloud.index.get(&p).is_some_and(|e| e.version.is_some() && e.version == Version::of(&p)) {
+                        bin.push(p);
+                    } else {
+                        self.cloud.index.update(&p, |e| e.kept_out = true);
+                    }
+                }
+            }
+        }
+        if !bin.is_empty() {
+            self.bin_deleted_elsewhere(&bin);
+        }
+        // One still waiting its moment: looked at again then.
+        if mine.iter().any(|m| self.cloud.deleted_seen.contains_key(&m.entry.id)) {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 
@@ -509,7 +647,8 @@ impl App {
             }
             let up = self.cloud.index.get(&c.path);
             // A newer version's on its way here: this one isn't what changed.
-            if up.is_some_and(|e| e.behind) {
+            // Deleted from the cloud, kept here: not backed up by itself.
+            if up.is_some_and(|e| e.behind || e.kept_out) {
                 continue;
             }
             if up.is_none_or(|e| e.version.is_some() && e.version != Version::of(&c.path)) {
@@ -622,7 +761,7 @@ impl App {
                 // Changed while it went up (put in a collection, say): those
                 // go up now.
                 let changed = self.clips.iter().find(|c| c.path == path && !c.cloud_only()).is_some_and(|c| !crate::cloud_sync::same_details(&self.cloud_details(c), &details));
-                self.cloud.index.set(&path, Entry { id: id.clone(), version, synced: Some(details), used, behind: false });
+                self.cloud.index.set(&path, Entry { id: id.clone(), version, synced: Some(details), used, behind: false, kept_out: false });
                 if changed {
                     self.details_due(&id, Duration::ZERO);
                 }
@@ -659,7 +798,7 @@ impl App {
                 // still agreed on as they were, so what changed here since
                 // is merged into its (just below).
                 let synced = if why == Why::Newer { before.and_then(|e| e.synced).unwrap_or_else(|| details.clone()) } else { details.clone() };
-                self.cloud.index.set(&path, Entry { id, version: Version::of(&path), synced: Some(synced), used, behind: false });
+                self.cloud.index.set(&path, Entry { id, version: Version::of(&path), synced: Some(synced), used, behind: false, kept_out: false });
                 if why != Why::Newer {
                     crate::moments::put(&path, details.moments.clone());
                     self.put_in_cloud_collections(&path, &details.collections);
@@ -890,16 +1029,98 @@ impl App {
         !clip.cloud_only() && self.can_back_up() && self.in_cloud(&clip.path)
     }
 
-    /// Back these clips up now (whatever the setting).
+    /// Back these clips up now (whatever the setting). One deleted from the
+    /// cloud and kept here comes back out of Recently deleted, if it's there
+    /// as it is here; otherwise it goes up again.
     pub(crate) fn back_up(&mut self, paths: &[PathBuf]) {
+        let ctx = self.ctx();
         for p in paths {
             self.cloud.failed.remove(p);
             let here = self.clips.iter().any(|c| &c.path == p && !c.cloud_only());
-            if here && !self.in_cloud(p) && !self.backing_up_soon(p) {
-                self.cloud.queue.push_front(p.clone());
+            if !here || self.in_cloud(p) || self.backing_up_soon(p) {
+                continue;
             }
+            let entry = self.cloud.index.get(p).cloned();
+            self.cloud.index.update(p, |e| e.kept_out = false);
+            if let Some(e) = entry
+                && e.version.is_some()
+                && e.version == Version::of(p)
+                && self.cloud.remote_of(&e.id).is_some_and(|r| r.state == "ready" && r.deleted_at.is_some())
+            {
+                self.restore(&ctx, e.id);
+                continue;
+            }
+            self.cloud.queue.push_front(p.clone());
         }
         self.cloud.full = false;
+    }
+
+    /// Whether "Delete from cloud…" is offered for a clip: it's here and in
+    /// the cloud as it is, or it's only in the cloud and another of the
+    /// account's computers has it (it stays there).
+    pub(crate) fn can_delete_from_cloud(&self, clip: &Clip) -> bool {
+        match &clip.cloud {
+            Some(id) => self.cloud.remote_of(id).is_some_and(|r| r.live() && !r.held_on.is_empty()),
+            None => !clip.is_image() && self.in_cloud(&clip.path),
+        }
+    }
+
+    /// Where a clip deleted from the cloud stays: "this computer", or the
+    /// other computers that have it.
+    pub(crate) fn kept_on(&self, clip: &Clip) -> String {
+        match clip.cloud.as_ref().and_then(|id| self.cloud.remote_of(id)) {
+            Some(r) => crate::inspector_ui::and_list(&r.held_on),
+            None => "this computer".into(),
+        }
+    }
+
+    /// Delete clips from the cloud only: into Recently deleted there, kept
+    /// on the computers that have them (here, for those here, where they
+    /// aren't backed up again by themselves). The server takes it only for
+    /// a clip a computer has said it has: this computer says so first.
+    pub(crate) fn delete_from_cloud(&mut self, paths: &[PathBuf]) {
+        let ctx = self.ctx();
+        let mut ids = Vec::new();
+        let mut kept = Vec::new();
+        for p in paths {
+            let Some(clip) = self.clips.iter().find(|c| &c.path == p).cloned() else { continue };
+            if !self.can_delete_from_cloud(&clip) {
+                continue;
+            }
+            let id = match &clip.cloud {
+                Some(id) => id.clone(),
+                None => {
+                    let Some(e) = self.cloud.index.get(p) else { continue };
+                    let id = e.id.clone();
+                    self.cloud.index.update(p, |e| e.kept_out = true);
+                    id
+                }
+            };
+            kept.push(self.kept_on(&clip));
+            self.mark_deleted_from_cloud(&id);
+            ids.push(id);
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let held = self.held_ids();
+        self.cloud.held_sent = Some((held.clone(), Instant::now()));
+        let what = format!("unload:{}", ids.join(","));
+        let sending = ids.clone();
+        self.cloud_request(&ctx, what, move || {
+            cloud::put_held(&held)?;
+            sending.iter().try_for_each(|id| cloud::delete_from_cloud(id))
+        });
+        self.refresh_clips();
+        kept.sort();
+        kept.dedup();
+        let stays = match (ids.len(), kept.as_slice()) {
+            (1, [on]) => format!("It stays on {on}"),
+            (_, [on]) => format!("They stay on {on}"),
+            _ => "They stay on the computers that have them".to_owned(),
+        };
+        let what = if ids.len() == 1 { "it".to_owned() } else { format!("{} clips", ids.len()) };
+        self.toast_action(icon::CLOUD, format!("Deleted {what} from the cloud. {stays}"), "Undo", crate::shell::ToastAction::Restore(ids));
     }
 
     /// Free the room these clips take here, keeping them in the library from
@@ -994,10 +1215,26 @@ impl App {
 
     /// Undo put a clip back: its cloud copy comes out of Recently deleted
     /// (if it got there).
-    pub(crate) fn cloud_undeleted(&mut self, path: &Path) {
-        if let Some((id, true)) = self.cloud.index.undeleted(path) {
-            let ctx = self.ctx();
-            self.restore(&ctx, id);
+    /// `entry`: its place in the cloud's index when it was deleted (and
+    /// whether it had a file here). Its record there gone (Undo after the
+    /// delete was long sent, or a delete made elsewhere), that's put back,
+    /// and its cloud copy comes out of Recently deleted all the same.
+    pub(crate) fn cloud_undeleted(&mut self, path: &Path, entry: Option<(Entry, bool)>) {
+        let ctx = self.ctx();
+        match self.cloud.index.undeleted(path) {
+            Some((id, true)) => self.restore(&ctx, id),
+            Some((_, false)) => {}
+            None => {
+                if let Some((e, file)) = entry {
+                    let id = e.id.clone();
+                    if file {
+                        self.cloud.index.set(path, Entry { kept_out: false, ..e });
+                    }
+                    if self.cloud.remote_of(&id).is_some_and(|r| r.deleted_at.is_some()) {
+                        self.restore(&ctx, id);
+                    }
+                }
+            }
         }
     }
 
@@ -1378,7 +1615,7 @@ impl App {
         let mut pick: Option<(String, DeletedPick)> = None;
         ui_kit::scroll(ui, "deleted_page", |ui| {
             for c in &deleted {
-                let detail = clip_words(c, &gone_words(c.deleted_at.as_deref()));
+                let detail = clip_words(c, &self.gone_and_kept(c));
                 if let Some(x) = self.deleted_row(ui, c, &detail) {
                     pick = Some((c.id.clone(), x));
                 }
@@ -1549,6 +1786,23 @@ fn clip_words(c: &Remote, where_: &str) -> String {
     parts.push(size_words(c.size));
     parts.push(where_.to_owned());
     parts.join(", ")
+}
+
+impl App {
+    /// When a clip in Recently deleted goes for good, and, deleted from the
+    /// cloud only, where it stays.
+    fn gone_and_kept(&self, c: &Remote) -> String {
+        let gone = gone_words(c.deleted_at.as_deref());
+        if c.deleted_everywhere {
+            return gone;
+        }
+        let here = self.cloud.index.find(&c.id).is_some_and(|(p, e)| e.version.is_some() && e.version == Version::of(&p));
+        let mut on: Vec<String> = c.held_on.clone();
+        if here {
+            on.insert(0, "this computer".into());
+        }
+        if on.is_empty() { gone } else { format!("{gone}. Still on {}", crate::inspector_ui::and_list(&on)) }
+    }
 }
 
 /// When a deleted clip goes for good.

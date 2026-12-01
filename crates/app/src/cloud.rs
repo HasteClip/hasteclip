@@ -268,6 +268,18 @@ pub(crate) struct Remote {
     /// It has a waveform for the web player.
     #[serde(default)]
     pub has_wave: bool,
+    /// In Recently deleted from everywhere (the computers that have it put
+    /// theirs in the Bin), not only from the cloud (they keep theirs).
+    #[serde(default = "everywhere")]
+    pub deleted_everywhere: bool,
+    /// The account's other computers that have it, as it is in the cloud,
+    /// by their names.
+    #[serde(default)]
+    pub held_on: Vec<String>,
+}
+
+fn everywhere() -> bool {
+    true
 }
 
 impl Remote {
@@ -325,10 +337,22 @@ pub(crate) fn picture(id: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Into Recently deleted (`now`: gone for good).
+/// Into Recently deleted, deleted everywhere (`now`: gone for good).
 pub(crate) fn delete(id: &str, now: bool) -> Result<(), String> {
     let path = if now { format!("/v1/cloud/clips/{id}?now=1") } else { format!("/v1/cloud/clips/{id}") };
     call::<serde_json::Value>("DELETE", &path, None).map(drop)
+}
+
+/// Into Recently deleted, only from the cloud: the computers that have it
+/// keep it (the server takes it only for a clip one of them has said it
+/// has).
+pub(crate) fn delete_from_cloud(id: &str) -> Result<(), String> {
+    call::<serde_json::Value>("DELETE", &format!("/v1/cloud/clips/{id}?from=cloud"), None).map(drop)
+}
+
+/// The clips this computer has, as they are in the cloud (all of them).
+pub(crate) fn put_held(ids: &[String]) -> Result<(), String> {
+    call::<serde_json::Value>("PUT", "/v1/cloud/held", Some(serde_json::json!({ "clips": ids }))).map(drop)
 }
 
 pub(crate) fn restore(id: &str) -> Result<(), String> {
@@ -820,6 +844,10 @@ pub(crate) struct Entry {
     /// it comes down, in place of this one.
     #[serde(default)]
     pub behind: bool,
+    /// Deleted from the cloud, kept here: it isn't backed up again by
+    /// itself (Back up puts it back).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept_out: bool,
 }
 
 impl Entry {
@@ -1020,7 +1048,7 @@ impl Index {
     }
 
     /// A clip that's only in the cloud was deleted (at its card's place):
-    /// to Recently deleted once Undo's had its moment.
+    /// to Recently deleted at once (Undo restores it).
     pub fn deleted_cloud_only(&mut self, clip: &Path, id: &str) {
         let Some(key) = self.key(clip) else { return };
         self.deleted.push(Gone { key, entry: Entry::new(id.to_owned(), None), at: now_secs(), cloud_only: true, sent: false });
@@ -1032,6 +1060,18 @@ impl Index {
     /// just now, Undo still there).
     pub fn deleting(&self, id: &str) -> bool {
         self.deleted.iter().any(|g| g.entry.id == id)
+    }
+
+    /// The clip at `clip` isn't in the cloud's index any more (it was
+    /// deleted everywhere, from another computer or the web): its entry,
+    /// and the place its card had if it was only in the cloud.
+    pub fn forget(&mut self, clip: &Path) -> Option<Entry> {
+        let k = self.key(clip)?;
+        let e = self.clips.remove(&k)?;
+        self.homes.remove(&e.id);
+        self.changes += 1;
+        self.save();
+        Some(e)
     }
 
     /// Change a clip's entry.
@@ -1528,6 +1568,8 @@ mod tests {
             height: 1080,
             meta: None,
             has_wave: false,
+            deleted_everywhere: true,
+            held_on: Vec::new(),
         };
         // Edited twice on another computer: v1 became v3, w1 became w2.
         index.follow_versions(&[remote("v3", &["v1", "v2"]), remote("other", &[]), remote("w2", &["w1"])]);
@@ -1580,6 +1622,8 @@ mod tests {
             height: 1080,
             meta: None,
             has_wave: false,
+            deleted_everywhere: true,
+            held_on: Vec::new(),
         };
         index.follow_versions(&[remote("v2", &["v1"]), remote("w2", &["w1"]), remote("k2", &["k1"])]);
         let mut got: Vec<String> = Index::load(&lib).pending().map(str::to_owned).collect();

@@ -736,6 +736,8 @@ struct App {
     pub(crate) card_drag: Option<library::CardDrag>,
     /// Clips waiting for "Delete permanently?" to be answered.
     pub(crate) confirm_delete: Option<Vec<PathBuf>>,
+    /// Clips waiting for "Delete from the cloud?".
+    pub(crate) confirm_from_cloud: Option<Vec<PathBuf>>,
     /// The library's Free up space dialog, and originals being freed (see
     /// `free_up.rs`).
     pub(crate) free_up: Option<free_up::Ask>,
@@ -1002,6 +1004,7 @@ impl App {
             collection_dialog: None,
             card_drag: None,
             confirm_delete: None,
+            confirm_from_cloud: None,
             free_up: None,
             free_up_batches: Vec::new(),
             last_view: None,
@@ -1694,6 +1697,7 @@ impl eframe::App for App {
         self.rename_dialog(&ctx);
         self.collection_dialog(&ctx);
         self.delete_dialog(&ctx);
+        self.delete_from_cloud_dialog(&ctx);
         self.free_up_dialog(&ctx);
         self.import_dialog(&ctx);
         self.link_dialog(&ctx);
@@ -2600,7 +2604,7 @@ impl App {
     }
 
     fn viewer_page(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        let delete_label = self.delete_label(None);
+        let delete_label = self.viewer.as_ref().map(|v| self.delete_word(&[v.clip().to_path_buf()])).unwrap_or_default();
         let saving = self.viewer.as_ref().and_then(|v| self.renders.iter().find(|j| !j.as_new && j.source == v.clip())).map(|j| j.progress());
         let link = self.viewer.as_ref().and_then(|v| self.link_state(v.clip())).map(|s| {
             use egui_phosphor::regular as icon;

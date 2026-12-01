@@ -29,7 +29,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::App;
 use crate::clips::Clip;
@@ -460,6 +460,60 @@ fn looks_like_id(e: &str) -> bool {
     e.len() == 32 && e.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A clip of this computer's, for [`plan_elsewhere`]: where it is, its
+/// entry in the cloud's index, whether its file is still the version in the
+/// cloud, and whether it's busy now (open, saving an edit, going up or
+/// down, a request about it on its way).
+pub(crate) struct Mine<'a> {
+    pub path: &'a Path,
+    pub entry: &'a Entry,
+    pub unchanged: bool,
+    pub busy: bool,
+}
+
+/// What a clip here comes to when its cloud copy was deleted elsewhere, or
+/// came back.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Elsewhere {
+    /// Deleted everywhere: the copy here goes to the Bin.
+    Bin(PathBuf),
+    /// Deleted from the cloud only (or everywhere, but edited here since):
+    /// it stays here, not backed up again by itself.
+    KeepOut(PathBuf),
+    /// Back in the cloud: backed up as any clip again.
+    Clear(PathBuf),
+}
+
+/// How long a delete made everywhere is seen before a computer puts its
+/// copy in the Bin: an Undo straight after costs no computer its copy.
+pub(crate) const BIN_AFTER: Duration = Duration::from_secs(30);
+
+/// What this computer does about its clips whose cloud copies were deleted
+/// elsewhere (on another computer, or on the web), or came back. `seen`:
+/// when each delete made everywhere was first seen here, by id. This
+/// computer's own deletes never come here: they leave the index's clips at
+/// once.
+pub(crate) fn plan_elsewhere(mine: &[Mine], remote: &[Remote], seen: &HashMap<String, Instant>, now: Instant) -> Vec<Elsewhere> {
+    let by_id: HashMap<&str, &Remote> = remote.iter().filter(|r| r.state == "ready").map(|r| (r.id.as_str(), r)).collect();
+    let mut out = Vec::new();
+    for m in mine.iter().filter(|m| !m.busy) {
+        let Some(r) = by_id.get(m.entry.id.as_str()) else { continue };
+        let path = m.path.to_path_buf();
+        if r.deleted_at.is_none() {
+            if m.entry.kept_out {
+                out.push(Elsewhere::Clear(path));
+            }
+        } else if !r.deleted_everywhere || !m.unchanged {
+            if !m.entry.kept_out {
+                out.push(Elsewhere::KeepOut(path));
+            }
+        } else if seen.get(&r.id).is_some_and(|at| now.duration_since(*at) >= BIN_AFTER) {
+            out.push(Elsewhere::Bin(path));
+        }
+    }
+    out
+}
+
 /// The same details, collections in any order.
 pub(crate) fn same_details(a: &Details, b: &Details) -> bool {
     let mut x = a.clone();
@@ -588,5 +642,49 @@ mod tests {
     fn details_alike_but_for_order_are_the_same() {
         assert!(same_details(&details("a.mp4", &["x", "y"], &[]), &details("a.mp4", &["y", "x"], &[])));
         assert!(!same_details(&details("a.mp4", &["x"], &[]), &details("a.mp4", &["y"], &[])));
+    }
+
+    fn cloud_clip(id: &str, deleted: Option<bool>) -> Remote {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "state": "ready", "title": id, "game": null, "recorded_at": null, "duration_ms": 1000, "size": 10,
+            "deleted_at": deleted.map(|_| "2026-12-01T10:00:00Z"), "link": null, "deleted_everywhere": deleted.unwrap_or(true),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_delete_made_elsewhere_comes_here_as_it_was_meant() {
+        let now = Instant::now();
+        let a_while = now.checked_sub(BIN_AFTER + Duration::from_secs(1)).unwrap();
+        let ids = ["everywhere", "just", "edited", "cloud", "back", "open", "live", "kept", "unknown"];
+        let entries: Vec<Entry> = ids.iter().map(|id| Entry { id: (*id).into(), kept_out: matches!(*id, "back" | "kept"), ..Entry::default() }).collect();
+        let paths: Vec<PathBuf> = ids.iter().map(|id| PathBuf::from(format!("/lib/{id}.mp4"))).collect();
+        let mine: Vec<Mine> = entries.iter().zip(&paths).map(|(e, p)| Mine { path: p, entry: e, unchanged: e.id != "edited", busy: e.id == "open" }).collect();
+        let remote = [
+            cloud_clip("everywhere", Some(true)),
+            cloud_clip("just", Some(true)),
+            cloud_clip("edited", Some(true)),
+            cloud_clip("cloud", Some(false)),
+            cloud_clip("back", None),
+            cloud_clip("open", Some(true)),
+            cloud_clip("live", None),
+            cloud_clip("kept", Some(false)),
+        ];
+        let seen: HashMap<String, Instant> = [("everywhere", a_while), ("just", now), ("edited", a_while), ("open", a_while)].iter().map(|(i, t)| ((*i).to_owned(), *t)).collect();
+        let p = |id: &str| PathBuf::from(format!("/lib/{id}.mp4"));
+        assert_eq!(
+            plan_elsewhere(&mine, &remote, &seen, now),
+            [
+                // Deleted everywhere a while ago: to the Bin ("just" waits its 30 s).
+                Elsewhere::Bin(p("everywhere")),
+                // Edited here since: it stays, not backed up again.
+                Elsewhere::KeepOut(p("edited")),
+                // Deleted from the cloud only: it stays.
+                Elsewhere::KeepOut(p("cloud")),
+                // Restored: backed up as any clip again. ("open" waits; "live",
+                // "kept" and one the list doesn't have: nothing to do.)
+                Elsewhere::Clear(p("back")),
+            ]
+        );
     }
 }

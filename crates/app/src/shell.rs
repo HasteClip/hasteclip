@@ -344,6 +344,8 @@ pub enum ToastAction {
     CancelTransfer,
     /// Bring these clips, only in the cloud, to this computer.
     Download(Vec<std::path::PathBuf>),
+    /// Bring these cloud clips back out of Recently deleted (by id).
+    Restore(Vec<String>),
 }
 
 #[derive(Clone)]
@@ -906,6 +908,12 @@ impl App {
                 ToastAction::UndoSources => self.undo_arrangement(),
                 ToastAction::CancelTransfer => self.cancel_transfer(),
                 ToastAction::Download(clips) => self.download_clips(&clips),
+                ToastAction::Restore(ids) => {
+                    let ctx = self.ctx();
+                    for id in ids {
+                        self.restore(&ctx, id);
+                    }
+                }
             }
         }
     }
