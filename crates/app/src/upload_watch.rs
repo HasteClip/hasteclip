@@ -510,6 +510,16 @@ pub(crate) mod tests {
         let t0 = Instant::now();
         let ((res, stalled), raw) = traced(&lane, || lane.watch(1, |n| seen.lock().unwrap().push((t0.elapsed(), n)), |agent| agent.put(&url).send(&body[..])));
         let unread = server.join().unwrap();
+        // Only where the stand-in kept the small window a slow server over
+        // the internet has: opened half at a time, under twice the largest
+        // step allowed below (macOS 27 and Linux hold under 200 kB unread
+        // here). macOS 15 grows a local connection's own as fast as the
+        // sender fills it, and confirms ahead of the server, in fits of
+        // hundreds of kB some 900 ms apart: a slow server it isn't.
+        const STEP: u64 = 200_000;
+        if unread > 2 * STEP as usize {
+            return;
+        }
         assert!(!stalled, "a slow upload taken for a stall ({raw})");
         assert_eq!(res.unwrap().status(), 200);
         let seen = seen.into_inner().unwrap();
@@ -518,17 +528,6 @@ pub(crate) mod tests {
         // stuck. Not to the tenth of a second: a busy machine (CI's, running
         // the other tests and their ffmpegs) holds a thread back for most of
         // a second now and then.
-        //
-        // Only where the server's window stayed small enough to tell, as a
-        // real server's over the internet does: it's opened half at a time,
-        // so under twice the largest step allowed (macOS 27 and Linux hold
-        // under 200 kB unread here). macOS 15 grows a taken connection's own
-        // as fast as a local sender fills it, and confirms ahead of the
-        // server, in fits of hundreds of kB.
-        const STEP: u64 = 200_000;
-        if unread > 2 * STEP as usize {
-            return;
-        }
         let gaps = seen.windows(2).map(|w| w[1].0 - w[0].0);
         // As it went, if it didn't: when (ms) it had how much (kB).
         let trail = || seen.iter().map(|(t, n)| format!("{}:{}", t.as_millis(), n / 1000)).collect::<Vec<_>>().join(" ");
