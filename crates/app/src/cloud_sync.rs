@@ -229,6 +229,7 @@ pub(crate) fn merge(base: &Details, ours: &Details, theirs: &Details) -> Details
     // version (a newer one comes down whole instead).
     out.edit_id = ours.edit_id.clone();
     out.original = ours.original.clone();
+    out.edit = ours.edit.clone();
     let mut names: Vec<String> = Vec::new();
     for n in base.collections.iter().chain(&ours.collections).chain(&theirs.collections) {
         if names.contains(n) {
@@ -309,6 +310,15 @@ mod tests {
         // Had it moved to the change before it was there, the merge would
         // take the change back.
         assert!(merge(&here, &here, &agreed).collections.is_empty());
+    }
+
+    #[test]
+    fn the_edit_is_this_versions() {
+        let base = details("Ace.mp4", &[], &[]);
+        let mut ours = base.clone();
+        ours.edit = Some(cloud::EditSpan { parts: vec![(2.0, 5.0), (8.0, 9.0)], recording: 12.0 });
+        // The cloud has an older app's details, without it: it goes up.
+        assert_eq!(merge(&base, &ours, &base).edit, ours.edit);
     }
 
     #[test]

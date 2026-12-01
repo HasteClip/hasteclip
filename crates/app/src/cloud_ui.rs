@@ -493,7 +493,15 @@ impl App {
         let lib = crate::store::library_of(&clip.path);
         let edit_id = clip.id.clone().filter(|id| crate::store::assets_dir(&lib, id).is_dir());
         let collections = self.collections.list().iter().filter(|c| self.collections.contains(&c.id, &clip.path)).map(|c| c.name.clone()).collect();
-        let original = edit_id.as_ref().and_then(|id| cloud::Original::of(&crate::store::assets_dir(&lib, id))).map(|(_, o)| o);
+        let original = edit_id.as_ref().and_then(|id| cloud::Original::of(&crate::store::assets_dir(&lib, id)));
+        // How the edit maps the recording's moments onto the clip (the
+        // recording's length read from its index: under a millisecond).
+        let edit = edit_id.as_ref().and_then(|id| {
+            let e = crate::store::load_edit_of(&lib, id)?;
+            let recording = original.as_ref().and_then(|(path, _)| media::probe(path).ok()).map_or(e.end, |i| i.duration);
+            Some(cloud::EditSpan { parts: e.kept(), recording })
+        });
+        let original = original.map(|(_, o)| o);
         Details {
             // As its link's page and the web call it ("Ace on Mirage").
             title: crate::links::page_title(clip),
@@ -504,6 +512,7 @@ impl App {
             moments: crate::moments::of(&clip.path),
             collections,
             original,
+            edit,
         }
     }
 

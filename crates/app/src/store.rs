@@ -145,6 +145,11 @@ pub(crate) fn valid_id(id: &str) -> bool {
     (8..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// The edit with id `id` in library `lib`, if it's there.
+pub fn load_edit_of(lib: &Path, id: &str) -> Option<Edit> {
+    serde_json::from_slice(&std::fs::read(edit_path(lib, id)).ok()?).ok()
+}
+
 pub fn load_edit(target: &EditTarget) -> Option<Edit> {
     let id = target.id.as_deref()?;
     serde_json::from_slice(&std::fs::read(edit_path(target.library(), id)).ok()?).ok()

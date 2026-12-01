@@ -342,6 +342,19 @@ pub(crate) struct Details {
     /// Its original recording (an edited clip's), as it went up.
     #[serde(default)]
     pub original: Option<Original>,
+    /// An edited clip's parts of the recording, and how long the recording
+    /// is: its moments are in the recording's time, and this is how the web
+    /// player places them on the clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<EditSpan>,
+}
+
+/// What an edit kept of its recording (in the recording's seconds), and the
+/// recording's length (kills are kept counted back from its end).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct EditSpan {
+    pub parts: Vec<(f64, f64)>,
+    pub recording: f64,
 }
 
 /// The place in the library a clip's details give it: its folder and file.
@@ -1370,6 +1383,7 @@ mod tests {
             moments: crate::moments::Moments { kills: Vec::new(), markers: vec![2.5] },
             collections: vec!["Best".into()],
             original: Original::of(&edit_dir).map(|(_, o)| o),
+            edit: None,
         };
         let progress = Progress::default();
         let before = storage().unwrap().used;
