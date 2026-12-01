@@ -70,6 +70,18 @@ impl<C: Capture> Outputs<C> {
             // Our muxers write MP4 and MOV; MKV isn't one of them.
             self.container_ext = if s.container_ext == "mov" { "mov".into() } else { "mp4".into() };
             std::fs::create_dir_all(&s.output_dir)?;
+            // Started for a stream alone: the capture's own encoder makes
+            // pictures nothing keeps until clipping or a recording joins,
+            // and streams are H.264. So it's H.264 too (at the bitrate that
+            // keeps the same detail), not an AV1 encode nobody uses, on the
+            // CPU where the graphics card has no AV1 encoder.
+            let h264;
+            let s = if mode == Mode::Stream && s.codec != crate::VideoCodec::H264 {
+                h264 = EncodeSettings { codec: crate::VideoCodec::H264, video_bitrate_kbps: s.codec.equivalent_kbps(s.video_bitrate_kbps, crate::VideoCodec::H264), ..s.clone() };
+                &h264
+            } else {
+                s
+            };
             self.session = Some(start(s, self.container_ext == "mov")?);
         }
         match self.begin(mode, s) {
@@ -345,5 +357,74 @@ pub(crate) mod tests {
         assert_eq!(field(&c, "height"), height.to_string(), "{c}");
         assert!(secs(&s) > 4.0, "the stream ran on: {}", secs(&s));
         assert!((2.5..4.5).contains(&secs(&r)), "the recording's 3 s: {}", secs(&r));
+    }
+}
+
+#[cfg(test)]
+mod stream_alone_tests {
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::{Arc, Mutex};
+
+    use super::{Capture, Outputs};
+    use crate::stream::{Destination, Quality, Status, StreamSettings};
+    use crate::writer::Command;
+    use crate::{EncodeSettings, Mode, VideoCodec};
+
+    /// A capture that's only its writer.
+    struct Fake(Sender<Command>);
+
+    impl Capture for Fake {
+        fn writer(&self) -> &Sender<Command> {
+            &self.0
+        }
+
+        fn stream_video(&mut self, _: Option<&StreamSettings>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn finish(self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Going live alone with AV1 set for clips: the capture's own encoder
+    /// is H.264, as streams are, at the bitrate that keeps the same detail.
+    /// Clipping first, it's AV1, as set.
+    #[test]
+    fn a_stream_alone_encodes_h264() {
+        let dir = std::env::temp_dir().join(format!("hc-stream-alone-{}", std::process::id()));
+        let place = Destination { name: "Here".into(), url: "rtmp://127.0.0.1/live".into(), secret: "key".into(), quality: Quality { short_side: Some(720), fps: 30, kbps: 3000 } };
+        let settings = EncodeSettings {
+            output_dir: dir.clone(),
+            container_ext: "mp4".into(),
+            fps: 60,
+            blend_samples: 1,
+            blend_shape: crate::BlendShape::Even,
+            video_bitrate_kbps: 9000,
+            size: crate::VideoSize { short_side: Some(1080), shape: None, exact: None },
+            codec: VideoCodec::Av1,
+            encoder: crate::EncoderMode::Auto,
+            replay_seconds: 10,
+            video: crate::VideoSource::Screen { id: String::new(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() },
+            away_screen: None,
+            webcam: None,
+            layers: crate::layers::main_only(),
+            screen: Arc::new(Mutex::new(crate::ScreenPlacement::whole(crate::Framing::Fit))),
+            sources: Vec::new(),
+            stream: Some(StreamSettings { destinations: vec![place], status: Status::new() }),
+        };
+        for (first, want) in [(Mode::Stream, (VideoCodec::H264, 14_400)), (Mode::ReplayBuffer, (VideoCodec::Av1, 9000))] {
+            let (tx, _rx) = mpsc::channel();
+            let mut outputs = Outputs::<Fake>::new();
+            let mut started = None;
+            outputs
+                .start(first, &settings, |s, _| {
+                    started = Some((s.codec, s.video_bitrate_kbps));
+                    Ok(Fake(tx.clone()))
+                })
+                .unwrap();
+            assert_eq!(started, Some(want), "started for {first:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -138,6 +138,16 @@ impl VideoCodec {
             VideoCodec::Av1 => "AV1",
         }
     }
+
+    /// The bitrate `to` needs for the detail `kbps` gives this codec:
+    /// Balanced is 0.12 bits a pixel a frame for H.264, 0.075 for AV1.
+    pub fn equivalent_kbps(self, kbps: u32, to: VideoCodec) -> u32 {
+        let bpp = |c: VideoCodec| match c {
+            VideoCodec::H264 => 0.12,
+            VideoCodec::Av1 => 0.075,
+        };
+        ((kbps as f64 * bpp(to) / bpp(self)).round() as u32).max(1)
+    }
 }
 
 /// Which kind of encoder to use.
@@ -168,20 +178,41 @@ impl Av1Support {
     }
 }
 
-/// Probe hardware and software AV1 encoding availability on this machine.
+/// Whether recordings and replay clips can be AV1 ([`EncodeSettings::codec`]):
+/// on Windows and Linux, with the graphics card's encoder or else SVT-AV1 on
+/// the CPU. Not yet on macOS: VideoToolbox has no AV1 encoder, and SVT-AV1
+/// isn't wired to its capture. (Exports can be AV1 wherever ffmpeg makes it.)
+pub const AV1_RECORDING: bool = cfg!(any(target_os = "windows", target_os = "linux"));
+
+static AV1_SUPPORT: std::sync::OnceLock<Av1Support> = std::sync::OnceLock::new();
+
+/// Probe hardware and software AV1 encoding availability on this machine:
+/// trial encodes the first time (a moment, so off the UI thread), then kept.
 pub fn av1_support() -> Av1Support {
-    #[cfg(target_os = "windows")]
-    {
-        win::av1_support()
+    *AV1_SUPPORT.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            win::av1_support()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::av1_support()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Av1Support::default()
+        }
+    })
+}
+
+/// [`av1_support`] once it's been found out, for a window, which never waits
+/// for the probe: `None` until then. Where AV1 isn't recorded at all
+/// ([`AV1_RECORDING`]), known at once.
+pub fn av1_support_now() -> Option<Av1Support> {
+    if !AV1_RECORDING {
+        return Some(Av1Support::default());
     }
-    #[cfg(target_os = "linux")]
-    {
-        linux::av1_support()
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    {
-        Av1Support::default()
-    }
+    AV1_SUPPORT.get().copied()
 }
 
 /// Whether in-process AV1 decoding is available on this platform/machine.
