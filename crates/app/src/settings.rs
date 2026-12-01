@@ -24,6 +24,49 @@ impl Encoder {
     }
 }
 
+impl From<Encoder> for capture::EncoderMode {
+    fn from(e: Encoder) -> Self {
+        match e {
+            Encoder::Auto => capture::EncoderMode::Auto,
+            // As before AV1: the graphics card's encoder, and the CPU's if
+            // none works (a card still busy, a driver missing), rather than
+            // no recording at all.
+            Encoder::Hardware => capture::EncoderMode::Auto,
+            Encoder::Software => capture::EncoderMode::Software,
+        }
+    }
+}
+
+/// Which video codec recordings and replay clips use. Live streaming always uses H.264.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VideoCodec {
+    /// Plays everywhere. The default.
+    #[default]
+    #[serde(alias = "h264")]
+    H264,
+    /// Smaller files at the same visual quality; newer hardware/players.
+    #[serde(alias = "av1")]
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Av1 => "AV1 (smaller, newer)",
+        }
+    }
+}
+
+impl From<VideoCodec> for capture::VideoCodec {
+    fn from(c: VideoCodec) -> Self {
+        match c {
+            VideoCodec::H264 => capture::VideoCodec::H264,
+            VideoCodec::Av1 => capture::VideoCodec::Av1,
+        }
+    }
+}
+
 /// A place to stream to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum StreamService {
@@ -1572,6 +1615,12 @@ pub struct RecordSettings {
     pub replay_seconds: u32,
     /// Start the replay buffer as soon as the app opens, so you never miss a moment.
     pub auto_start_buffer: bool,
+    /// A new install still has to start with the computer
+    /// ([`crate::autostart::new_install`]): set on the first launch with no
+    /// settings saved (see [`RecordSettings::load`]), kept while the copy
+    /// opened isn't the installed app. Off in settings from before, which
+    /// keep the start-up entry they had.
+    pub autostart_pending: bool,
     /// Record a game on the games and apps list the whole time it's open
     /// (see `sessions.rs`).
     pub record_sessions: bool,
@@ -1582,12 +1631,16 @@ pub struct RecordSettings {
     /// Going live: where to, and how.
     pub stream: StreamCfg,
     /// Saying "HasteClip that" saves a clip (while the replay buffer runs).
+    /// Off until turned on: listening is yours to choose. (Every settings
+    /// file has it, from the first version on, so a choice saved stays.)
     pub voice_clip: bool,
     /// Keep short snippets of the microphone around what the voice detector fires on or
     /// nearly fires on, to listen through and label (never sent anywhere by itself).
     pub voice_samples: bool,
 
     // --- Advanced (collapsible; sane defaults) ---
+    #[serde(alias = "video_codec")]
+    pub codec: VideoCodec,
     pub encoder: Encoder,
     pub container: Container,
     pub rate_control: RateControl,
@@ -1603,6 +1656,10 @@ pub struct RecordSettings {
     /// Closing the window keeps HasteClip running in the tray (where
     /// there is one) instead of quitting.
     pub close_to_tray: bool,
+    /// Started with the computer, it waits in the tray (where there is
+    /// one) instead of opening its window. Read at launch (see `main`):
+    /// the startup entry is the same either way (`autostart`).
+    pub start_in_tray: bool,
     /// The first close asked which (then it just does it).
     pub close_asked: bool,
     /// macOS: which time the permissions screen was last shown at launch
@@ -1696,14 +1753,16 @@ impl Default for RecordSettings {
 
             replay_seconds: 60,
             auto_start_buffer: true,
+            autostart_pending: false,
             record_sessions: false,
             auto_update: true,
             // On to begin with: friends see what you clip, and where to get
             // HasteClip. Settings saved before keep theirs (off).
             discord_presence: true,
             stream: StreamCfg::default(),
-            voice_clip: true,
+            voice_clip: false,
             voice_samples: false,
+            codec: VideoCodec::H264,
             encoder: Encoder::Auto,
             container: Container::Mp4,
             rate_control: RateControl::Cbr,
@@ -1715,6 +1774,7 @@ impl Default for RecordSettings {
             library_sort: LibrarySort::Newest,
             theme: Theme::System,
             close_to_tray: true,
+            start_in_tray: true,
             close_asked: false,
             setup_shown: 0,
             game_titles: GameTitles::default(),
@@ -1768,25 +1828,52 @@ pub struct CustomSound {
 /// pressed by accident, Start or stop clipping turns clipping off without a
 /// word (the clip you wanted isn't there), recording fills the disk, and
 /// any key taken is one a game or another app may want.
+///
+/// Save clip can have more than one shortcut, each saving its own length
+/// (the last 30 seconds, the last 2 minutes) from the same clipping: the
+/// first is `save_clip`, the rest `more_clips`. A length clipping doesn't
+/// keep saves all it keeps (Settings says so beside it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Shortcuts {
     pub save_clip: String,
+    /// How far back Save clip's shortcut reaches, in seconds; `None`, all
+    /// that clipping keeps (Clip length), as before there were lengths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_clip_secs: Option<u32>,
     pub toggle_buffer: String,
     pub toggle_record: String,
     pub screenshot: String,
+    /// More Save clip shortcuts, each with a length of its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more_clips: Vec<ClipShortcut>,
 }
 
 impl Default for Shortcuts {
     fn default() -> Self {
-        Self { save_clip: "alt+F10".into(), toggle_buffer: String::new(), toggle_record: String::new(), screenshot: String::new() }
+        Self { save_clip: "alt+F10".into(), save_clip_secs: None, toggle_buffer: String::new(), toggle_record: String::new(), screenshot: String::new(), more_clips: Vec::new() }
     }
 }
+
+/// Another Save clip shortcut: its keys (empty = off) and how far back it
+/// reaches (`None`: all that clipping keeps).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipShortcut {
+    pub keys: String,
+    pub secs: Option<u32>,
+}
+
+/// The most Save clip shortcuts there can be besides the first.
+pub const MAX_MORE_CLIPS: usize = 8;
 
 /// One of the actions a global shortcut can trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutAction {
     SaveClip,
+    /// One of the more Save clip shortcuts (`Shortcuts::more_clips`), by
+    /// its place there.
+    MoreClip(u8),
     ToggleBuffer,
     ToggleRecord,
     Screenshot,
@@ -1797,7 +1884,7 @@ impl ShortcutAction {
 
     pub fn label(self) -> &'static str {
         match self {
-            ShortcutAction::SaveClip => "Save clip",
+            ShortcutAction::SaveClip | ShortcutAction::MoreClip(_) => "Save clip",
             ShortcutAction::ToggleBuffer => "Start or stop clipping",
             ShortcutAction::ToggleRecord => "Start or stop recording",
             ShortcutAction::Screenshot => "Take a screenshot",
@@ -1814,6 +1901,7 @@ impl Shortcuts {
     pub fn get(&self, a: ShortcutAction) -> &str {
         match a {
             ShortcutAction::SaveClip => &self.save_clip,
+            ShortcutAction::MoreClip(i) => self.more_clips.get(usize::from(i)).map_or("", |c| c.keys.as_str()),
             ShortcutAction::ToggleBuffer => &self.toggle_buffer,
             ShortcutAction::ToggleRecord => &self.toggle_record,
             ShortcutAction::Screenshot => &self.screenshot,
@@ -1823,10 +1911,61 @@ impl Shortcuts {
     pub fn set(&mut self, a: ShortcutAction, value: String) {
         match a {
             ShortcutAction::SaveClip => self.save_clip = value,
+            ShortcutAction::MoreClip(i) => {
+                if let Some(c) = self.more_clips.get_mut(usize::from(i)) {
+                    c.keys = value;
+                }
+            }
             ShortcutAction::ToggleBuffer => self.toggle_buffer = value,
             ShortcutAction::ToggleRecord => self.toggle_record = value,
             ShortcutAction::Screenshot => self.screenshot = value,
         }
+    }
+
+    /// How far back a Save clip shortcut reaches, in seconds: `None` for all
+    /// that clipping keeps (and for the shortcuts that don't save a clip).
+    pub fn clip_secs(&self, a: ShortcutAction) -> Option<u32> {
+        match a {
+            ShortcutAction::SaveClip => self.save_clip_secs,
+            ShortcutAction::MoreClip(i) => self.more_clips.get(usize::from(i)).and_then(|c| c.secs),
+            _ => None,
+        }
+        .filter(|s| *s > 0)
+    }
+
+    pub fn set_clip_secs(&mut self, a: ShortcutAction, secs: Option<u32>) {
+        match a {
+            ShortcutAction::SaveClip => self.save_clip_secs = secs,
+            ShortcutAction::MoreClip(i) => {
+                if let Some(c) = self.more_clips.get_mut(usize::from(i)) {
+                    c.secs = secs;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every shortcut there is, in Settings' order: the Save clip ones
+    /// together, first.
+    pub fn actions(&self) -> Vec<ShortcutAction> {
+        let more = (0..self.more_clips.len().min(MAX_MORE_CLIPS)).map(|i| ShortcutAction::MoreClip(i as u8));
+        let mut all = vec![ShortcutAction::SaveClip];
+        all.extend(more);
+        all.extend(ShortcutAction::ALL.into_iter().filter(|a| *a != ShortcutAction::SaveClip));
+        all
+    }
+
+    /// The Save clip shortcut that saves all that clipping keeps, as the
+    /// Save clip button does, to show beside it: the first one with keys.
+    pub fn whole_clip(&self) -> Option<ShortcutAction> {
+        self.actions().into_iter().find(|a| a.saves_clip() && self.clip_secs(*a).is_none() && !self.get(*a).is_empty())
+    }
+}
+
+impl ShortcutAction {
+    /// Whether it saves a clip (one of the Save clip shortcuts).
+    pub fn saves_clip(self) -> bool {
+        matches!(self, ShortcutAction::SaveClip | ShortcutAction::MoreClip(_))
     }
 }
 
@@ -1977,10 +2116,24 @@ fn load_path() -> Option<PathBuf> {
     std::env::var_os("HASTECLIP_SETTINGS").map(PathBuf::from).or_else(settings_path)
 }
 
+/// HasteClip's first launch here: no settings saved where they would be,
+/// and no clips folder where clips go (`clips`: with no settings, the
+/// default one). Older versions saved settings only once one was changed,
+/// but made that folder as soon as clipping started, so one that kept every
+/// setting as it was isn't taken for a new install.
+fn new_install(settings: Option<&std::path::Path>, clips: &std::path::Path) -> bool {
+    settings.is_some_and(|p| !p.exists()) && !clips.exists()
+}
+
 impl RecordSettings {
     /// Last saved settings, or defaults on first run / unreadable file.
     pub fn load() -> Self {
-        Self::from_saved(load_path().and_then(|p| std::fs::read(p).ok()).as_deref())
+        let path = load_path();
+        let mut s = Self::from_saved(path.as_ref().and_then(|p| std::fs::read(p).ok()).as_deref());
+        if new_install(path.as_deref(), &s.output_dir) {
+            s.autostart_pending = true;
+        }
+        s
     }
 
     /// Settings from a saved file (defaults without one), brought up to date.
@@ -3153,6 +3306,50 @@ mod screen_capture_tests {
 }
 
 #[cfg(test)]
+mod new_install_tests {
+    use super::*;
+
+    /// A new install: nothing saved, and no clips folder. Settings saved
+    /// before, or a clips folder an older version made, aren't one.
+    #[test]
+    fn only_a_first_launch_is_a_new_install() {
+        let dir = std::env::temp_dir().join(format!("hc-new-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (settings, clips) = (dir.join("settings.json"), dir.join("hasteclip"));
+        assert!(new_install(Some(&settings), &clips));
+        assert!(!new_install(None, &clips), "nowhere to keep settings, so no telling");
+        std::fs::create_dir_all(&clips).unwrap();
+        assert!(!new_install(Some(&settings), &clips), "clipped here before");
+        std::fs::remove_dir_all(&clips).unwrap();
+        std::fs::write(&settings, "{}").unwrap();
+        assert!(!new_install(Some(&settings), &clips), "settings saved before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settings from before leave the start-up entry as it was, as does a
+    /// reset; a new install still waiting for the installed app keeps
+    /// waiting until it's opened.
+    #[test]
+    fn only_a_new_install_waits_to_start_with_the_computer() {
+        let s: RecordSettings = serde_json::from_str(r#"{"fps": 60}"#).unwrap();
+        assert!(!s.autostart_pending);
+        assert!(!RecordSettings::default().autostart_pending);
+        let waiting = RecordSettings { autostart_pending: true, ..Default::default() };
+        assert!(RecordSettings::from_saved(Some(waiting.to_json().as_bytes())).autostart_pending);
+    }
+
+    /// Saving by voice is off in a new install; settings that have it on
+    /// (every saved file says, from the first version on) keep it.
+    #[test]
+    fn voice_is_off_until_turned_on() {
+        assert!(!RecordSettings::default().voice_clip);
+        let on: RecordSettings = serde_json::from_str(r#"{"voice_clip": true}"#).unwrap();
+        assert!(RecordSettings::from_saved(Some(on.to_json().as_bytes())).voice_clip);
+    }
+}
+
+#[cfg(test)]
 mod shape_tests {
     use super::*;
 
@@ -3349,6 +3546,48 @@ mod shape_tests {
             let back = RecordSettings::from_json(json.to_string().as_bytes()).unwrap();
             assert_eq!((back.resolution, back.shape), (resolution, shape));
         }
+    }
+}
+
+#[cfg(test)]
+mod clip_shortcut_tests {
+    use super::*;
+
+    /// Settings from before lengths load as they were: one Save clip
+    /// shortcut, saving all that clipping keeps; and they're written back
+    /// the same, nothing added.
+    #[test]
+    fn older_shortcuts_load_unchanged() {
+        let s: RecordSettings = serde_json::from_str(r#"{"shortcuts":{"save_clip":"alt+F9","toggle_buffer":"","toggle_record":"","screenshot":""}}"#).unwrap();
+        assert_eq!(s.shortcuts.save_clip, "alt+F9");
+        assert_eq!(s.shortcuts.clip_secs(ShortcutAction::SaveClip), None);
+        assert!(s.shortcuts.more_clips.is_empty());
+        assert_eq!(s.shortcuts.actions(), ShortcutAction::ALL.to_vec());
+        let json: serde_json::Value = serde_json::from_str(&s.to_json()).unwrap();
+        let mut keys: Vec<&String> = json["shortcuts"].as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["save_clip", "screenshot", "toggle_buffer", "toggle_record"]);
+    }
+
+    /// More Save clip shortcuts, each with its length, round-trip; the
+    /// one shown beside the Save clip button is the first that saves all.
+    #[test]
+    fn more_clip_shortcuts_round_trip() {
+        let mut s = RecordSettings::default();
+        s.shortcuts.save_clip_secs = Some(30);
+        s.shortcuts.more_clips.push(ClipShortcut { keys: "alt+F11".into(), secs: Some(1800) });
+        s.shortcuts.more_clips.push(ClipShortcut { keys: "alt+F12".into(), secs: None });
+        let back: RecordSettings = serde_json::from_str(&s.to_json()).unwrap();
+        assert_eq!(back.shortcuts, s.shortcuts);
+        let a = back.shortcuts.actions();
+        assert_eq!(a[..3], [ShortcutAction::SaveClip, ShortcutAction::MoreClip(0), ShortcutAction::MoreClip(1)]);
+        assert_eq!(back.shortcuts.get(ShortcutAction::MoreClip(0)), "alt+F11");
+        assert_eq!(back.shortcuts.clip_secs(ShortcutAction::SaveClip), Some(30));
+        assert_eq!(back.shortcuts.clip_secs(ShortcutAction::MoreClip(0)), Some(1800));
+        assert_eq!(back.shortcuts.whole_clip(), Some(ShortcutAction::MoreClip(1)));
+        // One that's gone (removed while its press was on its way) is off.
+        assert_eq!(back.shortcuts.get(ShortcutAction::MoreClip(5)), "");
+        assert_eq!(back.shortcuts.clip_secs(ShortcutAction::MoreClip(5)), None);
     }
 }
 
@@ -3578,6 +3817,14 @@ mod tests {
         )
         .unwrap();
         assert!(s.webcam.unwrap().enabled);
+    }
+
+    /// Settings saved before there was a choice start in the tray, as
+    /// starting with the computer always did; a choice saved is kept.
+    #[test]
+    fn older_settings_start_in_the_tray() {
+        assert!(RecordSettings::from_saved(Some(br#"{"fps": 60}"#)).start_in_tray);
+        assert!(!RecordSettings::from_saved(Some(br#"{"fps": 60, "start_in_tray": false}"#)).start_in_tray);
     }
 
     /// The one webcam of older settings becomes the first of the list, in
@@ -4295,5 +4542,11 @@ mod scene_tests {
         let output = SourceKind::Output { device: "Speakers (Realtek(R) Audio)".into() };
         assert_eq!(serde_json::to_string(&output).unwrap(), r#"{"type":"output","device":"Speakers (Realtek(R) Audio)"}"#);
         assert_eq!(serde_json::from_str::<SourceKind>(&serde_json::to_string(&output).unwrap()).unwrap(), output);
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_to_h264() {
+        let s = RecordSettings::from_json(br#"{"fps":60,"video_bitrate_mbps":20}"#).expect("legacy json loads");
+        assert_eq!(s.codec, VideoCodec::H264);
     }
 }

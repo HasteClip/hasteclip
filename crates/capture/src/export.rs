@@ -25,6 +25,8 @@ pub struct Job<'a> {
     /// Frame blending: the rate looked at (a multiple of `out_fps`), and how
     /// the looks in a frame are weighed.
     pub blend: Option<(u32, BlendShape)>,
+    /// Video codec to encode the exported file with.
+    pub codec: crate::VideoCodec,
     pub kbps: u32,
     /// To fit a size: held to `kbps` over short spans (Linux and Windows: by
     /// x264).
@@ -175,7 +177,7 @@ mod tests {
     use super::*;
 
     fn job(parts: &[(f64, f64)], fps: f64, out_fps: u32, blend: Option<(u32, BlendShape)>) -> Job<'_> {
-        Job { source: Path::new(""), fps, parts, crop: None, size: (2, 2), out_fps, blend, kbps: 1, fit: false }
+        Job { source: Path::new(""), fps, parts, crop: None, size: (2, 2), out_fps, blend, codec: crate::VideoCodec::H264, kbps: 1, fit: false }
     }
 
     /// At fewer frames a second, the frames ffmpeg's exports show: read from

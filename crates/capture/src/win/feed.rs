@@ -239,8 +239,9 @@ fn run(target: Target, options: Options, shared: &Arc<Shared>, stop: &AtomicBool
     };
     let period = options.period_ns.max(1) as f64 / 1e9;
     let looks = options.looks.max(1);
-    // The capture is asked for pictures as often as the looks need them.
-    let looks_per_second = ((looks as f64 / period).round() as u32).max(1);
+    // The capture is asked for pictures as often as the looks need them, at
+    // OBS's own frame rate (59.94 too: see `d3d::CaptureRate::exact`).
+    let rate = d3d::CaptureRate::exact(1.0 / period, looks);
     // Room for the source's pictures; or for a window on any display, or
     // any display, as a recording has.
     let (width, height) = options.size.map(|(w, h)| (w.max(2), h.max(2))).unwrap_or_else(super::system::largest_display_box);
@@ -248,23 +249,23 @@ fn run(target: Target, options: Options, shared: &Arc<Shared>, stop: &AtomicBool
     let (capture, name) = match target {
         Target::HookedGame { window } => {
             let hwnd = HWND(window as *mut _);
-            (Capture::Hook(super::hook::HookCapture::join(&gpu, hwnd, &latest, looks_per_second, options.cursor)?), "the game")
+            (Capture::Hook(super::hook::HookCapture::join(&gpu, hwnd, &latest, rate, options.cursor)?), "the game")
         }
         Target::Window { window } => {
             let hwnd = HWND(window as *mut _);
             let item = d3d::window_item(hwnd)?;
-            (Capture::Wgc(d3d::Capture::start(&gpu, &item, &latest, d3d::Of::Window(hwnd), looks_per_second)?), "the window")
+            (Capture::Wgc(d3d::Capture::start(&gpu, &item, &latest, d3d::Of::Window(hwnd), rate)?), "the window")
         }
         Target::Display { monitor } => {
             let monitor = HMONITOR(monitor as *mut _);
             let item = d3d::monitor_item(monitor)?;
-            (Capture::Wgc(d3d::Capture::start(&gpu, &item, &latest, d3d::Of::Display(monitor), looks_per_second)?), "the display")
+            (Capture::Wgc(d3d::Capture::start(&gpu, &item, &latest, d3d::Of::Display(monitor), rate)?), "the display")
         }
     };
     latest.set_wants_queue(true);
-    // The pictures are only ever taken from the queue here: straight into
-    // it, a copy less each.
-    latest.set_straight_to_queue(true);
+    // The pictures are only ever taken from the queue here: only those that
+    // count for blending go up, each straight into it.
+    latest.set_queue_only(true);
     let bell = Arc::new(d3d::Bell::default());
     latest.set_bell(Some(bell.clone()));
     let blend = FrameBlend::new(&gpu, &latest, looks)?;
@@ -310,7 +311,7 @@ fn run(target: Target, options: Options, shared: &Arc<Shared>, stop: &AtomicBool
         p.look_until(host_now() - p.wait());
     };
     latest.set_bell(None);
-    latest.set_straight_to_queue(false);
+    latest.set_queue_only(false);
     latest.set_wants_queue(false);
     drop(capture);
     result

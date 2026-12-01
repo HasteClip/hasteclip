@@ -340,6 +340,8 @@ pub enum ToastAction {
     CopyLink(std::path::PathBuf),
     /// Undo the last change to the Sources page's sources (one removed).
     UndoSources,
+    /// Stop the import from other apps that's running.
+    CancelTransfer,
 }
 
 #[derive(Clone)]
@@ -471,7 +473,8 @@ impl App {
         };
         let btn = if state.clipping {
             Btn::new(Kind::Primary, if saving { "Saving…" } else { "Save clip" })
-                .keys(self.shortcut_keys(A::SaveClip))
+                // The keys that do the same: all that's kept.
+                .keys(self.settings.shortcuts.whole_clip().and_then(|a| self.shortcut_keys(a)))
                 .tip(format!("Save the last {}", crate::settings_ui::length_words(self.settings.replay_seconds)))
         } else if state.recording {
             Btn::new(Kind::Stop, "Stop recording").with_icon(egui_phosphor::fill::STOP).filled().keys(self.shortcut_keys(A::ToggleRecord)).tip("Stop and save the recording")
@@ -899,6 +902,7 @@ impl App {
                 ToastAction::Undelete(binned) => self.undelete(binned),
                 ToastAction::CopyLink(clip) => self.copy_link(&clip),
                 ToastAction::UndoSources => self.undo_arrangement(),
+                ToastAction::CancelTransfer => self.cancel_transfer(),
             }
         }
     }

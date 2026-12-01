@@ -780,7 +780,8 @@ impl App {
     fn empty_state(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal(ui);
         self.page_head(ui, "", |_, _| {});
-        let save = self.shortcut_keys(crate::settings::ShortcutAction::SaveClip);
+        // The keys that save all of it, as said below.
+        let save = self.settings.shortcuts.whole_clip().and_then(|a| self.shortcut_keys(a));
         let len = crate::settings_ui::length_words(self.settings.replay_seconds);
         let len = if len == "1 minute" { "minute".to_owned() } else { len };
         let avail = ui.available_rect_before_wrap();
@@ -1257,7 +1258,7 @@ impl App {
             }
         }
         ui_kit::menu_sep(ui);
-        if Item::new("Import clips…").icon(icon::DOWNLOAD_SIMPLE).tip("Clips exported from HasteClip on another computer (.hasteclip files). Or drop the files on the window").show(ui).clicked() {
+        if Item::new("Import clips…").icon(icon::DOWNLOAD_SIMPLE).tip("From another clipping app (NVIDIA, Medal, OBS, Steam…), a folder, or a .hasteclip file").show(ui).clicked() {
             action = Some(Action::Import);
         }
         if Item::new(format!("Show clips folder in {}", crate::file_manager())).icon(icon::FOLDER_OPEN).show(ui).clicked()
@@ -1434,7 +1435,7 @@ impl App {
                 self.delete_clips(&paths);
             }
             Action::Export(paths) => self.export_clips(&paths),
-            Action::Import => self.import_clips_dialog(),
+            Action::Import => self.open_import(),
             Action::FreeUp(paths) => self.ask_free_up(&paths),
         }
     }
@@ -1711,7 +1712,7 @@ fn move_items(ui: &mut egui::Ui, folders: &[String], current: Option<&str>, offe
     }
     if offer_other {
         ui_kit::menu_sep(ui);
-        if Item::new("Other").check(current.is_none() && !folders.is_empty() && false).tip("Out of any game's folder").show(ui).clicked() {
+        if Item::new("Other").check(false).tip("Out of any game's folder").show(ui).clicked() {
             picked = Some(None);
         }
     }

@@ -14,6 +14,7 @@ mod aac;
 pub mod audio;
 #[cfg(target_os = "macos")]
 mod avwriter;
+pub mod av1;
 pub mod colours;
 pub mod h264;
 pub mod mixer;
@@ -104,7 +105,7 @@ impl Recorder for Unsupported {
     fn start(&mut self, _: Mode, _: &EncodeSettings) -> anyhow::Result<()> {
         anyhow::bail!("recording isn't available on this platform yet")
     }
-    fn save_clip(&mut self, _: &Path) -> anyhow::Result<PendingClip> {
+    fn save_clip_of(&mut self, _: &Path, _: Option<u32>) -> anyhow::Result<PendingClip> {
         anyhow::bail!("recording isn't available on this platform yet")
     }
     fn stop(&mut self, _: Mode, _: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
@@ -115,10 +116,124 @@ impl Recorder for Unsupported {
     }
 }
 
-/// The largest side the H.264 hardware encoders take: VideoToolbox refuses
-/// anything wider or taller than 4096 (error -12903; measured with
-/// `examples/vt_limits`), as do NVENC, AMF, Quick Sync and VA-API for H.264.
+/// The graphics card's encoder for H.264 refuses anything wider or taller
+/// than 4096 (error -12903; measured with `examples/vt_limits`), as do NVENC,
+/// AMF, Quick Sync and VA-API for H.264.
 pub const MAX_SIDE: u32 = 4096;
+
+/// The video codec used for capture and replay clips. Live streaming (`Mode::Stream`)
+/// always encodes H.264 independently because RTMP/FLV does not support AV1 across
+/// mainstream targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Av1 => "AV1",
+        }
+    }
+
+    /// The bitrate `to` needs for the detail `kbps` gives this codec:
+    /// Balanced is 0.12 bits a pixel a frame for H.264, 0.075 for AV1.
+    pub fn equivalent_kbps(self, kbps: u32, to: VideoCodec) -> u32 {
+        let bpp = |c: VideoCodec| match c {
+            VideoCodec::H264 => 0.12,
+            VideoCodec::Av1 => 0.075,
+        };
+        ((kbps as f64 * bpp(to) / bpp(self)).round() as u32).max(1)
+    }
+}
+
+/// Which kind of encoder to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncoderMode {
+    /// Try hardware first; fall back to software if hardware fails or isn't present.
+    #[default]
+    Auto,
+    /// Require hardware; fail cleanly instead of silently dropping to software.
+    HardwareOnly,
+    /// Force software encoder.
+    Software,
+}
+
+/// Hardware and software AV1 encoding availability on this machine, probed without
+/// opening a full capture session (cached on first call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Av1Support {
+    /// A hardware AV1 encoder exists (MFT on Windows; NVENC/VA-API on Linux).
+    pub hardware: bool,
+    /// A software AV1 encoder exists (`ffmpeg` with `libsvtav1`).
+    pub software: bool,
+}
+
+impl Av1Support {
+    pub fn any(self) -> bool {
+        self.hardware || self.software
+    }
+}
+
+/// Whether recordings and replay clips can be AV1 ([`EncodeSettings::codec`]):
+/// on Windows and Linux, with the graphics card's encoder or else SVT-AV1 on
+/// the CPU. Not yet on macOS: VideoToolbox has no AV1 encoder, and SVT-AV1
+/// isn't wired to its capture. (Exports can be AV1 wherever ffmpeg makes it.)
+pub const AV1_RECORDING: bool = cfg!(any(target_os = "windows", target_os = "linux"));
+
+static AV1_SUPPORT: std::sync::OnceLock<Av1Support> = std::sync::OnceLock::new();
+
+/// Probe hardware and software AV1 encoding availability on this machine:
+/// trial encodes the first time (a moment, so off the UI thread), then kept.
+pub fn av1_support() -> Av1Support {
+    *AV1_SUPPORT.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            win::av1_support()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::av1_support()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Av1Support::default()
+        }
+    })
+}
+
+/// [`av1_support`] once it's been found out, for a window, which never waits
+/// for the probe: `None` until then. Where AV1 isn't recorded at all
+/// ([`AV1_RECORDING`]), known at once.
+pub fn av1_support_now() -> Option<Av1Support> {
+    if !AV1_RECORDING {
+        return Some(Av1Support::default());
+    }
+    AV1_SUPPORT.get().copied()
+}
+
+/// Whether in-process AV1 decoding is available on this platform/machine.
+pub fn av1_decode_available() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win::av1_decode_available()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::av1_decode_available()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac::av1_decode_available()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
 
 /// The recording's size for a source `w`×`h`: its short side downscaled to
 /// `short_side` if that's smaller (1080 makes a 16:9 picture 1920×1080 and
@@ -1575,9 +1690,10 @@ pub struct EncodeSettings {
     pub video_bitrate_kbps: u32,
     /// The size to record at.
     pub size: VideoSize,
-    /// Use a hardware encoder (VideoToolbox, or the GPU's Media Foundation
-    /// encoder on Windows) vs. software.
-    pub use_hardware: bool,
+    /// Video codec to encode recordings and replay clips with.
+    pub codec: VideoCodec,
+    /// Whether to use hardware, require hardware, or force software encoding.
+    pub encoder: EncoderMode,
     pub replay_seconds: u32,
     /// What the video shows.
     pub video: VideoSource,
@@ -1650,7 +1766,14 @@ pub trait Recorder {
     /// game's folder in the library, say). Its moment is taken right away; the
     /// returned [`PendingClip`] finishes writing it, which can take a while — so
     /// another can be saved meanwhile.
-    fn save_clip(&mut self, dir: &Path) -> anyhow::Result<PendingClip>;
+    fn save_clip(&mut self, dir: &Path) -> anyhow::Result<PendingClip> {
+        self.save_clip_of(dir, None)
+    }
+
+    /// As [`Self::save_clip`], of the last `seconds` (a Save clip shortcut
+    /// with a length of its own): all that's kept when that's less, or for
+    /// `None`. Cut at the keyframe nearest that far back, as a whole clip is.
+    fn save_clip_of(&mut self, dir: &Path, seconds: Option<u32>) -> anyhow::Result<PendingClip>;
 
     /// Stop `mode`; the capture stops with the last one. Stopping `Record`
     /// returns the finished file, moved into `dir` if given (it's written in

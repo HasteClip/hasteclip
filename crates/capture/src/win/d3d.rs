@@ -25,6 +25,99 @@ use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDe
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{IInspectable, Interface};
 
+/// The recording's frame rate and looks per frame, used to set each capture
+/// backend's rate limits: without blending (`looks == 1`), captures keep 4x
+/// the frame rate; with blending, the multiplier scales more gently so high
+/// blend rates don't force thousands of copies a second inside the game or
+/// compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaptureRate {
+    /// Frames a second, in thousandths: the OBS plugin's frames come at
+    /// OBS's rate, which needn't be whole (59.94 is 59940).
+    milli_fps: u32,
+    looks: u32,
+}
+
+impl CaptureRate {
+    pub(crate) fn new(fps: u32, looks: u32) -> Self {
+        Self::exact(fps as f64, looks)
+    }
+
+    /// `fps` frames a second, whole or not (to a thousandth): the hook's
+    /// copies and looks then keep in step with the frames' own looks, where
+    /// a rate rounded to 60 for OBS's 59.94 would slip past them by a look
+    /// every few seconds.
+    pub(crate) fn exact(fps: f64, looks: u32) -> Self {
+        Self { milli_fps: (fps * 1000.0).round().clamp(1000.0, u32::MAX as f64) as u32, looks: looks.max(1) }
+    }
+
+    fn fps(self) -> f64 {
+        self.milli_fps as f64 / 1000.0
+    }
+
+    /// Looks a second, to the nearest whole one.
+    pub(crate) fn looks_per_second(self) -> u32 {
+        self.lps().round() as u32
+    }
+
+    /// Looks a second, as many as there are.
+    fn lps(self) -> f64 {
+        self.fps() * self.looks as f64
+    }
+
+    pub(crate) fn pack(self) -> u64 {
+        (u64::from(self.milli_fps) << 32) | u64::from(self.looks)
+    }
+
+    pub(crate) fn unpack(v: u64) -> Self {
+        Self::exact(((v >> 32) as u32) as f64 / 1000.0, v as u32)
+    }
+
+    /// Windows' capture: four times the looks a second, blending or not.
+    /// It delivers well under its limit when that's near the look rate
+    /// (measured: at twice a 60 fps recording's rate it gave 44 frames a
+    /// second), and never more than the display's refresh rate anyway.
+    pub(crate) fn wgc_updates_per_second(self) -> f64 {
+        4.0 * self.lps()
+    }
+
+    /// With blending, the hook copies a whole number of times per look (two,
+    /// or one past 600 looks a second): the copies then fall the same way
+    /// against every look, and each look's picture is as far from the last
+    /// one's as the looks are. A share like 1.7 beats against the looks
+    /// (gaps of one copy and of two), and the motion in a frame comes out
+    /// uneven.
+    fn copies_per_look(self) -> f64 {
+        (1200.0 / self.lps()).floor().clamp(1.0, 2.0)
+    }
+
+    pub(crate) fn hook_copies_per_second(self) -> f64 {
+        if self.looks <= 1 {
+            4.0 * self.fps()
+        } else {
+            self.copies_per_look() * self.lps()
+        }
+    }
+
+    /// Looks at the hook's copy: without blending, four per frame as before;
+    /// with blending, once more per look than the copies (three for two),
+    /// so the looks never fall in step with the copies.
+    pub(crate) fn hook_reads_per_second(self) -> f64 {
+        let lps = self.lps();
+        if self.looks <= 1 {
+            (4.0 * lps).min(2400.0).max(2.0 * lps)
+        } else {
+            ((self.copies_per_look() + 1.0) * lps).min(2400.0)
+        }
+    }
+
+    pub(crate) fn dupl_asks_per_second(self) -> f64 {
+        let lps = self.lps();
+        let cap = if self.looks <= 1 { 2400.0 } else { 1200.0 };
+        (4.0 * self.fps()).max(2.5 * lps).min(cap).max(lps)
+    }
+}
+
 /// A COM object moved to another thread. D3D11 objects are free-threaded
 /// (the device is multithread-protected); WinRT capture objects are agile.
 pub(crate) struct Shared<T>(pub T);
@@ -274,12 +367,17 @@ pub(crate) struct Latest {
     /// `wants_queue`: between two of its looks the capture can bring several.
     queue: Mutex<std::collections::VecDeque<Queued>>,
     wants_queue: AtomicBool,
-    /// The queue's consumer reads nothing else (see
-    /// [`Latest::set_straight_to_queue`]).
-    straight: AtomicBool,
+    /// Nothing but the queue is read (see [`Latest::set_queue_only`]).
+    queue_only: AtomicBool,
     /// The textures the queue's pictures are copied into, taken in turn
     /// (made the first time they're needed), and which is next.
-    pool: Mutex<(Vec<QueueSlot>, usize)>,
+    pool: Mutex<(Vec<PoolSlot>, usize)>,
+    /// The most recent texture pushed via `push_queued`, so `sync_texture()`
+    /// can update `self.texture` on demand (screenshots, away screen, cursor).
+    newest_queued: Mutex<Option<(ID3D11Texture2D, (u32, u32))>>,
+    /// True when `newest_queued` is newer than `self.texture` because the UI
+    /// preview wasn't requesting frames.
+    texture_stale: AtomicBool,
     /// Rung with each new picture, for a consumer that waits on several
     /// captures at once (the frame pacer, see [`Bell`]).
     bell: Mutex<Option<Arc<Bell>>>,
@@ -291,27 +389,22 @@ pub(crate) struct Latest {
 
 pub(crate) use crate::shutter::Bell;
 
+/// One reusable typeless BGRA texture from `Latest`'s pool, with render target
+/// and hardware-decoded sRGB views.
+#[derive(Clone)]
+pub(crate) struct PoolSlot {
+    pub texture: ID3D11Texture2D,
+    pub target: ID3D11RenderTargetView,
+    pub srgb_view: ID3D11ShaderResourceView,
+}
+
 /// A picture that came up, kept for the frame blending: its own texture.
 pub(crate) struct Queued {
     pub texture: ID3D11Texture2D,
-    pub view: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+    pub srgb_view: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
     pub size: (u32, u32),
     /// When it came up, host seconds.
     pub at: f64,
-}
-
-/// A frame of Windows' capture as it went up: its size, and the queue's
-/// texture it went straight into, if it did (see
-/// [`Latest::set_straight_to_queue`]).
-type WentUp = ((u32, u32), Option<QueueSlot>);
-
-/// One of the queue's textures, for a picture to go into: copied or drawn
-/// into (through `target`), then handed over by [`Latest::queued`].
-#[derive(Clone)]
-pub(crate) struct QueueSlot {
-    pub texture: ID3D11Texture2D,
-    pub target: ID3D11RenderTargetView,
-    view: ID3D11ShaderResourceView,
 }
 
 /// Pictures waiting beyond this are dropped, oldest first (the consumer is
@@ -340,8 +433,10 @@ impl Latest {
             others: std::sync::atomic::AtomicU64::new(0),
             queue: Mutex::new(std::collections::VecDeque::new()),
             wants_queue: AtomicBool::new(false),
-            straight: AtomicBool::new(false),
+            queue_only: AtomicBool::new(false),
             pool: Mutex::new((Vec::new(), 0)),
+            newest_queued: Mutex::new(None),
+            texture_stale: AtomicBool::new(false),
             bell: Mutex::new(None),
             source: std::sync::atomic::AtomicU64::new(0),
             gpu: gpu.clone(),
@@ -393,58 +488,129 @@ impl Latest {
         self.wants_queue.load(Ordering::Acquire)
     }
 
-    /// The queue's consumer reads nothing else of this (the OBS plugin's
-    /// feed): a capture that can puts each new picture straight into one of
-    /// the queue's textures ([`Self::queue_slot`], [`Self::queued`]) instead
-    /// of into `texture` to be copied from there, a copy less per picture.
-    /// `texture` isn't kept up to date then, so nothing else may read it
-    /// (HasteClip's preview, screenshots and away screen do).
-    pub(crate) fn set_straight_to_queue(&self, on: bool) {
-        self.straight.store(on, Ordering::Release);
+    /// Nothing reads this but the queue's consumer (the OBS plugin's feed):
+    /// no preview, screenshot or away screen. A capture then puts up only
+    /// the pictures that count for frame blending (not the same picture again
+    /// with the cursor moved, while new ones are coming), each straight into
+    /// the queue, and nothing into `texture` (see [`Self::push_queued`]).
+    pub(crate) fn set_queue_only(&self, on: bool) {
+        self.queue_only.store(on, Ordering::Release);
     }
 
-    /// Whether new pictures go straight into the queue (see above).
-    pub(crate) fn straight_to_queue(&self) -> bool {
-        self.straight.load(Ordering::Acquire) && self.wants_queue()
+    /// Whether nothing but the queue is read (see above).
+    pub(crate) fn queue_only(&self) -> bool {
+        self.queue_only.load(Ordering::Acquire) && self.wants_queue()
     }
 
-    /// The queue's next texture, for a picture to go into.
-    pub(crate) fn queue_slot(&self) -> Result<QueueSlot> {
+    /// Take the next reusable BGRA_TYPELESS texture slot from the queue pool
+    /// (lazily allocating `POOL` textures the first time).
+    pub(crate) fn take_pool_slot(&self) -> Result<PoolSlot> {
         let mut pool = self.pool.lock().unwrap();
         if pool.0.is_empty() {
+            // All of them or none: a pool left part-made would be indexed
+            // past its end on the next call.
             let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+            let mut made = Vec::with_capacity(POOL);
             for _ in 0..POOL {
-                let texture = self.gpu.texture(self.width, self.height, DXGI_FORMAT_B8G8R8A8_UNORM, bind, D3D11_USAGE_DEFAULT, 0)?;
-                let view = super::quad::shader_view(&self.gpu, &texture)?;
+                let texture = self.gpu.texture(
+                    self.width,
+                    self.height,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_TYPELESS,
+                    bind,
+                    D3D11_USAGE_DEFAULT,
+                    0,
+                )?;
                 let target = super::quad::target_view(&self.gpu, &texture)?;
-                pool.0.push(QueueSlot { texture, target, view });
+                let srgb_view = super::quad::shader_view_srgb(&self.gpu, &texture)?;
+                made.push(PoolSlot { texture, target, srgb_view });
             }
+            pool.0 = made;
         }
         let i = pool.1;
         pool.1 = (i + 1) % POOL;
         Ok(pool.0[i].clone())
     }
 
+    /// Hand a picture already written into a [`PoolSlot`] directly to frame
+    /// blending without copying through `self.texture`. Copies to `self.texture`
+    /// only when the UI preview is actively requesting frames; otherwise marks
+    /// `self.texture` stale for [`Self::sync_texture`].
+    pub(crate) fn push_queued(&self, slot: PoolSlot, size: (u32, u32), at: f64) {
+        let size = (size.0.min(self.width), size.1.min(self.height));
+        *self.content.lock().unwrap() = size;
+        self.waiting.store(false, Ordering::Release);
+        self.has_frame.store(true, Ordering::Release);
+        {
+            // Under the lock `sync_texture` and `begin_write` take, so the
+            // slot and whether `texture` lags it always go together.
+            let mut newest = self.newest_queued.lock().unwrap();
+            *newest = Some((slot.texture.clone(), size));
+            if crate::preview::wants_frame() {
+                let region = D3D11_BOX { left: 0, top: 0, front: 0, right: size.0, bottom: size.1, back: 1 };
+                unsafe { self.gpu.context.CopySubresourceRegion(&self.texture, 0, 0, 0, 0, &slot.texture, 0, Some(&region)) };
+                self.texture_stale.store(false, Ordering::Release);
+            } else {
+                self.texture_stale.store(true, Ordering::Release);
+            }
+        }
+        if self.wants_queue() {
+            let mut q = self.queue.lock().unwrap();
+            q.push_back(Queued { texture: slot.texture, srgb_view: slot.srgb_view, size, at });
+            while q.len() > QUEUE_MAX {
+                q.pop_front();
+                crate::count_missed_of(self.source.load(Ordering::Relaxed), 1);
+            }
+        }
+        self.note_frame_at(at);
+    }
+
+    /// Bring `self.texture` up to date with the newest queued picture, if a
+    /// direct-to-pool push skipped copying into it.
+    pub(crate) fn sync_texture(&self) {
+        if !self.texture_stale.load(Ordering::Acquire) {
+            return;
+        }
+        // The lock first, held across the copy: a capture writing `texture`
+        // itself waits in `begin_write` till this copy is on its way, so its
+        // newer picture lands after it, not under it.
+        let newest = self.newest_queued.lock().unwrap();
+        if !self.texture_stale.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if let Some((tex, size)) = newest.as_ref()
+            && size.0 > 0
+            && size.1 > 0
+        {
+            let region = D3D11_BOX { left: 0, top: 0, front: 0, right: size.0.min(self.width), bottom: size.1.min(self.height), back: 1 };
+            unsafe { self.gpu.context.CopySubresourceRegion(&self.texture, 0, 0, 0, 0, tex, 0, Some(&region)) };
+        }
+    }
+
+    /// A picture is about to be written into `texture` itself (not through
+    /// the pool): what the pool's newest holds is older from now on, so a
+    /// reader's [`Self::sync_texture`] must not copy it over the new one.
+    pub(crate) fn begin_write(&self) {
+        let mut newest = self.newest_queued.lock().unwrap();
+        *newest = None;
+        self.texture_stale.store(false, Ordering::Release);
+    }
+
     /// Copy the picture now in `texture` into the queue.
     fn queue_picture(&self, size: (u32, u32), at: f64) -> Result<()> {
-        let slot = self.queue_slot()?;
+        let slot = self.take_pool_slot()?;
         // Only the picture: the texture has room for a window on the
         // biggest display (2560×1920 beside a portrait screen, for a
         // 2560×1440 one), and nothing reads past the picture's size.
         let region = D3D11_BOX { left: 0, top: 0, front: 0, right: size.0, bottom: size.1, back: 1 };
         unsafe { self.gpu.context.CopySubresourceRegion(&slot.texture, 0, 0, 0, 0, &self.texture, 0, Some(&region)) };
-        self.push_queued(slot, size, at);
-        Ok(())
-    }
-
-    fn push_queued(&self, slot: QueueSlot, size: (u32, u32), at: f64) {
         let mut queue = self.queue.lock().unwrap();
-        queue.push_back(Queued { texture: slot.texture, view: slot.view, size, at });
+        queue.push_back(Queued { texture: slot.texture, srgb_view: slot.srgb_view, size, at });
         while queue.len() > QUEUE_MAX {
             // Frame blending fell behind: that picture missed its frame.
             queue.pop_front();
             crate::count_missed_of(self.source.load(Ordering::Relaxed), 1);
         }
+        Ok(())
     }
 
     pub(crate) fn queue_len(&self) -> usize {
@@ -485,6 +651,7 @@ impl Latest {
         }
         // Covering a real picture: keep it, to bring back (`restore`).
         if self.has_frame.load(Ordering::Acquire) && !self.waiting.load(Ordering::Acquire) {
+            self.sync_texture();
             let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
             let mut saved = self.saved.lock().unwrap();
             if saved.is_none() {
@@ -496,6 +663,7 @@ impl Latest {
             }
         }
         let region = D3D11_BOX { left: 0, top: 0, front: 0, right: image.width, bottom: image.height, back: 1 };
+        self.begin_write();
         unsafe {
             self.gpu.context.UpdateSubresource(&self.texture, 0, Some(&region), image.bgra.as_ptr().cast(), image.width * 4, 0);
         }
@@ -511,6 +679,7 @@ impl Latest {
     pub(crate) fn restore(&self) -> bool {
         let saved = self.saved.lock().unwrap();
         let Some((copy, size)) = saved.as_ref().filter(|(_, s)| s.0 > 0) else { return false };
+        self.begin_write();
         unsafe { self.gpu.context.CopyResource(&self.texture, copy) };
         *self.content.lock().unwrap() = *size;
         self.waiting.store(false, Ordering::Release);
@@ -535,6 +704,7 @@ impl Latest {
     pub(crate) fn upload_bgra(&self, data: *const u8, pitch: u32, width: u32, height: u32) {
         let (w, h) = (width.min(self.width), height.min(self.height));
         let region = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+        self.begin_write();
         unsafe { self.gpu.context.UpdateSubresource(&self.texture, 0, Some(&region), data.cast(), pitch, 0) };
         *self.content.lock().unwrap() = (w, h);
         self.waiting.store(false, Ordering::Release);
@@ -555,32 +725,18 @@ impl Latest {
     /// A picture that's up now, `queue`d for a consumer that wants every one
     /// (or not: the same game picture with the cursor moved).
     pub(crate) fn mark(&self, size: (u32, u32), at: f64, queue: bool) {
-        let size = self.up(size);
-        if queue
-            && self.wants_queue()
-            && let Err(e) = self.queue_picture(size, at)
-        {
-            eprintln!("frame blending: {e:#}");
-        }
-        self.note_frame_at(at);
-    }
-
-    /// A new picture is in `slot`, `size` of it from its top-left corner, up
-    /// since `at`: queued as [`Self::mark`] queues one, but not through
-    /// `texture` (see [`Self::set_straight_to_queue`]).
-    pub(crate) fn queued(&self, slot: QueueSlot, size: (u32, u32), at: f64) {
-        let size = self.up(size);
-        self.push_queued(slot, size, at);
-        self.note_frame_at(at);
-    }
-
-    /// A picture `size` big is up: its size, within the texture's.
-    fn up(&self, size: (u32, u32)) -> (u32, u32) {
         let size = (size.0.min(self.width), size.1.min(self.height));
+        *self.newest_queued.lock().unwrap() = None;
+        self.texture_stale.store(false, Ordering::Release);
         *self.content.lock().unwrap() = size;
         self.waiting.store(false, Ordering::Release);
         self.has_frame.store(true, Ordering::Release);
-        size
+        if queue && self.wants_queue() {
+            if let Err(e) = self.queue_picture(size, at) {
+                eprintln!("frame blending: {e:#}");
+            }
+        }
+        self.note_frame_at(at);
     }
 
     /// Nothing to show (a display that isn't there): it's left out of the
@@ -591,6 +747,7 @@ impl Latest {
 
     /// Show black, as a full-size frame.
     pub(crate) fn clear(&self) -> Result<()> {
+        self.begin_write();
         unsafe {
             let mut view = None;
             self.gpu.device.CreateRenderTargetView(&self.texture, None, Some(&mut view))?;
@@ -608,6 +765,7 @@ impl Latest {
     /// size): copied aside on the GPU at once, read back by the returned
     /// [`crate::PendingShot`].
     pub(crate) fn snapshot(&self) -> Result<crate::PendingShot> {
+        self.sync_texture();
         let (w, h) = self.content();
         if w == 0 || h == 0 {
             bail!("nothing has been captured yet");
@@ -700,6 +858,9 @@ struct Overlay {
     target: ID3D11RenderTargetView,
     /// The last frame, without the cursor, `size` of it from its top-left corner.
     clean: ID3D11Texture2D,
+    /// True when the direct-to-pool path skipped copying into `clean` because
+    /// no cursor was showing; refreshed from `latest` before drawing a cursor.
+    clean_stale: bool,
     size: (u32, u32),
     layer: super::cursor::CursorLayer,
     of: Of,
@@ -725,6 +886,7 @@ impl Overlay {
             quad: super::quad::Quad::new(gpu)?,
             target: super::quad::target_view(gpu, &latest.texture)?,
             clean: gpu.texture(latest.width, latest.height, DXGI_FORMAT_B8G8R8A8_UNORM, bind, D3D11_USAGE_DEFAULT, 0)?,
+            clean_stale: false,
             size: (0, 0),
             layer: super::cursor::CursorLayer::new(),
             of,
@@ -745,36 +907,52 @@ impl Overlay {
         matches!(self.of, Of::Window(window) if super::system::window_hidden(window))
     }
 
-    /// `clean` up into `latest`, with the cursor drawn on it.
-    fn put_up(&mut self, gpu: &Gpu, latest: &Latest) {
-        let target = self.target.clone();
-        self.put_up_into(gpu, latest, &latest.texture, &target);
-    }
-
-    /// `clean` up into `texture`, one as big as `latest`'s (drawn into
-    /// through `target`), with the cursor drawn on it: a queue's texture,
-    /// for pictures that go straight into the queue.
-    fn put_up_into(&mut self, gpu: &Gpu, latest: &Latest, texture: &ID3D11Texture2D, target: &ID3D11RenderTargetView) {
+    /// `clean` up into `target_tex`/`target_rtv`, with the cursor drawn on it.
+    fn put_up_into(&mut self, gpu: &Gpu, latest: &Latest, target_tex: &ID3D11Texture2D, target_rtv: &ID3D11RenderTargetView, flush: bool) {
         let (w, h) = self.size;
         if w == 0 || h == 0 {
             return;
         }
         let _held = gpu.exclusive();
         let region = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-        unsafe { gpu.context.CopySubresourceRegion(texture, 0, 0, 0, 0, &self.clean, 0, Some(&region)) };
+        unsafe { gpu.context.CopySubresourceRegion(target_tex, 0, 0, 0, 0, &self.clean, 0, Some(&region)) };
         physical(|| {
             self.drawn = super::cursor::showing(self.pid);
             match self.of {
-                Of::Window(window) => self.layer.draw(gpu, &self.quad, latest, target, window, self.pid.unwrap_or(0), self.size),
+                Of::Window(window) => self.layer.draw(gpu, &self.quad, latest, target_rtv, window, self.pid.unwrap_or(0), self.size),
                 Of::Display(monitor) => {
                     if let Some((origin, display)) = monitor_rect(monitor) {
-                        self.layer.draw_on_screen(gpu, &self.quad, latest, target, origin, display, self.size);
+                        self.layer.draw_on_screen(gpu, &self.quad, latest, target_rtv, origin, display, self.size);
                     }
                 }
                 Of::Page(_) => {}
             }
         });
-        unsafe { gpu.context.Flush() };
+        if flush {
+            unsafe { gpu.context.Flush() };
+        }
+    }
+
+    /// Refresh `clean` from `latest` if the direct-to-pool path skipped it.
+    fn sync_clean(&mut self, gpu: &Gpu, latest: &Latest) {
+        if !self.clean_stale {
+            return;
+        }
+        latest.sync_texture();
+        let (w, h) = self.size;
+        if w > 0 && h > 0 {
+            let region = D3D11_BOX { left: 0, top: 0, front: 0, right: w.min(latest.width), bottom: h.min(latest.height), back: 1 };
+            unsafe { gpu.context.CopySubresourceRegion(&self.clean, 0, 0, 0, 0, &latest.texture, 0, Some(&region)) };
+        }
+        self.clean_stale = false;
+    }
+
+    /// `clean` up into `latest`, with the cursor drawn on it.
+    fn put_up(&mut self, gpu: &Gpu, latest: &Latest) {
+        self.sync_clean(gpu, latest);
+        latest.begin_write();
+        let target = self.target.clone();
+        self.put_up_into(gpu, latest, &latest.texture, &target, true);
     }
 }
 
@@ -821,10 +999,10 @@ pub(crate) fn window_item(window: HWND) -> Result<GraphicsCaptureItem> {
 }
 
 impl Capture {
-    /// Capture `item`, which is `of`, into `latest`, at most `fps` × 4 times
-    /// a second. For a window, only its client area is kept (no title bar or
-    /// borders).
-    pub(crate) fn start(gpu: &Gpu, item: &GraphicsCaptureItem, latest: &Arc<Latest>, of: Of, fps: u32) -> Result<Self> {
+    /// Capture `item`, which is `of`, into `latest`, at the rate `rate` needs
+    /// (see [`CaptureRate::wgc_updates_per_second`]). For a window, only its
+    /// client area is kept (no title bar or borders).
+    pub(crate) fn start(gpu: &Gpu, item: &GraphicsCaptureItem, latest: &Arc<Latest>, of: Of, rate: CaptureRate) -> Result<Self> {
         let window = match of {
             Of::Window(window) | Of::Page(window) => Some(window),
             Of::Display(_) => None,
@@ -848,11 +1026,11 @@ impl Capture {
         let _ = session.SetIsBorderRequired(false);
         // Not every display refresh (540 a second on a 540 Hz monitor), just
         // enough for the recording: less work for Windows' compositor, which
-        // games feel. Four times the recording rate: measured, Windows delivers
-        // well under the limit (at half a frame period a 60 fps recording got
-        // only 44 frames a second; at a quarter, 184). Windows 11 24H2 and
-        // later; ignored before.
-        let interval = 10_000_000 / (4 * fps.max(1) as i64);
+        // games feel. Kept well above the target rate because WGC drops frames
+        // when the minimum interval sits near the recording step (measured: an
+        // 8.3 ms interval delivered 44 frames/s for a 60 fps recording vs 184
+        // at 4x). Windows 11 24H2 and later; ignored before.
+        let interval = (10_000_000.0 / rate.wgc_updates_per_second()).max(1.0) as i64;
         let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval });
 
         let pool_size = Mutex::new(size);
@@ -876,7 +1054,7 @@ impl Capture {
             // exact than when it reaches us; not if it's far off.
             let now = super::system::host_now();
             let shown = frame.SystemRelativeTime().map(|t| t.Duration as f64 / 1e7).ok().filter(|&t| t <= now && t > now - 0.1).unwrap_or(now);
-            let copied = (|| -> Result<Option<WentUp>> {
+            let copied = (|| -> Result<bool> {
                 let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
                 let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -888,7 +1066,7 @@ impl Capture {
                 // texture (which crashes the driver), so skip it; the pool is
                 // resized below and the next frame is whole.
                 if cw > desc.Width || ch > desc.Height {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 // The part of the frame to keep: a window's client area, else all of it.
                 let (x, y, w, h) = window2
@@ -898,38 +1076,80 @@ impl Capture {
                     .filter(|&(_, _, w, h)| w >= 2 && h >= 2)
                     .unwrap_or((0, 0, cw, ch));
                 if w < 2 || h < 2 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let region = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
-                // Into `latest`, or kept without the cursor, to go up into
-                // `latest` with the cursor drawn on it.
                 let mut overlay = overlay2.as_ref().map(|o| o.lock().unwrap());
-                let into = overlay.as_ref().map_or(&latest2.texture, |o| &o.clean);
                 // Too big for `latest` (a display whose mode grew after the
                 // capture started, a window bigger than every display):
                 // shrunk to fit, keeping its shape, not cut off.
                 let fitted = super::quad::fit_within(w, h, latest2.width, latest2.height);
+                // The texture shrinking draws into unless told another (one
+                // as big): `latest`'s, or the copy of it the cursor goes on.
+                let into = overlay.as_ref().map_or(&latest2.texture, |o| &o.clean).clone();
+                // When queueing for frame blending or timing, copy straight into
+                // a pooled texture rather than through `clean` and `latest`
+                // (shrunk straight into it, if it's too big: the OBS plugin
+                // blends at the size its canvas shows a source).
+                // Publish while still holding `overlay` so the cursor ticker
+                // cannot copy an older slot in the gap before `push_queued`.
+                // (No pool texture to be had: the old way, as hook and Desktop
+                // Duplication do, which says why once.)
+                if latest2.wants_queue()
+                    && let Ok(slot) = latest2.take_pool_slot()
+                {
+                    // A cursor to draw: the frame into `clean`, then up into the
+                    // slot with the cursor on it. Else one copy (or one
+                    // shrink) straight into the slot, and `clean` is refreshed
+                    // lazily if the cursor appears over a still screen.
+                    let cursor = overlay.as_ref().is_some_and(|o| o.drawn.is_some() || physical(|| super::cursor::showing(o.pid)).is_some());
+                    let dest = if cursor { &into } else { &slot.texture };
+                    if fitted == (w, h) {
+                        unsafe { gpu2.context.CopySubresourceRegion(dest, 0, 0, 0, 0, &tex, 0, Some(&region)) };
+                    } else {
+                        let mut shrink = shrink.lock().unwrap();
+                        if shrink.is_none() {
+                            *shrink = Some(Shrink::new(gpu2, &into)?);
+                        }
+                        let shrink = shrink.as_mut().unwrap();
+                        let whole = (latest2.width, latest2.height);
+                        if cursor {
+                            shrink.draw(gpu2, &tex, region, fitted, whole)?;
+                        } else {
+                            shrink.draw_to(gpu2, &tex, region, fitted, whole, &slot.target)?;
+                        }
+                    }
+                    if let Some(o) = overlay.as_mut() {
+                        o.size = fitted;
+                        o.clean_stale = !cursor;
+                        if cursor {
+                            o.put_up_into(gpu2, &latest2, &slot.texture, &slot.target, false);
+                        }
+                    }
+                    latest2.push_queued(slot, fitted, shown);
+                    return Ok(true);
+                }
+                // Into `latest`, or kept without the cursor, to go up into
+                // `latest` with the cursor drawn on it (`put_up` says so then).
+                if overlay.is_none() {
+                    latest2.begin_write();
+                }
                 if fitted == (w, h) {
-                    unsafe { gpu2.context.CopySubresourceRegion(into, 0, 0, 0, 0, &tex, 0, Some(&region)) };
+                    unsafe { gpu2.context.CopySubresourceRegion(&into, 0, 0, 0, 0, &tex, 0, Some(&region)) };
                 } else {
                     let mut shrink = shrink.lock().unwrap();
                     if shrink.is_none() {
-                        *shrink = Some(Shrink::new(gpu2, into)?);
+                        *shrink = Some(Shrink::new(gpu2, &into)?);
                     }
                     shrink.as_mut().unwrap().draw(gpu2, &tex, region, fitted, (latest2.width, latest2.height))?;
                 }
-                let mut queued = None;
                 if let Some(o) = overlay.as_mut() {
                     o.size = fitted;
-                    if latest2.straight_to_queue() {
-                        let slot = latest2.queue_slot()?;
-                        o.put_up_into(gpu2, &latest2, &slot.texture, &slot.target);
-                        queued = Some(slot);
-                    } else {
-                        o.put_up(gpu2, &latest2);
-                    }
+                    o.clean_stale = false;
+                    o.put_up(gpu2, &latest2);
                 }
-                Ok(Some((fitted, queued)))
+                latest2.mark_frame_at(fitted, shown);
+                Ok(true)
             })();
             let _ = frame.Close();
             if let Err(e) = &copied
@@ -937,7 +1157,7 @@ impl Capture {
             {
                 eprintln!("windows' capture: couldn't copy a frame: {e:#}");
             }
-            if let Ok(Some((size, queued))) = copied {
+            if matches!(copied, Ok(true)) {
                 // `HASTECLIP_WGC_LOG=1`: how many frames arrive each second.
                 static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 if *LOG.get_or_init(|| std::env::var_os("HASTECLIP_WGC_LOG").is_some()) {
@@ -949,10 +1169,6 @@ impl Capture {
                     }
                 }
                 *last_frame2.lock().unwrap() = std::time::Instant::now();
-                match queued {
-                    Some(slot) => latest2.queued(slot, size, shown),
-                    None => latest2.mark_frame_at(size, shown),
-                }
             }
             // The display or window changed size: resize the pool to match.
             let mut size = pool_size.lock().unwrap();
@@ -973,9 +1189,10 @@ impl Capture {
         let stop = Arc::new(AtomicBool::new(false));
         let ticker = overlay.map(|overlay| {
             let (gpu, latest, last_frame, stop) = (gpu.clone(), latest.clone(), last_frame.clone(), stop.clone());
-            // As often as the recording's frames: a cursor that moved within
-            // a frame goes up with the next anyway.
-            let every = std::time::Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+            // As often as the looks: a cursor moving over a still screen is
+            // blended like a game's picture (a wake-up costs little; a copy
+            // is only made when the cursor moved).
+            let every = std::time::Duration::from_secs_f64(1.0 / rate.looks_per_second().max(1) as f64);
             // The same picture with the cursor moved counts as a new one for
             // frame blending only once nothing else has come for a while (a
             // still screen), as with Desktop Duplication: else a moving cursor
@@ -997,16 +1214,17 @@ impl Capture {
                         continue;
                     }
                     let counts = since > quiet && counted.is_none_or(|t| t.elapsed() > quiet);
-                    if latest.straight_to_queue() {
+                    if latest.queue_only() {
                         // Only the queue is read: a picture that doesn't
-                        // count goes nowhere.
+                        // count goes nowhere, one that does straight into it.
                         if !counts {
                             continue;
                         }
-                        let Ok(slot) = latest.queue_slot() else { continue };
-                        o.put_up_into(&gpu, &latest, &slot.texture, &slot.target);
+                        let Ok(slot) = latest.take_pool_slot() else { continue };
+                        o.sync_clean(&gpu, &latest);
+                        o.put_up_into(&gpu, &latest, &slot.texture, &slot.target, true);
                         counted = Some(std::time::Instant::now());
-                        latest.queued(slot, o.size, super::system::host_now());
+                        latest.push_queued(slot, o.size, super::system::host_now());
                         continue;
                     }
                     o.put_up(&gpu, &latest);
@@ -1020,11 +1238,10 @@ impl Capture {
         Ok(Self { pool, session, item: item.clone(), closed_token, closed, last_frame, ticker, stop })
     }
 
-    /// At most `fps` × 4 pictures a second from now on, as `start` sets it
-    /// (frame blending changed: the looks a second did). Windows 11 24H2
-    /// and later; ignored before.
-    pub(crate) fn set_rate(&self, fps: u32) {
-        let interval = 10_000_000 / (4 * fps.max(1) as i64);
+    /// Update the minimum frame interval when frame blending changes. Windows
+    /// 11 24H2 and later; ignored before.
+    pub(crate) fn set_rate(&self, rate: CaptureRate) {
+        let interval = (10_000_000.0 / rate.wgc_updates_per_second()).max(1.0) as i64;
         let _ = self.session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: interval });
     }
 
@@ -1077,6 +1294,13 @@ impl Shrink {
     /// Draw `region` of `frame` into its texture (`whole` big), `size` big,
     /// from its top-left corner.
     fn draw(&mut self, gpu: &Gpu, frame: &ID3D11Texture2D, region: D3D11_BOX, size: (u32, u32), whole: (u32, u32)) -> Result<()> {
+        let target = self.target.clone();
+        self.draw_to(gpu, frame, region, size, whole, &target)
+    }
+
+    /// The same, into another texture as big, drawn into through `target`
+    /// (one of the queue's, for a frame that goes straight into it).
+    fn draw_to(&mut self, gpu: &Gpu, frame: &ID3D11Texture2D, region: D3D11_BOX, size: (u32, u32), whole: (u32, u32), target: &ID3D11RenderTargetView) -> Result<()> {
         let part = (region.right - region.left, region.bottom - region.top);
         if self.copy.as_ref().is_none_or(|(_, _, s)| *s != part) {
             let texture = gpu.texture(part.0, part.1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0)?;
@@ -1091,7 +1315,7 @@ impl Shrink {
             clip: RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 },
             turns: 0,
         };
-        self.quad.draw(gpu, &self.target, whole, view, &at, true);
+        self.quad.draw(gpu, target, whole, view, &at, true);
         Ok(())
     }
 }
@@ -1283,6 +1507,9 @@ impl Layer {
     /// target as it is (only `target` is written).
     #[allow(clippy::too_many_arguments)]
     fn draw(&self, video: &ID3D11VideoContext, slot: usize, source_rect: RECT, dest: RECT, target: RECT, turns: u8, mirror: (bool, bool)) -> windows::core::Result<()> {
+        // Bring `source.texture` up to date when the preview or a layer reads a
+        // capture that skipped copying into it while preview was idle.
+        self.source.sync_texture();
         unsafe {
             // Turned, then mirrored, as the processor does them.
             video.VideoProcessorSetStreamRotation(&self.processor, 0, turns % 4 != 0, D3D11_VIDEO_PROCESSOR_ROTATION((turns % 4) as i32));
@@ -1758,64 +1985,73 @@ mod priority_tests {
 }
 
 #[cfg(test)]
-mod queue_tests {
+mod rate_tests {
+    use super::CaptureRate;
+
+    /// At OBS's 59.94 fps (60000/1001) the hook still copies a whole number
+    /// of times per look, and is looked at once more, at the looks' own rate:
+    /// not at 60 fps's, which slipped past them by a look every 1.6 s at 16
+    /// looks a frame. Whole rates are as they were, packed or not.
+    #[test]
+    fn rates_follow_frame_rates_that_arent_whole() {
+        let fps = 60000.0 / 1001.0;
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        for (looks, copies, reads) in [(4, 2.0, 3.0), (8, 2.0, 3.0), (16, 1.0, 2.0)] {
+            let rate = CaptureRate::exact(fps, looks);
+            let lps = 59.94 * looks as f64;
+            assert!(near(rate.hook_copies_per_second() / lps, copies), "{looks} looks: {} copies a second", rate.hook_copies_per_second());
+            assert!(near(rate.hook_reads_per_second() / lps, reads), "{looks} looks: {} reads a second", rate.hook_reads_per_second());
+            assert!(near(rate.wgc_updates_per_second() / lps, 4.0), "{looks} looks");
+            assert_eq!(CaptureRate::unpack(rate.pack()), rate);
+        }
+        assert_eq!(CaptureRate::exact(fps, 16).looks_per_second(), 959);
+        assert_eq!(CaptureRate::exact(60.0, 4), CaptureRate::new(60, 4));
+        assert_eq!(CaptureRate::new(60, 4).hook_copies_per_second(), 480.0);
+        assert_eq!(CaptureRate::new(0, 1).looks_per_second(), 1);
+    }
+}
+
+#[cfg(test)]
+mod shrink_tests {
     use super::*;
 
-    /// The first pixel's green (0–255) of `texture`, `width`×`height`.
-    fn green(gpu: &Gpu, texture: &ID3D11Texture2D, (width, height): (u32, u32)) -> u8 {
-        let staging = gpu.texture(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32).unwrap();
-        unsafe {
-            gpu.context.CopyResource(&staging, texture);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
-            let g = *(mapped.pData as *const u8).add(1);
-            gpu.context.Unmap(&staging, 0);
-            g
-        }
-    }
-
-    fn fill(gpu: &Gpu, target: &ID3D11RenderTargetView, green: f32) {
-        unsafe { gpu.context.ClearRenderTargetView(target, &[0.0, green, 0.0, 1.0]) };
-    }
-
-    /// A picture put straight into one of the queue's textures comes out of
-    /// the queue as it went in, sized, timed and counted as one `mark`
-    /// queues, and `texture` is left as it was. `mark` still queues (for a
-    /// capture that can't go straight), and nothing goes straight while the
-    /// queue isn't wanted.
+    /// A frame too big for `latest` shrinks straight into another texture as
+    /// big, one of the queue's (Windows' capture of a source the OBS plugin
+    /// blends at the size its canvas shows it): the part of the frame kept,
+    /// and only that, fills the size asked for.
     #[test]
-    fn straight_to_the_queue() {
+    fn shrinks_into_another_texture() {
         let Ok(gpu) = Gpu::new() else {
             eprintln!("no graphics card: skipped");
             return;
         };
-        let room = (64, 32);
-        let latest = Latest::new(&gpu, room.0, room.1).unwrap();
-        let target = super::super::quad::target_view(&gpu, &latest.texture).unwrap();
-        fill(&gpu, &target, 0.4);
-        latest.set_straight_to_queue(true);
-        assert!(!latest.straight_to_queue(), "straight without the queue wanted");
-        latest.set_wants_queue(true);
-        assert!(latest.straight_to_queue());
-
-        let slot = latest.queue_slot().unwrap();
-        fill(&gpu, &slot.target, 1.0);
-        latest.queued(slot, (48, 24), 1.5);
-        assert!(latest.has_frame());
-        assert_eq!(latest.content(), (48, 24));
-        assert_eq!(latest.arrivals(), (1, 1.5));
-        let queue = latest.drain_queue();
-        assert_eq!(queue.len(), 1);
-        assert_eq!((queue[0].size, queue[0].at), ((48, 24), 1.5));
-        assert_eq!(green(&gpu, &queue[0].texture, room), 255);
-        assert_eq!(green(&gpu, &latest.texture, room), 102, "the texture was written");
-
-        fill(&gpu, &target, 0.2);
-        latest.mark(room, 2.0, true);
-        let queue = latest.drain_queue();
-        assert_eq!(queue.len(), 1);
-        assert_eq!(green(&gpu, &queue[0].texture, room), 51);
-        assert_eq!(latest.arrivals(), (2, 2.0));
+        // A 10×6 frame: its 8×4 part from (2, 1) green, the rest red.
+        let (fw, fh) = (10u32, 6u32);
+        let mut px = [0u8, 0, 255, 255].repeat((fw * fh) as usize);
+        for y in 1..5 {
+            for x in 2..10 {
+                let o = ((y * fw + x) * 4) as usize;
+                px[o..o + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+        let frame = gpu.texture(fw, fh, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_USAGE_DEFAULT, 0).unwrap();
+        unsafe { gpu.context.UpdateSubresource(&frame, 0, None, px.as_ptr().cast(), fw * 4, 0) };
+        let latest = Latest::new(&gpu, 4, 2).unwrap();
+        let slot = latest.take_pool_slot().unwrap();
+        let mut shrink = Shrink::new(&gpu, &latest.texture).unwrap();
+        let region = D3D11_BOX { left: 2, top: 1, front: 0, right: 10, bottom: 5, back: 1 };
+        shrink.draw_to(&gpu, &frame, region, (4, 2), (4, 2), &slot.target).unwrap();
+        let staging = gpu.texture(4, 2, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32).unwrap();
+        unsafe {
+            gpu.context.CopyResource(&staging, &slot.texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            for y in 0..2 {
+                let row = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), 16);
+                assert!(row.chunks_exact(4).all(|p| p == [0, 255, 0, 255]), "row {y}: {row:?}");
+            }
+            gpu.context.Unmap(&staging, 0);
+        }
     }
 }
 

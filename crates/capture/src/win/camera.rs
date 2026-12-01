@@ -18,7 +18,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::Interface;
 
 use super::d3d::{Gpu, Latest};
-use super::h264::take_activates;
+use super::encode::take_activates;
 use super::system::com_init;
 use crate::Device;
 use crate::webcam::{Status, set_status_of};

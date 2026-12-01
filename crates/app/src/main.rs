@@ -46,6 +46,8 @@ mod glass;
 mod go_live;
 mod handoff;
 mod hover_play;
+mod import_apps;
+mod import_ui;
 #[cfg(windows)]
 mod key_hook;
 #[cfg(target_os = "macos")]
@@ -81,6 +83,7 @@ mod sources_ui;
 mod store;
 mod thumbs;
 mod tray;
+mod tray_badge;
 mod theme;
 mod transfer;
 mod time_field;
@@ -111,7 +114,7 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::Color32;
 use handoff::Handoff;
 use service::{CaptureService, Evt};
-use settings::{Encoder, RecordSettings, SourceKind};
+use settings::{RecordSettings, SourceKind, VideoCodec};
 
 /// `HASTECLIP_DEBUG_GPU=1`: print the renderer's (wgpu's) warnings and
 /// errors, which are otherwise silent: a failed draw just leaves the window blank.
@@ -172,9 +175,16 @@ fn main() -> eframe::Result<()> {
     logfile::log_cursor();
     // The installer's hooks (install, update, uninstall) run the app with special
     // arguments and exit here; a downloaded update left uninstalled is put in
-    // place now. Does nothing in a development build.
+    // place now. Does nothing in a development build. Uninstalled, it no
+    // longer starts with Windows (nothing would be there to start).
     #[cfg(windows)]
-    velopack::VelopackApp::build().run();
+    velopack::VelopackApp::build()
+        .on_before_uninstall_fast_callback(|_| {
+            if let Err(e) = autostart::set(false) {
+                eprintln!("couldn't take HasteClip off the startup list: {e}");
+            }
+        })
+        .run();
     #[cfg(target_os = "linux")]
     if update_linux::apply_pending_at_launch() {
         return Ok(());
@@ -204,8 +214,11 @@ fn main() -> eframe::Result<()> {
     if !test_instance {
         proxy::forget_kept();
     }
-    // Started with the computer: straight to the tray.
-    let background = std::env::args().any(|a| a == autostart::BACKGROUND) && tray::available();
+    // Started with the computer: straight to the tray, unless it's set to
+    // open its window then (Settings' Start in the tray), so the settings
+    // are read before the window opens.
+    let settings = RecordSettings::load();
+    let background = std::env::args().any(|a| a == autostart::BACKGROUND) && settings.start_in_tray && tray::available();
     // Before anything talks to the desktop portal (screen capture, shortcuts),
     // which wants to know who we are, and needs our `.desktop` file for that.
     #[cfg(target_os = "linux")]
@@ -278,7 +291,7 @@ fn main() -> eframe::Result<()> {
             #[cfg(target_os = "macos")]
             shell::centre_window_buttons(cc);
             ui_kit::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new(cc.egui_ctx.clone(), instance, background)))
+            Ok(Box::new(App::new(cc.egui_ctx.clone(), instance, background, settings)))
         }),
     );
     // The window couldn't open because a system library is missing: say
@@ -664,6 +677,8 @@ struct App {
     pub(crate) copy_rx: std::sync::mpsc::Receiver<Result<(), String>>,
     /// An export or import of clips running (see `transfer.rs`).
     transfer: Option<transfer::Transfer>,
+    /// The Import clips dialog, while it's open.
+    pub(crate) import: Option<import_ui::ImportDialog>,
     /// The library's shared clips, the uploads and unshares running, the
     /// server being asked about links, and the Share with a link dialog
     /// (see `links.rs`).
@@ -793,10 +808,10 @@ struct App {
 }
 
 impl App {
-    /// `background`: started with the computer, for the tray.
-    fn new(ctx: egui::Context, instance: Option<std::net::TcpListener>, background: bool) -> Self {
+    /// `background`: started with the computer, for the tray. `settings`:
+    /// as saved (`RecordSettings::load`).
+    fn new(ctx: egui::Context, instance: Option<std::net::TcpListener>, background: bool, settings: RecordSettings) -> Self {
         add_symbol_font(&ctx);
-        let settings = RecordSettings::load();
         let screen_placement = std::sync::Arc::new(std::sync::Mutex::new(settings.screen_placement()));
         // egui keeps the window's frame in step (on Wayland, drawn by winit).
         ctx.set_theme(settings.theme.preference());
@@ -895,6 +910,14 @@ impl App {
                         ctx.request_repaint();
                     }
                     let _ = p.set(found);
+                    // What makes and plays AV1 here, for Settings, Export,
+                    // Free up space and the player, which only read it:
+                    // trial encodes and decoders opened, so a moment, and
+                    // never on the window's thread.
+                    capture::av1_support();
+                    media::check_av1();
+                    capture::av1_decode_available();
+                    ctx.request_repaint();
                 });
                 problem
             },
@@ -939,6 +962,7 @@ impl App {
             copy_tx,
             copy_rx,
             transfer: None,
+            import: None,
             links,
             link_jobs: Vec::new(),
             link_checks: Vec::new(),
@@ -1001,6 +1025,14 @@ impl App {
             sessions: Default::default(),
             presence_since: None,
         };
+        // A new install starts with the computer from its first launch (see
+        // `autostart::new_install`). Saved at once, so the next launch knows
+        // it's no new install, or that the installed app still has to do it.
+        if app.settings.autostart_pending && app.persist_settings {
+            app.settings.autostart_pending = !autostart::new_install();
+            app.saved_settings = app.settings.to_json();
+            RecordSettings::save_json(&app.saved_settings);
+        }
         // Dev aid: `HASTECLIP_OPEN_EDITOR=<clip>` opens the editor at launch, so the
         // editor can be checked without clicking through the library.
         if let Some(clip) = std::env::var_os("HASTECLIP_OPEN_EDITOR") {
@@ -1164,15 +1196,18 @@ impl App {
 
     /// Translate the UI's `RecordSettings` into the backend's `EncodeSettings`.
     fn encode_settings(&self) -> capture::EncodeSettings {
+        let codec = self.recording_codec();
+        let container_ext = if codec == VideoCodec::Av1 { "mp4" } else { self.settings.container.ext() };
         capture::EncodeSettings {
             output_dir: self.settings.output_dir.clone(),
-            container_ext: self.settings.container.ext().to_owned(),
+            container_ext: container_ext.to_owned(),
             fps: self.settings.fps,
             blend_samples: self.settings.blend_samples(),
             blend_shape: self.settings.blend_shape.into(),
-            video_bitrate_kbps: self.settings.video_bitrate_mbps * 1000,
+            video_bitrate_kbps: self.recording_mbps() * 1000,
             size: self.settings.video_size(),
-            use_hardware: self.settings.encoder != Encoder::Software,
+            codec: codec.into(),
+            encoder: self.settings.encoder.into(),
             replay_seconds: self.settings.replay_seconds,
             video: self.video_source(),
             away_screen: Some(self.away_screen.clone()),
@@ -1650,6 +1685,7 @@ impl eframe::App for App {
         self.collection_dialog(&ctx);
         self.delete_dialog(&ctx);
         self.free_up_dialog(&ctx);
+        self.import_dialog(&ctx);
         self.link_dialog(&ctx);
         self.close_dialog(&ctx);
         self.keys_dialog(&ctx);
@@ -1969,8 +2005,8 @@ impl App {
                 settings::ShortcutAction::ToggleBuffer => self.toggle_buffer(),
                 settings::ShortcutAction::ToggleRecord => self.toggle_record(),
                 // Saved already, the moment the key went down.
-                settings::ShortcutAction::SaveClip if saved => self.clip_saving(),
-                settings::ShortcutAction::SaveClip => self.save_clip(),
+                settings::ShortcutAction::SaveClip | settings::ShortcutAction::MoreClip(_) if saved => self.clip_saving(),
+                a @ (settings::ShortcutAction::SaveClip | settings::ShortcutAction::MoreClip(_)) => self.save_clip_of(self.settings.shortcuts.clip_secs(a)),
                 // Taken already, the moment the key went down.
                 settings::ShortcutAction::Screenshot if saved => {}
                 settings::ShortcutAction::Screenshot => self.take_screenshot(),
@@ -2080,7 +2116,8 @@ impl App {
     /// Do what the tray (or another launch) asked.
     fn pump_tray(&mut self, ctx: &egui::Context) {
         let Some(tray) = &self.tray else { return };
-        tray.update(self.rec_state.clipping);
+        let status = tray::Status::of(self.rec_state.clipping, self.rec_state.recording, self.rec_state.streaming);
+        tray.update(self.rec_state.clipping, status);
         for cmd in tray.take() {
             match cmd {
                 tray::Cmd::Open => self.show_window(ctx),
@@ -2720,7 +2757,13 @@ impl App {
     /// that name instead of updating this clip's edit. `then`: once it's
     /// saved, free up the space the original takes this way.
     fn start_render(&mut self, target: store::EditTarget, info: media::ClipInfo, edit: media::Edit, new_name: Option<String>, then: Option<store::FreeUp>) {
-        let ext = target.clip.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or("mp4".into());
+        let mut ext = target.clip.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or("mp4".into());
+        // A new clip that's AV1 is an MP4: ffmpeg writes no AV1 into MOV.
+        // (Made in place, a MOV clip stays one, and so H.264: see
+        // `media::Output::made_here`.)
+        if new_name.is_some() && edit.output.resolved_codec(&info) == media::VideoCodec::Av1 && media::can_export_av1() != Some(false) {
+            ext = "mp4".into();
+        }
         // As new: straight to the new file, no history, next to the clip in
         // the same game's folder. In place: see `render_in_place`.
         let new_dest = match &new_name {
@@ -2964,7 +3007,7 @@ impl App {
             }
             demo::Action::Shortcut(settings::ShortcutAction::ToggleBuffer) => self.toggle_buffer(),
             demo::Action::Shortcut(settings::ShortcutAction::ToggleRecord) => self.toggle_record(),
-            demo::Action::Shortcut(settings::ShortcutAction::SaveClip) => self.save_clip(),
+            demo::Action::Shortcut(a @ (settings::ShortcutAction::SaveClip | settings::ShortcutAction::MoreClip(_))) => self.save_clip_of(self.settings.shortcuts.clip_secs(a)),
             demo::Action::Shortcut(settings::ShortcutAction::Screenshot) => self.take_screenshot(),
         }
     }
@@ -3014,14 +3057,21 @@ impl App {
         }
     }
 
+    /// Save a clip of all that clipping keeps.
     fn save_clip(&mut self) {
+        self.save_clip_of(None);
+    }
+
+    /// Save a clip of the last `secs` (all that's kept when that's less, or
+    /// for `None`): a Save clip shortcut with a length of its own.
+    fn save_clip_of(&mut self, secs: Option<u32>) {
         if !self.rec_state.clipping {
             return;
         }
         // Its moment is taken at once; the Saved event lands it in the library.
         // Another can be saved while it's still being written.
         let dir = self.clip_folder();
-        self.service.save_clip(dir, self.games.clip_details());
+        self.service.save_clip(dir, self.games.clip_details(), secs);
         sound::play_saved(&self.settings.save_sound);
         self.voice.saved_by_hand();
         self.clip_saving();

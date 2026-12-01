@@ -59,10 +59,12 @@ const FORCE_AFTER: f64 = 0.1;
 /// would be too old to belong in a frame anyway, and a driver that loses an
 /// answer must not hold the ring for good.
 const GIVE_UP: f64 = 0.25;
-/// The signature reads every this many rows.
-const SIGNATURE_ROWS: u32 = 2;
+/// The signature reads one texel in this many, on a slant (see
+/// `ps_signature`): every row and every column has some, so a line a pixel
+/// thin and this long is never missed.
+const SIGNATURE_EVERY: u32 = 8;
 /// The comparison's size, in blocks.
-const BLOCKS: (u32, u32) = (160, 90);
+const BLOCKS: (u32, u32) = (80, 45);
 
 struct Slot {
     picture: Arc<Latest>,
@@ -246,7 +248,7 @@ impl Changes {
         let _lock = gpu.exclusive();
         let at = host_now();
         let slot = &self.ring[i];
-        quad.signature(gpu, &slot.signature.0, BLOCKS, source, source_size, SIGNATURE_ROWS);
+        quad.signature(gpu, &slot.signature.0, BLOCKS, source, source_size, SIGNATURE_EVERY);
         let forced = at - self.last_new.max(self.last_forced) > FORCE_AFTER;
         let (check, before, size) = match self.before {
             // (Compared by signature, `before`'s size is the source's.)
@@ -266,6 +268,9 @@ impl Changes {
             }
             None => (Check::First, at, copy()),
         };
+        // Sent now: the signature reads the game's picture when the graphics
+        // card runs it, and the look is timed `at` (one held back to the next
+        // look's flush was seen up to a look late, timed early).
         unsafe { gpu.context.Flush() };
         let Some(size) = size else { return };
         self.push(Pending { slot: i, at, before, size, cursor, check }, source_size);
@@ -301,10 +306,10 @@ impl Changes {
     /// it by `draw_cursor` (given where to draw). The same picture with the
     /// cursor moved goes up too, but only counts as a new picture for frame
     /// blending once the game has drawn nothing new for a while (a menu).
-    /// When the queue's consumer reads nothing else, a picture goes straight
-    /// into the queue (see [`Latest::set_straight_to_queue`]), and one that
-    /// doesn't count goes nowhere.
+    /// When nothing but the queue is read (see [`Latest::set_queue_only`]),
+    /// one that doesn't count goes nowhere.
     pub(crate) fn resolve(&mut self, gpu: &Gpu, latest: &Latest, latest_target: &ID3D11RenderTargetView, draw_cursor: &mut dyn FnMut(&ID3D11RenderTargetView, (u32, u32))) {
+        let mut resolved_any = false;
         while let Some(p) = self.pending.front() {
             // Whether it brought a new picture, and whether its slot holds it.
             let (mut differs, copied) = match p.check {
@@ -361,26 +366,78 @@ impl Changes {
                 self.last_new = at;
             }
             self.counted.2 += differs as u32;
-            if latest.straight_to_queue() {
-                if !counts {
-                    continue;
-                }
-                match latest.queue_slot() {
-                    Ok(queued) => {
-                        let (w, h) = p.size;
-                        let region = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-                        unsafe { gpu.context.CopySubresourceRegion(&queued.texture, 0, 0, 0, 0, &self.ring[slot].picture.texture, 0, Some(&region)) };
-                        draw_cursor(&queued.target, p.size);
-                        latest.queued(queued, p.size, at);
-                    }
-                    Err(e) => eprintln!("frame blending: {e:#}"),
-                }
+            if !counts && latest.queue_only() {
+                continue;
+            }
+            let region = D3D11_BOX { left: 0, top: 0, front: 0, right: p.size.0.min(latest.width), bottom: p.size.1.min(latest.height), back: 1 };
+            if counts
+                && latest.wants_queue()
+                && let Ok(pool_slot) = latest.take_pool_slot()
+            {
+                unsafe { gpu.context.CopySubresourceRegion(&pool_slot.texture, 0, 0, 0, 0, &self.ring[slot].picture.texture, 0, Some(&region)) };
+                draw_cursor(&pool_slot.target, p.size);
+                latest.push_queued(pool_slot, p.size, at);
             } else {
-                unsafe { gpu.context.CopyResource(&latest.texture, &self.ring[slot].picture.texture) };
+                latest.begin_write();
+                unsafe { gpu.context.CopySubresourceRegion(&latest.texture, 0, 0, 0, 0, &self.ring[slot].picture.texture, 0, Some(&region)) };
                 draw_cursor(latest_target, p.size);
                 latest.mark(p.size, at, counts);
             }
+            resolved_any = true;
+        }
+        if resolved_any {
             unsafe { gpu.context.Flush() };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same picture again with only the cursor moved goes up (not
+    /// counting) for a capture whose `texture` is read, and nowhere when
+    /// nothing but the queue is (the OBS plugin's feed). A picture that
+    /// counts goes into the queue either way.
+    #[test]
+    fn only_what_counts_goes_up_for_the_queue_alone() {
+        let Ok(gpu) = Gpu::new() else {
+            eprintln!("no graphics card: skipped");
+            return;
+        };
+        let (w, h) = (64u32, 36u32);
+        let quad = Quad::new(&gpu).unwrap();
+        let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+        let game = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, bind, D3D11_USAGE_DEFAULT, 0).unwrap();
+        let game_view = quad::shader_view(&gpu, &game).unwrap();
+        unsafe { gpu.context.ClearRenderTargetView(&quad::target_view(&gpu, &game).unwrap(), &[0.2, 0.4, 0.6, 1.0]) };
+        let latest = Latest::new(&gpu, w, h).unwrap();
+        let latest_target = quad::target_view(&gpu, &latest.texture).unwrap();
+        latest.set_queue_only(true);
+        assert!(!latest.queue_only(), "the queue only, while it isn't wanted");
+        latest.set_wants_queue(true);
+        assert!(latest.queue_only());
+        // Looks far apart: the cursor moving over the same picture never
+        // counts as a new one here.
+        let mut changes = Changes::new(&gpu, w, h, 10.0).unwrap();
+        let look = |changes: &mut Changes, cursor: (i32, i32)| {
+            let (i, picture, _) = changes.slot(&gpu).unwrap();
+            changes.read(&gpu, &quad, i, &game_view, (w, h), cursor, &mut || {
+                unsafe { gpu.context.CopyResource(&picture.texture, &game) };
+                Some((w, h))
+            });
+            gpu.wait_idle().unwrap();
+            changes.resolve(&gpu, &latest, &latest_target, &mut |_, _| {});
+        };
+        look(&mut changes, (0, 0));
+        assert_eq!(latest.drain_queue().len(), 1, "the first picture is queued");
+        assert_eq!(latest.arrivals().0, 1);
+        look(&mut changes, (5, 5));
+        assert_eq!(latest.drain_queue().len(), 0);
+        assert_eq!(latest.arrivals().0, 1, "the cursor moved over the same picture: nothing went up");
+        latest.set_queue_only(false);
+        look(&mut changes, (9, 9));
+        assert_eq!(latest.drain_queue().len(), 0, "the same picture isn't queued");
+        assert_eq!(latest.arrivals().0, 2, "but goes up for `texture`'s readers");
     }
 }

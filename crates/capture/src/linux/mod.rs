@@ -58,6 +58,14 @@ mod screen;
 mod vkenc;
 mod web;
 mod web_engine;
+
+pub fn av1_support() -> crate::Av1Support {
+    ffmpeg::av1_support()
+}
+
+pub fn av1_decode_available() -> bool {
+    decode::av1_decode_available()
+}
 mod web_host;
 mod web_wire;
 mod wl_outputs;
@@ -320,8 +328,8 @@ impl Recorder for LinuxRecorder {
         self.outputs.start(mode, settings, |s, mov| Session::start(s, &live, mov))
     }
 
-    fn save_clip(&mut self, dir: &Path) -> Result<crate::PendingClip> {
-        self.outputs.save_clip(dir)
+    fn save_clip_of(&mut self, dir: &Path, seconds: Option<u32>) -> Result<crate::PendingClip> {
+        self.outputs.save_clip(dir, seconds)
     }
 
     fn stop(&mut self, mode: Mode, dir: Option<&Path>) -> Result<Option<PathBuf>> {
@@ -676,7 +684,7 @@ impl Capture for Session {
             let every = (self.fps / r.fps.max(1)).max(1) as i64;
             let size = crate::output_size(self.size.0, self.size.1, r.short_side);
             let input = if self.on_card { size } else { self.size };
-            let encoder = ffmpeg::H264::stream(input, size, r.fps, r.kbps, self.hardware, i, self.writer_tx.clone())?;
+            let encoder = ffmpeg::Video::stream(input, size, r.fps, r.kbps, self.hardware, i, self.writer_tx.clone())?;
             outs.push(StreamOut { every, size, scaled: None, sum: None, summing: None, encoder, dropped: 0 });
         }
         *self.ctl.stream.lock().unwrap() = Some(outs);
@@ -716,7 +724,7 @@ impl Session {
             writer: Some(writer),
             fps: s.fps,
             size: (width, height),
-            hardware: s.use_hardware,
+            hardware: s.encoder != crate::EncoderMode::Software,
             on_card: false,
             ctl: PacerCtl::default(),
         };
@@ -1004,7 +1012,7 @@ fn skipped(dropped: &mut u64, n: u64) {
 pub(super) enum VideoEncoder {
     Nvenc(nvenc::Nvenc),
     Vulkan(vkenc::VkEncoder),
-    Ffmpeg(ffmpeg::H264),
+    Ffmpeg(ffmpeg::Video),
 }
 
 impl VideoEncoder {
@@ -1013,21 +1021,21 @@ impl VideoEncoder {
         // ffmpeg's), even where another would start, to compare.
         let only = std::env::var("HASTECLIP_ENCODER").ok();
         let wanted = |name: &str| only.as_deref().is_none_or(|o| o == name);
-        if s.use_hardware && wanted("nvenc") {
+        if s.codec == crate::VideoCodec::H264 && s.encoder != crate::EncoderMode::Software && wanted("nvenc") {
             match nvenc::Nvenc::start(width, height, s.fps, s.video_bitrate_kbps, out.clone(), picture.map(|p| p as &dyn gpu_frame::Nv12Source), false) {
                 Ok(Some(e)) => return Ok(Self::Nvenc(e)),
                 Ok(None) => {}
                 Err(e) => eprintln!("NVIDIA's video encoder didn't start: {e:#}"),
             }
         }
-        if let (true, true, Some(p)) = (s.use_hardware, wanted("vulkan"), picture) {
+        if let (true, true, true, Some(p)) = (s.codec == crate::VideoCodec::H264, s.encoder != crate::EncoderMode::Software, wanted("vulkan"), picture) {
             match vkenc::VkEncoder::start(width, height, s.fps, s.video_bitrate_kbps, out.clone(), p, false) {
                 Ok(Some(e)) => return Ok(Self::Vulkan(e)),
                 Ok(None) => {}
                 Err(e) => eprintln!("the card's video encoder (Vulkan Video) didn't start: {e:#}"),
             }
         }
-        Ok(Self::Ffmpeg(ffmpeg::H264::start(width, height, s, out)?))
+        Ok(Self::Ffmpeg(ffmpeg::Video::start(width, height, s, out)?))
     }
 
     /// Whether it takes the picture as NV12 in our memory (`Picture::nv12`),
@@ -1107,7 +1115,7 @@ struct StreamOut {
     /// with its first), and which of its frames is being made.
     sum: Option<gpu_frame::FrameSum>,
     summing: Option<i64>,
-    encoder: ffmpeg::H264,
+    encoder: ffmpeg::Video,
     /// Frames its encoder couldn't take.
     dropped: u64,
 }
@@ -1505,7 +1513,8 @@ mod tests {
             blend_shape: if std::env::var_os("HASTECLIP_SOFT").is_some() { crate::BlendShape::Soft } else { crate::BlendShape::Even },
             video_bitrate_kbps: 8000,
             size: crate::VideoSize { short_side: Some(1080), ..Default::default() },
-            use_hardware: true,
+            codec: crate::VideoCodec::H264,
+            encoder: crate::EncoderMode::Auto,
             replay_seconds: 5,
             video: video.clone(),
             away_screen: None,

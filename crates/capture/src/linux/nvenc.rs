@@ -27,7 +27,7 @@ use anyhow::{Result, bail};
 
 use super::gpu_frame::{Nv12Source, Nv12Target, nv12_len};
 use crate::mp4file::{EncodedFrame, VideoFrame};
-use crate::mp4mux::{AvcConfig, annexb_to_avcc};
+use crate::mp4mux::{AvcConfig, VideoConfig, annexb_to_avcc};
 use crate::writer::{Command as WriterCommand, Media};
 
 unsafe extern "C" {
@@ -458,7 +458,7 @@ fn encode_frames(session: &Session, frames: Receiver<(Slot, i64)>, free: Sender<
         }
         let key = frame.idr;
         let media = Media::Video {
-            frame: VideoFrame(Arc::new(EncodedFrame { data: Arc::from(frame.data), config: if key { config.clone() } else { None } })),
+            frame: VideoFrame(Arc::new(EncodedFrame { data: Arc::from(frame.data), config: if key { config.clone().map(VideoConfig::Avc) } else { None } })),
             pts: pts as f64 / fps as f64,
             key,
         };
@@ -503,7 +503,7 @@ mod tests {
         let (mut out, mut frames) = (Vec::new(), Vec::new());
         for command in rx.try_iter() {
             let WriterCommand::Media(Media::Video { frame, pts, key }) = command else { continue };
-            if let Some(c) = &frame.0.config {
+            if let Some(crate::mp4mux::VideoConfig::Avc(c)) = &frame.0.config {
                 for nal in [&c.sps, &c.pps] {
                     out.extend_from_slice(&[0, 0, 0, 1]);
                     out.extend_from_slice(nal);
