@@ -17,6 +17,10 @@ realfft = "3.5.0"
 # Mics on macOS and Windows (Linux records them from PipeWire, like the
 # rest), and "Listen" everywhere.
 cpal = "0.18.2"
+# Going live over RTMPS (`rtmp.rs`): the TLS and the roots the app's updater
+# has through ureq (rustls with ring, Mozilla's roots), so nothing new.
+rustls = { version = "0.23.22", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.0"
 
 # macOS-only: native ScreenCaptureKit backend, so these Apple-framework bindings
 # must not be pulled in elsewhere.

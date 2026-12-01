@@ -679,7 +679,7 @@ impl App {
                 // Where it goes (Kick's and another server's own), and what
                 // it's sent: under it while it's on.
                 l.well(("stream_well", i), d.enabled, |l| {
-                    if d.service.server(false).is_none() {
+                    if d.service.server().is_none() {
                         let hint = if d.service == StreamService::Kick { "rtmps://….live-video.net/app" } else { "rtmp://server/app" };
                         let (_, c) = l.row(Row::new("Server").kid().locked(lock.clone()), |ui| {
                             let width = (ui.available_width() - 8.0).clamp(160.0, 300.0);

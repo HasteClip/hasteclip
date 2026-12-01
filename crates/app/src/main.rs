@@ -1240,10 +1240,7 @@ impl App {
         if !capture::STREAMING || self.settings.stream.ready().next().is_none() {
             return None;
         }
-        // Over RTMPS where a service has it and ffmpeg can (asked once,
-        // and only for a service that has it).
-        let rtmps = self.settings.stream.ready().any(|d| d.service.server(true) != d.service.server(false)) && capture::stream::rtmps();
-        let destinations: Vec<_> = self.settings.stream.ready().filter_map(|d| d.destination(rtmps)).collect();
+        let destinations: Vec<_> = self.settings.stream.ready().filter_map(|d| d.destination()).collect();
         (!destinations.is_empty()).then(|| capture::stream::StreamSettings { destinations, status: self.stream_status.clone() })
     }
 
