@@ -350,8 +350,8 @@ impl App {
             // Its cloud copy is the same clip: it goes too (for 30 days).
             match (in_cloud, paths.len()) {
                 (0, _) => {}
-                (_, 1) => ui_kit::dialog_text(ui, "It goes everywhere: to Recently deleted in the cloud, for 30 days, and from your other computers. To keep it in the cloud, choose Keep only in the cloud instead."),
-                (n, _) => ui_kit::dialog_text(ui, &format!("{n} of them go everywhere: to Recently deleted in the cloud, for 30 days, and from your other computers.")),
+                (_, 1) => ui_kit::dialog_text(ui, "It's deleted from your other computers too, and Recently deleted keeps it in the cloud for 30 days. To free up space here and keep it, choose Keep only in the cloud instead."),
+                (n, _) => ui_kit::dialog_text(ui, &format!("{n} of them are deleted from your other computers too, and Recently deleted keeps them in the cloud for 30 days.")),
             }
             ui_kit::dialog_buttons(ui, |ui| {
                 let label = if permanently { "Delete".to_owned() } else { format!("Move to {bin}") };
@@ -564,21 +564,36 @@ impl App {
         }
     }
 
-    /// What deleting these clips says: "Delete everywhere" for clips in more
-    /// than one place, "Delete" for one only in the cloud, else "Move to
+    /// What deleting these clips says: "Delete" for clips in the cloud (from
+    /// the library everywhere: [`Self::delete_tip`] says so), else "Move to
     /// Recycle Bin"; "…" where it asks first (deleting for good).
     pub(crate) fn delete_word(&self, paths: &[PathBuf]) -> String {
         let n = paths.len();
         let asks = if self.settings.delete_permanently { "…" } else { "" };
         let cloud_only = paths.iter().all(|p| self.clips.iter().any(|c| c.path == *p && c.cloud_only()));
         if paths.iter().any(|p| self.in_places(p)) {
-            return if n == 1 { format!("Delete everywhere{asks}") } else { format!("Delete {n} clips everywhere{asks}") };
+            return if n == 1 { format!("Delete{asks}") } else { format!("Delete {n} clips{asks}") };
         }
         match (self.settings.delete_permanently || cloud_only, n) {
             (true, 1) => format!("Delete{asks}"),
             (true, n) => format!("Delete {n} clips{asks}"),
             (false, 1) => format!("Move to {}", store::bin_name()),
             (false, n) => format!("Move {n} clips to {}", store::bin_name()),
+        }
+    }
+
+    /// What deleting clips in the cloud does, said on hover: gone from the
+    /// library everywhere, kept 30 days in Recently deleted. (A clip only
+    /// here says "Move to Recycle Bin", which needs no more.)
+    pub(crate) fn delete_tip(&self, paths: &[PathBuf]) -> Option<String> {
+        let cloud_only = paths.iter().all(|p| self.clips.iter().any(|c| c.path == *p && c.cloud_only()));
+        let (it, they) = if paths.len() == 1 { ("it", "It's") } else { ("them", "They're") };
+        if paths.iter().any(|p| self.in_places(p)) {
+            Some(format!("From your library on every computer, and the cloud. Recently deleted keeps {it} 30 days"))
+        } else if cloud_only {
+            Some(format!("{they} in Recently deleted for 30 days, then gone for good"))
+        } else {
+            None
         }
     }
 
@@ -630,9 +645,9 @@ impl App {
         let words = match moved.as_slice() {
             [one] => {
                 let title = crate::clips::title_for_stem(&one.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-                format!("{title} was deleted everywhere, so it's in the {bin} here too")
+                format!("{title} was deleted elsewhere, so it's in the {bin} here too")
             }
-            _ => format!("{} clips were deleted everywhere, so they're in the {bin} here too", moved.len()),
+            _ => format!("{} clips were deleted elsewhere, so they're in the {bin} here too", moved.len()),
         };
         self.toast_action(egui_phosphor::regular::TRASH, words, "Undo", crate::shell::ToastAction::Undelete(binned));
     }
@@ -651,7 +666,7 @@ impl App {
         on.dedup();
         let room: i64 = picked.iter().filter_map(|c| c.cloud.clone().or_else(|| self.cloud.index.get(&c.path).map(|e| e.id.clone()))).filter_map(|id| self.cloud.remote_of(&id).map(|r| r.size)).sum();
         let shared = picked.iter().filter(|c| self.links.get(&c.path).is_some_and(|l| l.cloud.is_some()) || c.cloud.as_ref().is_some_and(|id| self.cloud.remote_of(id).is_some_and(|r| r.link.is_some()))).count();
-        let title = if picked.len() == 1 { "Delete from the cloud?".to_owned() } else { format!("Delete {} clips from the cloud?", picked.len()) };
+        let title = if picked.len() == 1 { "Remove from the cloud?".to_owned() } else { format!("Remove {} clips from the cloud?", picked.len()) };
         let tex = one.as_ref().and_then(|c| self.thumbs.get(ctx, c).and_then(|t| t.texture.clone()));
         let (mut yes, mut no) = (false, false);
         let modal = ui_kit::dialog(ctx, "confirm_from_cloud", 380.0, |ui| {
@@ -675,7 +690,7 @@ impl App {
                 n => ui_kit::dialog_text(ui, &format!("{n} of them are shared with a link: those links stop working too.")),
             }
             ui_kit::dialog_buttons(ui, |ui| {
-                yes = ui.add(ui_kit::danger_button("Delete from cloud")).clicked();
+                yes = ui.add(ui_kit::button("Remove from cloud", true)).clicked();
                 no = ui.add(ui_kit::button("Cancel", false).ghost()).clicked();
             });
             yes |= ui.input(|i| i.key_pressed(egui::Key::Enter));

@@ -1159,6 +1159,11 @@ impl<'a> Item<'a> {
         self.tip = Some(t.into());
         self
     }
+    /// A tip only where there's one to give.
+    pub fn tip_opt(mut self, t: Option<String>) -> Self {
+        self.tip = t;
+        self
+    }
 
     fn natural_width(&self, ui: &egui::Ui) -> f32 {
         let g = ui.painter().layout_no_wrap(self.label.clone(), theme::font(13.5, W::Regular), Color32::PLACEHOLDER);

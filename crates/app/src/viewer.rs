@@ -619,11 +619,14 @@ impl Viewer {
                     if !image && Item::new("Add a marker here").icon(icon::BOOKMARK_SIMPLE).keys(Some(vec!["B".into()])).enabled(matches!(self.state, State::Ready(_))).tip("A pin on the timeline to come back to: [ and ] jump between them").show(ui).clicked() {
                         mark = true;
                     }
-                    if nav.cloud_only {
-                        if Item::new("Download").icon(icon::CLOUD_ARROW_DOWN).tip("Keep it on this computer").show(ui).clicked() {
-                            out = ViewerOutcome::Download;
-                        }
-                    } else {
+                    if nav.cloud_only && Item::new("Download").icon(icon::CLOUD_ARROW_DOWN).tip("Keep it on this computer").show(ui).clicked() {
+                        out = ViewerOutcome::Download;
+                    }
+                    // Out of the cloud: where it's kept, not a delete.
+                    if nav.delete_from_cloud && Item::new("Remove from cloud…").icon(icon::CLOUD_X).enabled(ready).tip("Frees its cloud storage. It stays on the computers that have it").show(ui).clicked() {
+                        out = ViewerOutcome::DeleteFromCloud;
+                    }
+                    if !nav.cloud_only {
                         if Item::new(if image { "Open in another app" } else { "Open in another player" }).icon(icon::ARROW_SQUARE_OUT).show(ui).clicked() {
                             out = ViewerOutcome::OpenExternal;
                         }
@@ -637,9 +640,6 @@ impl Viewer {
                             out = ViewerOutcome::Keys;
                         }
                         crate::ui_kit::menu_sep(ui);
-                    }
-                    if nav.delete_from_cloud && Item::new("Delete from cloud…").icon(icon::CLOUD_X).danger().enabled(ready).show(ui).clicked() {
-                        out = ViewerOutcome::DeleteFromCloud;
                     }
                     let del_key = Some(vec![if cfg!(target_os = "macos") { icon::BACKSPACE.to_owned() } else { "Del".to_owned() }]);
                     if Item::new(nav.delete_label.clone()).icon(icon::TRASH).danger().enabled(ready).keys(del_key).show(ui).clicked() {

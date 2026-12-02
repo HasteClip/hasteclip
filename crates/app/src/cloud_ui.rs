@@ -1509,7 +1509,7 @@ impl App {
             _ => "They stay on the computers that have them".to_owned(),
         };
         let what = if ids.len() == 1 { "it".to_owned() } else { format!("{} clips", ids.len()) };
-        self.toast_action(icon::CLOUD, format!("Deleted {what} from the cloud. {stays}"), "Undo", crate::shell::ToastAction::Restore(ids));
+        self.toast_action(icon::CLOUD, format!("Removed {what} from the cloud. {stays}"), "Undo", crate::shell::ToastAction::Restore(ids));
     }
 
     /// Free the room these clips take here, keeping them in the library from

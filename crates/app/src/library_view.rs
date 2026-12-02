@@ -1290,18 +1290,19 @@ impl App {
             if !to_back_up.is_empty() && Item::new(format!("Back up {}", count_words(to_back_up.len(), 0))).icon(icon::CLOUD_ARROW_UP).tip("To your cloud storage").show(ui).clicked() {
                 action = Some(Action::BackUp(to_back_up));
             }
+            // Out of the cloud (where they're kept, not deleted): only if
+            // every one of them stays somewhere.
+            if chosen.iter().all(|c| self.can_delete_from_cloud(c))
+                && Item::new(format!("Remove {} from cloud…", count_words(n, 0))).icon(icon::CLOUD_X).tip("Frees their cloud storage. They stay on the computers that have them").show(ui).clicked()
+            {
+                action = Some(Action::DeleteFromCloud(paths.clone()));
+            }
             ui_kit::menu_sep(ui);
             if Item::new("Deselect all").icon(icon::X_CIRCLE).show(ui).clicked() {
                 action = Some(Action::Deselect);
             }
             ui_kit::menu_sep(ui);
-            // Deleted from the cloud only if every one of them stays somewhere.
-            if chosen.iter().all(|c| self.can_delete_from_cloud(c))
-                && Item::new(format!("Delete {} from cloud…", count_words(n, 0))).icon(icon::CLOUD_X).danger().tip("Frees their cloud storage. They stay on the computers that have them").show(ui).clicked()
-            {
-                action = Some(Action::DeleteFromCloud(paths.clone()));
-            }
-            if Item::new(self.delete_word(&paths)).icon(icon::TRASH).danger().show(ui).clicked() {
+            if Item::new(self.delete_word(&paths)).icon(icon::TRASH).danger().tip_opt(self.delete_tip(&paths)).show(ui).clicked() {
                 action = Some(Action::TrashSelected);
             }
             return action;
@@ -1365,14 +1366,17 @@ impl App {
         } else if self.can_back_up_clip(clip) && Item::new("Back up").icon(icon::CLOUD_ARROW_UP).tip("To your cloud storage").show(ui).clicked() {
             action = Some(Action::BackUp(vec![clip.path.clone()]));
         }
-        ui_kit::menu_sep(ui);
+        // Out of the cloud: where it's kept, beside its opposite (it stays
+        // in the library), not a delete.
         if self.can_delete_from_cloud(clip)
-            && Item::new("Delete from cloud…").icon(icon::CLOUD_X).danger().tip(format!("Frees its cloud storage. It stays on {}", self.kept_on(clip))).show(ui).clicked()
+            && Item::new("Remove from cloud…").icon(icon::CLOUD_X).tip(format!("Frees its cloud storage. It stays on {}", self.kept_on(clip))).show(ui).clicked()
         {
             action = Some(Action::DeleteFromCloud(vec![clip.path.clone()]));
         }
+        ui_kit::menu_sep(ui);
         let del_key = Some(vec![if cfg!(target_os = "macos") { icon::BACKSPACE.to_owned() } else { "Del".to_owned() }]);
-        if Item::new(self.delete_word(std::slice::from_ref(&clip.path))).icon(icon::TRASH).danger().keys(del_key).show(ui).clicked() {
+        let one = std::slice::from_ref(&clip.path);
+        if Item::new(self.delete_word(one)).icon(icon::TRASH).danger().keys(del_key).tip_opt(self.delete_tip(one)).show(ui).clicked() {
             action = Some(Action::Trash(clip.path.clone()));
         }
         action
@@ -1496,14 +1500,17 @@ impl App {
                             if !selected.iter().all(|p| clips::is_image(p)) && Btn::ghost("Free up space").with_icon(icon::HARD_DRIVE).small().tip(FREE_UP_TIP).show(ui).clicked() {
                                 action = Some(Action::FreeUp(selected.clone()));
                             }
-                            let label = if selected.iter().any(|p| self.in_places(p)) {
-                                format!("Delete {n} everywhere")
-                            } else if self.settings.delete_permanently {
+                            // In the cloud, or deleted for good: Delete (its tip says where from).
+                            let label = if self.settings.delete_permanently || selected.iter().any(|p| self.in_places(p)) {
                                 format!("Delete {n}")
                             } else {
                                 format!("Move {n} to {}", crate::store::bin_name())
                             };
-                            if Btn::new(Kind::DangerText, label).with_icon(icon::TRASH).small().show(ui).clicked() {
+                            let mut delete = Btn::new(Kind::DangerText, label).with_icon(icon::TRASH).small();
+                            if let Some(tip) = self.delete_tip(&selected) {
+                                delete = delete.tip(tip);
+                            }
+                            if delete.show(ui).clicked() {
                                 action = Some(Action::TrashSelected);
                             }
                         });
