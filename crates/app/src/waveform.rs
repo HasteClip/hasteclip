@@ -18,9 +18,32 @@ use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, epaint::Mesh};
 const FLOOR_DB: f32 = -54.0;
 
 /// Amplitude to height (0..=1), sign kept: dB above [`FLOOR_DB`].
-fn scale(v: f32) -> f32 {
+pub(crate) fn scale(v: f32) -> f32 {
     let db = 20.0 * v.abs().max(1e-9).log10();
     ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0).copysign(v)
+}
+
+/// A clip's sound as the cloud keeps it for the web player to draw (from
+/// `media::audio_summary`): format 1, then three bytes a point: the lowest
+/// and the highest peak on the height scale above, as signed bytes (126 the
+/// top; 127 where it clips), then the loudness (RMS), 0 to 255. No points:
+/// a clip with no sound.
+pub(crate) fn wave_bytes(points: &[[f32; 3]]) -> Vec<u8> {
+    let peak = |v: f32| {
+        let clipped = v.abs() >= 0.999;
+        let h = if clipped { 127.0 } else { (scale(v).abs() * 126.0).round().min(126.0) };
+        (h.copysign(v) as i8) as u8
+    };
+    let mut out = Vec::with_capacity(1 + points.len() * 3);
+    out.push(1);
+    for &[lo, hi, ms] in points {
+        // Drawn as the app draws a column: down from the middle to the
+        // lowest below it, up to the highest above it.
+        out.push(peak(lo.min(0.0)));
+        out.push(peak(hi.max(0.0)));
+        out.push((scale(ms.max(0.0).sqrt()) * 255.0).round().clamp(0.0, 255.0) as u8);
+    }
+    out
 }
 
 /// Samples per bucket at the finest level.
@@ -372,6 +395,24 @@ mod tests {
         }
         // 3 s in 4096-sample pieces, with no wait between them.
         assert!(t.elapsed() < std::time::Duration::from_secs(1), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn the_cloud_keeps_a_summary_it_can_draw() {
+        assert_eq!(wave_bytes(&[]), vec![1], "no sound");
+        let w = wave_bytes(&[[-0.5, 0.5, 0.25], [0.0, 0.0, 0.0], [-1.0, 1.0, 1.0], [0.2, 0.4, 0.09]]);
+        assert_eq!(w.len(), 1 + 4 * 3);
+        let (lo, hi, rms) = (w[1] as i8, w[2] as i8, w[3]);
+        // Half the full scale is 6 dB down: near the top of the height scale.
+        assert!(lo < -100 && hi > 100 && lo == -hi, "{lo} {hi}");
+        assert!(rms > 200 && rms < 255, "{rms}");
+        // Silence is a flat line.
+        assert_eq!((w[4], w[5], w[6]), (0, 0, 0));
+        // Full scale clips.
+        assert_eq!((w[7] as i8, w[8] as i8), (-127, 127));
+        // All above zero: from the middle up only.
+        assert_eq!(w[10] as i8, 0);
+        assert!(w[11] as i8 > 0);
     }
 
     #[test]

@@ -44,7 +44,7 @@ use crate::ui_kit::{self, Btn, Dismissed as _, Kind};
 
 /// The server. `HASTECLIP_API` points the app at another one (a local one
 /// while working on it).
-fn api() -> String {
+pub(crate) fn api() -> String {
     std::env::var("HASTECLIP_API").unwrap_or_else(|_| "https://api.hasteclip.com".into())
 }
 
@@ -67,6 +67,30 @@ pub struct Link {
     /// [`default_output`] makes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<media::Output>,
+    /// The account it belongs to (its email), when it was shared signed in
+    /// (or before, from this computer, which brought it along on signing
+    /// in). Only an app signed in to that account can change it: signed
+    /// out, it's shown and copied, never taken for gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// A cloud clip's link (its id there): it plays the clip's copy in cloud
+    /// storage, so a new version reaches it by backing the clip up again,
+    /// not by uploading for the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<String>,
+}
+
+impl Link {
+    /// Why this app can't change the link now, if it can't: it's an
+    /// account's, and the app isn't signed in to it.
+    pub(crate) fn locked(&self) -> Option<String> {
+        let owner = self.account.as_ref()?;
+        match crate::account::email() {
+            Some(me) if &me == owner => None,
+            Some(_) => Some(format!("Shared from {owner}'s account. Sign in to it to change or stop sharing this link.")),
+            None => Some(format!("Shared from your account ({owner}). Sign in to change or stop sharing this link.")),
+        }
+    }
 }
 
 /// What a shared clip's page calls it.
@@ -87,6 +111,13 @@ pub struct Version {
 }
 
 impl Version {
+    /// A clip as the library's last look at its file found it (nothing read
+    /// again: for what's drawn every frame).
+    pub fn of_clip(clip: &crate::clips::Clip) -> Self {
+        let made = clip.created.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+        Self { size: clip.size_bytes, made }
+    }
+
     pub fn of(clip: &Path) -> Option<Self> {
         let meta = std::fs::metadata(clip).ok()?;
         let made = meta.created().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
@@ -225,6 +256,27 @@ impl Links {
         }
     }
 
+    /// Signed in to `email`: the links this computer shared before went
+    /// along to the account (with its old token), so they're the account's.
+    pub fn claim(&mut self, email: &str) {
+        let mut changed = false;
+        for link in self.clips.values_mut().chain(self.deleted.iter_mut().map(|d| &mut d.link)) {
+            if link.account.is_none() {
+                link.account = Some(email.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            self.looked = None;
+            self.save();
+        }
+    }
+
+    /// Signed in again: links waiting on it are brought up to date now.
+    pub fn look_now(&mut self) {
+        self.looked = None;
+    }
+
     /// A clip was renamed or moved: its link goes with it (and is renamed
     /// on the server soon after).
     pub fn follow(&mut self, from: &Path, to: &Path) {
@@ -329,26 +381,26 @@ impl Progress {
         (now.duration_since(since.0) >= Duration::from_secs(2) && s.rate > 0.0 && total > sent).then(|| Duration::from_secs_f64((total - sent) as f64 / s.rate))
     }
 
-    fn cancelled(&self) -> Result<(), String> {
+    pub(crate) fn cancelled(&self) -> Result<(), String> {
         if self.cancel.load(Ordering::Relaxed) { Err("cancelled".into()) } else { Ok(()) }
     }
 }
 
 /// Upload `clip` as `output` makes it, and get its link; `named` is what
 /// its page calls it.
-pub fn share(clip: &Path, named: &Named, output: &media::Output, progress: &Progress) -> Result<Link, String> {
+pub fn share(clip: &Path, named: &Named, output: &media::Output, progress: &Progress, revive: Option<&str>) -> Result<Link, String> {
     // Which file, as it was before it was read: if it changes meanwhile,
     // the link is brought up to date after.
     let version = Version::of(clip);
-    let done = upload(clip, named, output, progress, None)?;
-    Ok(Link { id: done.id, url: done.url, shared: now(), named: Some(named.clone()), version, output: Some(*output) })
+    let done = upload(clip, named, output, progress, None, revive)?;
+    Ok(Link { id: done.id, url: done.url, shared: now(), named: Some(named.clone()), version, output: Some(*output), account: crate::account::email(), cloud: None })
 }
 
 /// Upload a new version of a shared clip under its link, which plays the
 /// old one until this one's all there. It goes up as the clip did.
 pub fn replace(clip: &Path, link: &Link, named: &Named, progress: &Progress) -> Result<Link, String> {
     let version = Version::of(clip);
-    upload(clip, named, &link.output.unwrap_or_else(default_output), progress, Some(&link.id))?;
+    upload(clip, named, &link.output.unwrap_or_else(default_output), progress, Some(&link.id), None)?;
     Ok(Link { named: Some(named.clone()), version, ..link.clone() })
 }
 
@@ -402,7 +454,7 @@ const LEAST_VIDEO_KBPS: f64 = 330.0;
 
 /// Upload `clip` as a new shared clip, or as the new version of shared clip
 /// `replacing`, made as `output` asks ([`made_to_upload`]).
-fn upload(clip: &Path, named: &Named, output: &media::Output, progress: &Progress, replacing: Option<&str>) -> Result<Shared, String> {
+fn upload(clip: &Path, named: &Named, output: &media::Output, progress: &Progress, replacing: Option<&str>, revive: Option<&str>) -> Result<Shared, String> {
     let work = Scratch::new()?;
     let video = work.0.join("video.mp4");
     let source = made_to_upload(clip, &work.0, output, progress)?;
@@ -430,6 +482,7 @@ fn upload(clip: &Path, named: &Named, output: &media::Output, progress: &Progres
             "title": named.title,
             "game": named.game,
             "thumb_size": thumb_bytes.as_ref().map(Vec::len),
+            "revive": revive,
         }))
     })?;
     progress.total.store(size + thumb_bytes.as_ref().map_or(0, |b| b.len() as u64), Ordering::Relaxed);
@@ -459,23 +512,33 @@ fn upload(clip: &Path, named: &Named, output: &media::Output, progress: &Progres
 
 /// Delete the clip from the server: the link stops working.
 pub fn unshare(link: &Link) -> Result<(), String> {
+    if let Some(why) = link.locked() {
+        return Err(why);
+    }
     delete(&Server::new(), &link.id)
 }
 
 /// What the server says of a shared clip.
 #[derive(Debug, PartialEq)]
 pub enum Status {
-    /// Still shared: how many times its page was opened.
-    Shared { views: i64 },
+    /// Still shared: how many times its page was opened, and when it stops
+    /// working unless someone watches it (`None`: never, with a plan).
+    Shared { views: i64, stops: Option<std::time::SystemTime> },
     /// Gone: the server takes down clips nobody has watched in a long while,
-    /// and ones that break its rules.
-    Gone,
+    /// and ones that break its rules. Why, when the server says
+    /// (`unwatched`, `taken_down`, `unshared`).
+    Gone(Option<String>),
 }
 
 /// Ask the server about the clip. `None` when it can't be asked.
 pub fn status(link: &Link) -> Option<Status> {
     let server = Server::new();
-    let token = server.saved_token()?;
+    // An account's link, signed out (or in to another): it can't be
+    // asked about from here, and isn't gone.
+    if link.locked().is_some() {
+        return None;
+    }
+    let token = server.current_token()?;
     let mut res = server.agent.get(format!("{}/v1/clips", api())).header("Authorization", format!("Bearer {token}")).call().ok()?;
     if !res.status().is_success() {
         return None;
@@ -485,13 +548,24 @@ pub fn status(link: &Link) -> Option<Status> {
         id: String,
         state: String,
         views: i64,
+        #[serde(default)]
+        stops_at: Option<String>,
     }
     let clips: Vec<Listed> = res.body_mut().read_json().ok()?;
-    Some(clips.iter().find(|c| c.id == link.id && c.state == "ready").map_or(Status::Gone, |c| Status::Shared { views: c.views }))
+    let found = clips.iter().find(|c| c.id == link.id && c.state == "ready");
+    match found {
+        Some(c) => Some(Status::Shared { views: c.views, stops: c.stops_at.as_deref().and_then(crate::account::time_of) }),
+        // Gone: the server says why, if it knows.
+        None => {
+            let why = server.agent.get(format!("{}/v1/clips/{}", api(), link.id)).header("Authorization", format!("Bearer {token}")).call().ok();
+            let reason = why.and_then(|mut r| r.body_mut().read_json::<serde_json::Value>().ok()).and_then(|v| v["reason"].as_str().map(str::to_owned));
+            Some(Status::Gone(reason))
+        }
+    }
 }
 
 fn delete(server: &Server, id: &str) -> Result<(), String> {
-    let Some(token) = server.saved_token() else {
+    let Some(token) = server.current_token() else {
         return Err("it was shared from another install of HasteClip".into());
     };
     let res = server.agent.delete(format!("{}/v1/clips/{id}", api())).header("Authorization", format!("Bearer {token}")).call();
@@ -549,7 +623,7 @@ fn web_copy(clip: &Path, out: &Path) -> Result<(), String> {
 /// [`LINK_MAX_MB`]): the clip itself when nothing changes its picture and
 /// it fits the size, else a copy made as Save smaller makes one, with the
 /// mix. One too long to fit at all isn't made.
-fn made_to_upload(clip: &Path, work: &Path, output: &media::Output, progress: &Progress) -> Result<PathBuf, String> {
+pub(crate) fn made_to_upload(clip: &Path, work: &Path, output: &media::Output, progress: &Progress) -> Result<PathBuf, String> {
     let output = capped(output);
     let mb = output.max_mb.unwrap_or(LINK_MAX_MB);
     let info = media::probe(clip).map_err(|e| e.to_string())?;
@@ -588,6 +662,88 @@ fn made_to_upload(clip: &Path, work: &Path, output: &media::Output, progress: &P
     }
 }
 
+/// About the bitrate of a cloud clip's lighter version at 60 fps, in kbps
+/// ([`media::rate_cost`] for other rates): 720p that's clean for games and
+/// plays on connections of a few Mbit/s.
+const LIGHT_KBPS: f64 = 5000.0;
+
+/// The most a lighter version's picture is, on its shorter side, and the
+/// sides it steps down through when its bitrate (a long clip's, to fit
+/// chats) doesn't carry a bigger one.
+const LIGHT_SIDES: [u32; 4] = [720, 540, 480, 360];
+
+/// How a cloud clip's lighter version is made, when it needs one: the
+/// version that plays where the clip itself can't, or can't smoothly, on
+/// slower connections, in chats and in every browser. H.264 at 720p and
+/// about [`LIGHT_KBPS`], with the mix, at the clip's own frame rate; under
+/// [`LINK_MAX_MB`] while a clip that long can be, with a smaller picture
+/// when that bitrate doesn't carry 720p. `None` when the clip already is
+/// all that: H.264, 720p at most, not much over that bitrate, and small
+/// enough for chats.
+pub(crate) fn light_output(info: &media::ClipInfo, size: u64) -> Option<media::Output> {
+    let fps = info.fps;
+    let target = (LIGHT_KBPS * media::rate_cost(fps)) as u32;
+    let fits_chats = fits_in(LINK_MAX_MB, info.duration, fps);
+    let audio = if info.audio.is_empty() { 0 } else { media::RENDER_AUDIO_KBPS };
+    let source_kbps = info.video_kbps.unwrap_or_else(|| ((size as f64 * 8.0 / 1000.0 / info.duration.max(0.1)) as u32).saturating_sub(audio));
+    let short = info.width.min(info.height).max(2);
+    let needed = info.codec != media::VideoCodec::H264
+        || short > LIGHT_SIDES[0]
+        || f64::from(source_kbps) > f64::from(target) * 1.5
+        || (size > u64::from(LINK_MAX_MB) << 20 && fits_chats);
+    if !needed {
+        return None;
+    }
+    let kbps = if fits_chats { target.min(media::fit_kbps(LINK_MAX_MB, info.duration, audio)) } else { target };
+    // The picture with `side` on its shorter side: even, the clip's shape.
+    let even = |x: f64| ((x / 2.0).round() as u32 * 2).max(2);
+    let frame = |side: u32| {
+        let k = f64::from(side) / f64::from(short);
+        (even(f64::from(info.width) * k), even(f64::from(info.height) * k))
+    };
+    let top = LIGHT_SIDES[0].min(short);
+    let side = std::iter::once(top)
+        .chain(LIGHT_SIDES.into_iter().filter(|&s| s < top))
+        .find(|&s| media::carries(f64::from(kbps), frame(s), fps, media::VideoCodec::H264))
+        .unwrap_or_else(|| LIGHT_SIDES[LIGHT_SIDES.len() - 1].min(top));
+    // Held to chats' size while it fits; else to what that bitrate makes,
+    // which keeps the encoder to it over short spans too (for streaming).
+    let max_mb = if fits_chats { LINK_MAX_MB } else { (f64::from(kbps + audio) * info.duration / (1024.0 * 1024.0 * 8.0 / 1000.0 * 0.9)).ceil() as u32 + 1 };
+    Some(media::Output { codec: Some(media::OutputCodec::H264), height: Some(frame(side).1), video_kbps: Some(kbps), max_mb: Some(max_mb), mix_only: true, ..Default::default() })
+}
+
+/// A cloud clip's lighter version ([`light_output`]), made in `work` and
+/// ready for browsers (as a link's file is, [`web_copy`]); `None` when the
+/// clip doesn't need one. A clip too long to fit chats gets one all the same.
+pub(crate) fn light_version(clip: &Path, info: &media::ClipInfo, size: u64, work: &Path, progress: &Progress) -> Result<Option<PathBuf>, String> {
+    let Some(output) = light_output(info, size) else { return Ok(None) };
+    let mut edit = media::Edit::new(info);
+    edit.output = output;
+    let for_chats = output.max_mb == Some(LINK_MAX_MB);
+    progress.making.store(true, Ordering::Relaxed);
+    let made = work.join("light-made.mp4");
+    loop {
+        progress.made.store(0, Ordering::Relaxed);
+        media::render_with_progress(clip, info, &edit, &made, None, |f| progress.made.store(f.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed))
+            .map_err(|e| format!("couldn't make its 720p version: {e}"))?;
+        progress.cancelled()?;
+        let bytes = std::fs::metadata(&made).map_err(|e| e.to_string())?.len();
+        // Over what chats take, as copies to share can come out (see
+        // `made_to_upload`): a smaller picture, until it fits. If not even
+        // the smallest does, it still plays everywhere else.
+        if !for_chats || bytes <= u64::from(LINK_MAX_MB) << 20 {
+            break;
+        }
+        let (_, h) = edit.output.size(info);
+        let Some(next) = SMALLER.into_iter().find(|&s| s < h) else { break };
+        edit.output.height = Some(next);
+    }
+    let light = work.join("light.mp4");
+    web_copy(&made, &light)?;
+    let _ = std::fs::remove_file(&made);
+    Ok(Some(light))
+}
+
 /// Why a clip can't go up: it doesn't fit in `mb` MB at `fps`, and whether
 /// it would at a lower frame rate (`slower_fits`), which is the user's to
 /// choose: a size never lowers it.
@@ -620,7 +776,7 @@ const SMALLER: [u32; 5] = [1080, 720, 540, 480, 360];
 
 /// The picture a link's preview shows: a frame a second in (or from the
 /// middle of a shorter clip), at most 1280 wide. `false` if there isn't one.
-fn picture(video: &Path, duration: f64, out: &Path) -> bool {
+pub(crate) fn picture(video: &Path, duration: f64, out: &Path) -> bool {
     let at = (duration / 2.0).min(1.0);
     media::ffmpeg()
         .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{at:.3}"), "-i"])
@@ -659,7 +815,7 @@ const PARALLEL: usize = 3;
 /// waited for), as long as each gets further than the last: a line that's
 /// gone for good doesn't keep it going. What a try counted is taken back
 /// when it doesn't go.
-fn put(lane: &crate::upload_watch::Lane, link: &str, bytes: &[u8], content_type: Option<&str>, progress: &Progress) -> Result<String, String> {
+pub(crate) fn put(lane: &crate::upload_watch::Lane, link: &str, bytes: &[u8], content_type: Option<&str>, progress: &Progress) -> Result<String, String> {
     let len = bytes.len() as u64;
     let (mut patience, mut best, mut other_errors) = (1u32, 0u64, 0);
     loop {
@@ -772,9 +928,10 @@ impl Server {
         Self { agent: ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).build().into() }
     }
 
-    /// This app's token, signing up for one the first time.
+    /// The token to share with: the account's while signed in, else this
+    /// app's own, signing up for one the first time.
     fn token(&self) -> Result<String, String> {
-        if let Some(t) = self.saved_token() {
+        if let Some(t) = self.current_token() {
             return Ok(t);
         }
         let mut res = self.agent.post(format!("{}/v1/uploaders", api())).send_empty().map_err(offline)?;
@@ -792,6 +949,12 @@ impl Server {
         }
         std::fs::write(&path, serde_json::json!({ "token": token }).to_string()).map_err(|e| e.to_string())?;
         Ok(token)
+    }
+
+    /// The token requests go with: the account's while signed in, else
+    /// this app's own (if it has one yet).
+    fn current_token(&self) -> Option<String> {
+        crate::account::token().or_else(|| self.saved_token())
     }
 
     fn saved_token(&self) -> Option<String> {
@@ -819,7 +982,12 @@ impl Server {
             let token = self.token()?;
             let mut res = send(self, &token).map_err(offline)?;
             if res.status() == 401 && !retry {
-                if let Some(p) = token_path() {
+                // The account's token no good anymore (signed out from the
+                // account page, say): signed out here too, and it goes on as
+                // an app that isn't signed in. Our own: a new one.
+                if crate::account::token().as_deref() == Some(token.as_str()) {
+                    crate::account::lost(&token);
+                } else if let Some(p) = token_path() {
                     let _ = std::fs::remove_file(p);
                 }
                 continue;
@@ -833,6 +1001,18 @@ impl Server {
             return Ok(res);
         }
         Err("the server didn't take this app's token".into())
+    }
+}
+
+/// The token this app shared clips with before it signed in, if any.
+pub(crate) fn anonymous_token() -> Option<String> {
+    Server::new().saved_token()
+}
+
+/// Signed in: the old token came along to the account, and is no use now.
+pub(crate) fn forget_anonymous_token() {
+    if let Some(p) = token_path() {
+        let _ = std::fs::remove_file(p);
     }
 }
 
@@ -878,7 +1058,7 @@ fn now() -> u64 {
 /// forgotten over that.
 fn confirm_gone<T>(link: &Link, result: Result<T, String>) -> Result<T, String> {
     match result {
-        Err(e) if e == NOT_THERE && status(link) != Some(Status::Gone) => Err("the server couldn't take it".into()),
+        Err(e) if e == NOT_THERE && !matches!(status(link), Some(Status::Gone(_))) => Err("the server couldn't take it".into()),
         r => r,
     }
 }
@@ -887,7 +1067,7 @@ fn confirm_gone<T>(link: &Link, result: Result<T, String>) -> Result<T, String> 
 /// name; or, for one still named after when it was saved ("23:28:15", which
 /// says nothing to whoever opens it), what happened in it ("3 kills on
 /// Mirage"), else its game ("osu! clip", "osu! recording").
-fn page_title(clip: &crate::clips::Clip) -> String {
+pub(crate) fn page_title(clip: &crate::clips::Clip) -> String {
     let stem = clip.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let (kind, rest) = match stem.strip_prefix("clip_") {
         Some(rest) => ("clip", Some(rest)),
@@ -994,8 +1174,13 @@ pub struct Dialog {
     error: Option<String>,
     /// Its old link had stopped working.
     note: Option<String>,
-    /// How many times its page was opened, once the server says.
+    /// How many times its page was opened, once the server says, and when
+    /// it stops working unless it's watched.
     views: Option<i64>,
+    /// Its old link, which stopped because nobody watched it: shared again,
+    /// it gets that address back.
+    revive: Option<String>,
+    stops: Option<std::time::SystemTime>,
     /// When its link was copied, to say so on the button for a moment.
     copied: Option<Instant>,
     /// How it goes up, before it's shared. `None` when the clip can't be
@@ -1084,9 +1269,22 @@ enum Pick {
     /// Bring its link up to date now.
     TryNow,
     Close,
+    /// The plans (links that never stop working).
+    Plans,
+    SignIn,
 }
 
 const GONE: &str = "Its link had stopped working: nobody watched it for 90 days, or it was taken down";
+
+/// Why a link stopped, in words for its owner.
+fn gone_words(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("unwatched") => "Its link stopped working: nobody watched it for 90 days. Share it again to get the same link back, working wherever you posted it.",
+        Some("taken_down") => "Its link was taken down: someone reported it, and it broke HasteClip's rules.",
+        Some("unshared") => "Its link was stopped from another computer. Share it again for a new link.",
+        _ => "Its link had stopped working: nobody watched it for 90 days, or it was taken down. Share it again for a new link.",
+    }
+}
 
 impl App {
     /// Open the Share with a link dialog for `clip`.
@@ -1094,7 +1292,7 @@ impl App {
         self.check_link(&clip);
         // Not shared yet: how it would go up (reading its file is quick).
         let form = if self.links.get(&clip).is_none() { UploadForm::of(&clip) } else { None };
-        self.link_dialog = Some(Dialog { clip, error: None, note: None, views: None, copied: None, form });
+        self.link_dialog = Some(Dialog { clip, error: None, note: None, views: None, stops: None, revive: None, copied: None, form });
     }
 
     /// Copy the link of a clip that's shared.
@@ -1153,14 +1351,28 @@ impl App {
         Named { title: found.map(page_title).unwrap_or_default(), game: found.and_then(|c| c.folder.clone()) }
     }
 
-    /// Upload the clip for a link, made as `output` asks.
-    fn start_share(&mut self, clip: PathBuf, output: media::Output) {
+    /// Upload the clip for a link, made as `output` asks. One in cloud
+    /// storage has its link at once: nothing to upload.
+    fn start_share(&mut self, clip: PathBuf, output: media::Output, revive: Option<String>) {
         if self.link_jobs.iter().any(|j| j.clip == clip) {
             return;
         }
         let named = self.named(&clip);
+        // In the cloud (up from here, or only there): its link is there at
+        // once, nothing to upload.
+        let in_cloud = self.cloud.index.get(&clip).map(|e| e.id.clone()).or_else(|| self.clips.iter().find(|c| c.path == clip).and_then(|c| c.cloud.clone()));
+        if let Some(cloud_id) = in_cloud
+            && crate::account::token().is_some()
+        {
+            let version = Version::of(&clip);
+            self.start_link_job(clip, Doing::Sharing, None, false, move |_| {
+                let (id, url) = crate::cloud::link(&cloud_id)?;
+                Ok(Done::Shared(Link { id, url, shared: now(), named: Some(named), version, output: None, account: crate::account::email(), cloud: Some(cloud_id) }))
+            });
+            return;
+        }
         let file = clip.clone();
-        self.start_link_job(clip, Doing::Sharing, None, false, move |progress| share(&file, &named, &output, progress).map(Done::Shared));
+        self.start_link_job(clip, Doing::Sharing, None, false, move |progress| share(&file, &named, &output, progress, revive.as_deref()).map(Done::Shared));
     }
 
     /// Delete the clip from the server; its link stops working.
@@ -1202,7 +1414,8 @@ impl App {
         let due: Vec<Deleted> = self.links.deleted.iter().filter(|d| now_secs_since(d.at) >= UNDO_FOR).cloned().collect();
         for d in due {
             let clip = self.links.lib.join(&d.key);
-            if busy(self, &clip, &d.link.id) {
+            // An account's, signed out: it stops once signed in again.
+            if busy(self, &clip, &d.link.id) || d.link.locked().is_some() {
                 continue;
             }
             let id = Some(d.link.id.clone());
@@ -1212,7 +1425,13 @@ impl App {
         for (clip, link) in self.links.all() {
             // Gone from here some other way (renamed outside HasteClip, say):
             // its link stays as it is. Being saved: once it's done.
-            if !self.clips.iter().any(|c| c.path == clip) || self.renders.iter().any(|j| !j.as_new && j.source == clip) {
+            // Only in the cloud: its link is its cloud copy's, which goes
+            // along with it.
+            if !self.clips.iter().any(|c| c.path == clip && !c.cloud_only()) || self.renders.iter().any(|j| !j.as_new && j.source == clip) {
+                continue;
+            }
+            // An account's, signed out: brought up to date once signed in.
+            if link.locked().is_some() {
                 continue;
             }
             let named = self.named(&clip);
@@ -1224,6 +1443,18 @@ impl App {
             };
             let new_file = Some(had_version) != version;
             if !new_file && *had_named == named {
+                continue;
+            }
+            // A cloud clip's link: its new version comes with the clip's
+            // next backup (which moves the link to it). Once that's up, the
+            // link shows it.
+            if new_file && link.cloud.is_some() {
+                if self.cloud.index.get(&clip).is_some_and(|e| e.version == version && e.id != *link.cloud.as_ref().unwrap_or(&String::new())) {
+                    let id = self.cloud.index.get(&clip).map(|e| e.id.clone());
+                    self.links.set(&clip, Link { version, cloud: id, ..link });
+                } else if let Some(key) = self.links.key(&clip) {
+                    behind.insert(key);
+                }
                 continue;
             }
             if let Some(key) = self.links.key(&clip) {
@@ -1340,16 +1571,22 @@ impl App {
     fn link_checked(&mut self, clip: &Path, status: Option<Status>) {
         let dialog = self.link_dialog.as_mut().filter(|d| d.clip == clip);
         match status {
-            Some(Status::Shared { views }) => {
+            Some(Status::Shared { views, stops }) => {
                 if let Some(d) = dialog {
                     d.views = Some(views);
+                    d.stops = stops;
                 }
             }
-            Some(Status::Gone) => {
+            Some(Status::Gone(reason)) => {
+                let old = self.links.get(clip).map(|l| l.id.clone());
                 self.links.remove(clip);
+                let why = gone_words(reason.as_deref());
                 match dialog {
-                    Some(d) => d.note = Some(format!("{GONE}. Upload it again for a new link.")),
-                    None => self.toast_error(format!("{GONE}. Share it again for a new one")),
+                    Some(d) => {
+                        d.note = Some(why.to_owned());
+                        d.revive = old.filter(|_| reason.as_deref() == Some("unwatched"));
+                    }
+                    None => self.toast_error(why.trim_end_matches('.').to_owned()),
                 }
             }
             // The server can't be asked: the link stays as it is.
@@ -1376,7 +1613,21 @@ impl App {
         let link = self.links.get(&clip).cloned();
         let behind = updating.is_none() && self.links.behind(&clip);
         let Some(d) = &self.link_dialog else { return };
-        let (error, note, views) = (d.error.clone(), d.note.clone(), d.views);
+        let (error, note, views, stops) = (d.error.clone(), d.note.clone(), d.views, d.stops);
+        // An account's link this app can't change now (signed out), and
+        // whether links last for good here (a plan, and it's the account's).
+        let locked = link.as_ref().and_then(Link::locked);
+        let plan = self.account.plan().map(|p| p.name.clone());
+        let forever = plan.is_some() && link.as_ref().is_none_or(|l| l.account.as_deref() == self.account.email());
+        let watch_for = match (forever, stops.and_then(|t| t.duration_since(std::time::SystemTime::now()).ok())) {
+            (true, _) => format!("With {}, it never stops working.", plan.as_deref().unwrap_or("your plan")),
+            (false, Some(left)) if left < Duration::from_secs(14 * 24 * 60 * 60) => match left.as_secs() / (24 * 60 * 60) {
+                0 => "It stops working today unless someone watches it.".to_owned(),
+                1 => "It stops working tomorrow unless someone watches it.".to_owned(),
+                n => format!("It stops working in {n} days unless someone watches it."),
+            },
+            (false, _) => "A link nobody watches for 90 days stops working.".to_owned(),
+        };
         let copied = d.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         if copied {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1406,7 +1657,16 @@ impl App {
                     Some(n) => format!("Watched {n} times. "),
                     None => String::new(),
                 };
-                ui_kit::dialog_text(ui, &format!("{watched}Anyone with the link can watch it, in a browser or right in a chat. A link nobody watches for 90 days stops working."));
+                ui_kit::dialog_text(ui, &format!("{watched}Anyone with the link can watch it, in a browser or right in a chat. {watch_for}"));
+                if let Some(why) = &locked {
+                    ui.add_space(6.0);
+                    ui_kit::dialog_text(ui, why);
+                } else if plan.is_none() {
+                    ui.add_space(2.0);
+                    if Btn::ghost("Keep links working for good with a plan").small().show(ui).clicked() {
+                        pick = Some(Pick::Plans);
+                    }
+                }
                 // It follows the clip: a new version on its way, or waiting
                 // to be.
                 if let Some((sent, total, making, f, left)) = updating {
@@ -1443,6 +1703,10 @@ impl App {
                     ui_kit::dialog_text(ui, n);
                 }
                 ui_kit::dialog_text(ui, "Uploads the clip to HasteClip for a link that plays it in any browser, and right in chats. Anyone with the link can watch it, until you stop sharing.");
+                if let Some(plan) = &plan {
+                    ui.add_space(2.0);
+                    ui_kit::dialog_text(ui, &format!("With {plan}, its link never stops working."));
+                }
                 if let Some(f) = &mut form {
                     upload_form(ui, f);
                 }
@@ -1463,10 +1727,14 @@ impl App {
                     if ui.add(ui_kit::button("Done", false)).clicked() {
                         pick = Some(Pick::Close);
                     }
-                    if behind && ui.add(ui_kit::button("Try now", false).ghost()).clicked() {
+                    if behind && locked.is_none() && ui.add(ui_kit::button("Try now", false).ghost()).clicked() {
                         pick = Some(Pick::TryNow);
                     }
-                    if Btn::new(Kind::DangerText, "Stop sharing").tip("Deletes it from HasteClip: the link stops working for everyone").show(ui).clicked() {
+                    if locked.is_some() && !self.account.signed_in() && ui.add(ui_kit::button("Sign in", false).ghost()).clicked() {
+                        pick = Some(Pick::SignIn);
+                    }
+                    let stop = Btn::new(Kind::DangerText, "Stop sharing").tip("Deletes it from HasteClip: the link stops working for everyone").locked(locked.clone());
+                    if stop.show(ui).clicked() {
                         pick = Some(Pick::Stop);
                     }
                 } else if uploading.is_some() {
@@ -1505,7 +1773,8 @@ impl App {
                     d.error = None;
                     d.note = None;
                 }
-                self.start_share(clip, output);
+                let revive = self.link_dialog.as_ref().and_then(|d| d.revive.clone());
+                self.start_share(clip, output, revive);
             }
             Some(Pick::CancelUpload) => {
                 // Let go of it now; it stops (and its half on the server goes)
@@ -1515,6 +1784,8 @@ impl App {
                 }
             }
             Some(Pick::TryNow) => self.links.try_now(&clip),
+            Some(Pick::Plans) => self.open_plans(ctx),
+            Some(Pick::SignIn) => self.account.sign_in(ctx),
             Some(Pick::Copy) => {
                 if let Some(link) = &link {
                     ctx.copy_text(link.url.clone());
@@ -1769,7 +2040,7 @@ mod tests {
     fn links_follow_their_clip_and_are_saved() {
         let lib = std::env::temp_dir().join(format!("hc-links-{}", std::process::id()));
         std::fs::create_dir_all(&lib).unwrap();
-        let link = Link { id: "aB3xY9k2Qp".into(), url: "https://clips.hasteclip.com/aB3xY9k2Qp".into(), shared: 1, named: None, version: None, output: None };
+        let link = Link { id: "aB3xY9k2Qp".into(), url: "https://clips.hasteclip.com/aB3xY9k2Qp".into(), shared: 1, named: None, version: None, output: None, account: None, cloud: None };
         let mut links = Links::load(&lib);
         links.set(&lib.join("Game").join("Ace.mp4"), link.clone());
         links.follow(&lib.join("Game").join("Ace.mp4"), &lib.join("Ace!.mp4"));
@@ -1788,7 +2059,7 @@ mod tests {
     fn deleted_links_wait_for_undo() {
         let lib = std::env::temp_dir().join(format!("hc-links-gone-{}", std::process::id()));
         std::fs::create_dir_all(&lib).unwrap();
-        let link = Link { id: "aB3xY9k2Qp".into(), url: "u".into(), shared: 1, named: None, version: None, output: None };
+        let link = Link { id: "aB3xY9k2Qp".into(), url: "u".into(), shared: 1, named: None, version: None, output: None, account: None, cloud: None };
         let clip = lib.join("Game").join("Ace.mp4");
         let mut links = Links::load(&lib);
         links.set(&clip, link.clone());
@@ -1839,6 +2110,7 @@ mod tests {
             original: None,
             folder: rel.split_once('/').map(|(f, _)| f.to_owned()),
             kept_bytes: 0,
+            cloud: None,
         };
         assert_eq!(page_title(&clip("osu!/clip_2026-10-19_23-28-15.mp4")), "osu! clip");
         assert_eq!(page_title(&clip("Counter-Strike 2/clip_2026-10-19_23-28-15 - 3 kills on Mirage.mp4")), "3 kills on Mirage");
@@ -2118,6 +2390,79 @@ mod tests {
         assert_eq!(backoff(20), Duration::from_secs(30 * 60));
     }
 
+    /// A cloud clip's lighter version: 720p at about 5 Mbit/s for a clip as
+    /// recorded by default, under 100 MB for chats while it can be, and
+    /// none for a clip that's already that light.
+    #[test]
+    fn the_lighter_version_is_720p_and_light() {
+        let mix = vec![media::AudioStream { index: 0, title: Some("Mix".into()), in_mix: true }];
+        let clip = |duration: f64, width: u32, height: u32, codec: media::VideoCodec, kbps: u32| media::ClipInfo { duration, fps: 60.0, width, height, codec, video_kbps: Some(kbps), audio: mix.clone(), id: None, bt601: false };
+        let bytes = |i: &media::ClipInfo| (f64::from(i.video_kbps.unwrap_or(0) + 192) * 1000.0 / 8.0 * i.duration) as u64;
+        let light = |i: &media::ClipInfo| light_output(i, bytes(i));
+
+        // A minute at 1440p and 40 Mbit/s (the default): 720p, 5 Mbit/s.
+        let minute = clip(60.0, 2560, 1440, media::VideoCodec::H264, 40_000);
+        let o = light(&minute).expect("it needs one");
+        assert_eq!((o.codec, o.height, o.video_kbps, o.max_mb, o.mix_only), (Some(media::OutputCodec::H264), Some(720), Some(5000), Some(LINK_MAX_MB), true));
+        assert_eq!(o.size(&minute), (1280, 720));
+        // Standing, it's 720 across.
+        let standing = clip(60.0, 1080, 1920, media::VideoCodec::H264, 40_000);
+        assert_eq!(light(&standing).unwrap().size(&standing), (720, 1280));
+        // Already light: none. AV1, however light: one every browser plays.
+        assert!(light(&clip(30.0, 1280, 720, media::VideoCodec::H264, 3000)).is_none());
+        assert!(light(&clip(30.0, 1280, 720, media::VideoCodec::Av1, 3000)).is_some());
+        // 720p, but heavy: a lighter bitrate at the same picture.
+        let heavy = clip(30.0, 1280, 720, media::VideoCodec::H264, 20_000);
+        assert_eq!(light(&heavy).map(|o| (o.size(&heavy), o.video_kbps)), Some(((1280, 720), Some(5000))));
+        // Ten minutes: still under 100 MB for chats, so a smaller picture
+        // carries the bitrate that fits.
+        let ten = clip(600.0, 2560, 1440, media::VideoCodec::H264, 40_000);
+        let o = light(&ten).unwrap();
+        assert_eq!(o.max_mb, Some(LINK_MAX_MB));
+        assert!(o.height.is_some_and(|h| h < 720), "{o:?}");
+        assert!(o.estimate_bytes(&ten, &media::Edit { output: o, ..media::Edit::new(&ten) }).unwrap() < u64::from(LINK_MAX_MB) << 20);
+        // Half an hour fits no chat: 720p at 5 Mbit/s all the same (its
+        // backup used to fail, trying to fit 100 MB).
+        let long = clip(1800.0, 1920, 1080, media::VideoCodec::H264, 40_000);
+        let o = light(&long).unwrap();
+        assert_eq!((o.height, o.video_kbps), (Some(720), Some(5000)));
+        assert!(o.max_mb.is_some_and(|mb| mb > LINK_MAX_MB));
+        assert_eq!(o.video_kbps_for(&long, &media::Edit { output: o, ..media::Edit::new(&long) }), Some(5000));
+    }
+
+    /// Made for real: H.264 at 720p, the clip's own frame rate, with its
+    /// mix and nothing else, its index at the front.
+    #[test]
+    fn the_lighter_version_is_made_for_browsers() {
+        let dir = std::env::temp_dir().join(format!("hc-light-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("Clip.mp4");
+        let made = media::ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=3:size=2560x1440:rate=60", "-f", "lavfi", "-i", "sine=f=440:d=3", "-f", "lavfi", "-i", "sine=f=880:d=3"])
+            .args(["-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "40M", "-c:a", "aac", "-metadata:s:a:0", "title=Mix", "-shortest"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        if !made.success() {
+            // An ffmpeg without x264 (an LGPL build) can't make the test clip.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let info = media::probe(&clip).unwrap();
+        let size = std::fs::metadata(&clip).unwrap().len();
+        let progress = Progress::default();
+        let light = light_version(&clip, &info, size, &dir, &progress).unwrap().expect("a 1440p clip at 40 Mbit/s gets one");
+        let got = media::probe(&light).unwrap();
+        let bytes = std::fs::read(&light).unwrap();
+        let at = |tag: &[u8]| bytes.windows(4).position(|w| w == tag).unwrap();
+        let faststart = at(b"moov") < at(b"mdat");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((got.codec, got.width, got.height, got.audio.len()), (media::VideoCodec::H264, 1280, 720, 1));
+        assert!((got.fps - 60.0).abs() < 0.5, "{}", got.fps);
+        assert!(faststart);
+        assert!(progress.making.load(Ordering::Relaxed));
+    }
+
     #[test]
     fn the_web_copy_is_a_faststart_mp4_with_the_mix_and_no_tags() {
         let dir = std::env::temp_dir().join(format!("hc-webcopy-{}", std::process::id()));
@@ -2173,11 +2518,11 @@ mod tests {
         assert!(made.success());
         let progress = Progress::default();
         let named = Named { title: "End to end".into(), game: Some("Test Game".into()) };
-        let link = share(&clip, &named, &default_output(), &progress).unwrap();
+        let link = share(&clip, &named, &default_output(), &progress, None).unwrap();
         assert!(link.url.ends_with(&link.id), "{link:?}");
         assert_eq!((link.named.as_ref(), link.version), (Some(&named), Version::of(&clip)));
         assert_eq!(progress.sent.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
-        assert_eq!(status(&link), Some(Status::Shared { views: 0 }));
+        assert!(matches!(status(&link), Some(Status::Shared { views: 0, .. })));
 
         // The video comes from the bucket, by way of the link.
         let mut res = ureq::get(format!("{}.mp4", link.url)).header("Range", "bytes=0-11").call().unwrap();
@@ -2227,7 +2572,7 @@ mod tests {
         assert!(page.contains(".mp4?v=2"), "the page links the new version");
 
         unshare(&link).unwrap();
-        assert_eq!(status(&link), Some(Status::Gone));
+        assert!(matches!(status(&link), Some(Status::Gone(_))));
         assert_eq!(ureq::get(&link.url).config().http_status_as_error(false).build().call().unwrap().status(), 404);
         let _ = std::fs::remove_dir_all(&dir);
     }

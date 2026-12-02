@@ -673,7 +673,9 @@ impl Player {
 
         let use_proxy = crate::proxy::needs_proxy(&info);
         let video = if use_proxy { None } else { open_video(ctx, source, info.fps) };
-        let proxy = video.is_none().then(|| Proxy::build(ctx, source, info.fps, total_frames(&info)));
+        // Played from the cloud: no proxy (it would read the whole clip again
+        // while its copy comes down; the player moves onto that).
+        let proxy = (video.is_none() && !media::is_url(source)).then(|| Proxy::build(ctx, source, info.fps, total_frames(&info)));
         // `HASTECLIP_SCRUB_ENGINE=0`: scrub through the playback decoder
         // instead, to compare (as it does where the engine can't start).
         #[cfg(hw_decode)]
@@ -1180,7 +1182,7 @@ impl Player {
         }
         // The hardware decoder broke (or can't read this file): scrub from a
         // proxy after all.
-        if self.proxy.is_none() && self.hw().is_none() {
+        if self.proxy.is_none() && self.hw().is_none() && !media::is_url(&self.source) {
             self.proxy = Some(Proxy::build(ctx, &self.source, self.info.fps, total_frames(&self.info)));
             #[cfg(hw_decode)]
             {

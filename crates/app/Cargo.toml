@@ -34,6 +34,9 @@ raw-window-handle = "0.6"
 rfd = "0.17.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+# Signing in (account.rs): PKCE's SHA-256, everywhere; checking downloaded
+# updates on macOS and Linux too.
+sha2 = "0.11"
 trash = "5"
 # "HasteClip that" (voice.rs): runs its small ONNX models, pure Rust.
 tract-onnx = "0.23.8"
@@ -42,6 +45,7 @@ discord-rich-presence = "1.1.0"
 ureq = { version = "3.4.2", features = ["json"] }
 zip = { version = "9.0.1", default-features = false }
 egui-phosphor = { version = "0.14", default-features = false, features = ["fill", "regular"] }
+aes-gcm = "0.10"
 
 # Dragging a clip out of the window as a file. Its Linux side needs a GTK
 # window, which eframe doesn't have.
@@ -65,7 +69,6 @@ zbus = { version = "5", default-features = false, features = ["async-io"] }
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 pollster = "1"
-sha2 = "0.11"
 
 # Windows-only: drawing decoded frames straight from the GPU (gpu_frames.rs).
 [target.'cfg(windows)'.dependencies]
@@ -85,8 +88,8 @@ objc2-io-surface = { version = "0.3.2", default-features = false, features = ["s
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "objc2-io-surface"] }
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSString", "NSURL", "NSGeometry", "NSFileManager", "NSError"] }
 objc2-app-kit = { version = "0.3.2", features = ["NSSharingService", "NSView", "NSResponder", "NSWindow", "NSToolbar", "NSButton", "NSControl", "NSEvent", "NSApplication", "NSRunningApplication"] }
-# Checking a downloaded update (update_mac.rs).
-sha2 = "0.11"
+# The account's token in the Keychain (account.rs).
+security-framework = "3"
 # Shortcuts while a game holds the screen: a listen-only key tap (key_tap.rs).
 objc2-core-foundation = { version = "0.3.2", features = ["CFMachPort", "CFRunLoop"] }
 objc2-core-graphics = { version = "0.3.2", features = ["CGEvent", "CGEventTypes"] }
@@ -107,6 +110,7 @@ windows = { version = "0.62", features = [
     "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

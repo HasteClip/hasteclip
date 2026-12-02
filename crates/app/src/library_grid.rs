@@ -78,6 +78,8 @@ pub struct Shown {
     pub any_shots: bool,
     /// How many of the library's clips are shared with a link.
     pub shared: usize,
+    /// How many are only in the cloud (the rest are on this computer).
+    pub cloud_only: usize,
     /// The clips shown, in order (indices into the library's list).
     pub clips: Vec<usize>,
     pub groups: Vec<Group>,
@@ -186,6 +188,7 @@ impl Shown {
         self.found = (found_clips, found_shots);
         self.any_shots = clips.iter().any(Clip::is_image);
         self.shared = clips.iter().filter(|c| inp.links.get(&c.path).is_some()).count();
+        self.cloud_only = clips.iter().filter(|c| c.cloud_only()).count();
         self.clips = shown;
         let (games, collections) = views(clips, inp.collections, &sets);
         self.games = games;
@@ -601,6 +604,7 @@ mod tests {
             original: None,
             folder: Some(folder.into()),
             kept_bytes: 0,
+            cloud: None,
         }
     }
 

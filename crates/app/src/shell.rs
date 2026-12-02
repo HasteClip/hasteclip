@@ -342,6 +342,10 @@ pub enum ToastAction {
     UndoSources,
     /// Stop the import from other apps that's running.
     CancelTransfer,
+    /// Bring these clips, only in the cloud, to this computer.
+    Download(Vec<std::path::PathBuf>),
+    /// Bring these cloud clips back out of Recently deleted (by id).
+    Restore(Vec<String>),
 }
 
 #[derive(Clone)]
@@ -401,6 +405,7 @@ impl App {
         if let Some(choice) = feedback.and_then(|r| crate::feedback::item(ui, r)) {
             self.feedback(ui.ctx(), choice);
         }
+
         // Dragging the empty rail moves the window (it has no title bar).
         let rest = Rect::from_min_max(Pos2::new(rect.left(), rect.top()), Pos2::new(rect.right(), top - 4.0));
         drag_window_area(ui, rest, "rail_top");
@@ -915,6 +920,13 @@ impl App {
                 ToastAction::CopyLink(clip) => self.copy_link(&clip),
                 ToastAction::UndoSources => self.undo_arrangement(),
                 ToastAction::CancelTransfer => self.cancel_transfer(),
+                ToastAction::Download(clips) => self.download_clips(&clips),
+                ToastAction::Restore(ids) => {
+                    let ctx = self.ctx();
+                    for id in ids {
+                        self.restore(&ctx, id);
+                    }
+                }
             }
         }
     }

@@ -124,6 +124,11 @@ impl Thumbs {
             self.ready.retain(|_, (_, used)| now.duration_since(*used) < UNUSED);
         }
         let key = key(clip);
+        // Only in the cloud: nothing here to make it from; its picture comes
+        // from the cloud ([`Thumbs::put`]).
+        if clip.cloud_only() && !self.ready.contains_key(&key) && !jpeg_path(key).exists() {
+            return None;
+        }
         if !self.ready.contains_key(&key) && self.pending.insert(key) {
             let _ = self.job_tx.send((key, clip.path.clone()));
         }
@@ -142,6 +147,9 @@ impl Thumbs {
         let key = key(clip);
         if let Some(s) = self.smalls.get(&key) {
             return Some(s.clone());
+        }
+        if clip.cloud_only() && !jpeg_path(key).exists() {
+            return None;
         }
         if !self.ready.contains_key(&key) && self.pending.insert(key) {
             let _ = self.job_tx.send((key, clip.path.clone()));
@@ -170,6 +178,33 @@ impl Thumbs {
     pub fn lengths_version(&self) -> u64 {
         self.lengths_version
     }
+}
+
+impl Thumbs {
+    /// A clip's picture and length, from elsewhere (a clip only in the
+    /// cloud): kept as if made here.
+    pub fn put(&mut self, clip: &Clip, jpeg: &[u8], length: Option<Duration>) {
+        let key = key(clip);
+        let _ = std::fs::create_dir_all(cache_dir());
+        if std::fs::write(jpeg_path(key), jpeg).is_err() {
+            return;
+        }
+        if let Some(d) = length {
+            let _ = std::fs::write(cache_dir().join(format!("{key:016x}.dur")), d.as_secs_f64().to_string());
+            self.durations.remove(&key);
+        }
+        self.ready.remove(&key);
+        self.pending.remove(&key);
+    }
+}
+
+/// A picture as the library's cards have them: [`WIDTH`] wide at most, as a
+/// JPEG. `None` if it isn't a picture.
+pub fn small_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width() > WIDTH { img.resize(WIDTH, WIDTH * img.height() / img.width().max(1), image::imageops::FilterType::Triangle) } else { img };
+    let rgba = img.to_rgba8();
+    media::encode_jpeg(rgba.as_raw(), rgba.width() as u16, rgba.height() as u16, 85)
 }
 
 /// The cached thumbnail JPEG for `clip`, if it's been generated.

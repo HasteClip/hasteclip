@@ -77,7 +77,8 @@ impl App {
         let mut folders: Vec<String> = games.iter().filter_map(|c| if let Filter::Folder(f) = &c.filter { Some(f.clone()) } else { None }).collect();
         folders.sort_by_key(|f| f.to_lowercase());
 
-        let mut action = self.selection_keys(ui);
+        // Recently deleted picks its own (see `deleted_page`).
+        let mut action = if self.library_filter == Filter::Deleted { None } else { self.selection_keys(ui) };
         if let Some(a) = self.follow_drag(ui.ctx()) {
             action = Some(a);
         }
@@ -94,6 +95,17 @@ impl App {
         let page = Rect::from_min_max(Pos2::new(page_left, full.top()), full.max);
         let mut page_ui = ui.new_child(egui::UiBuilder::new().max_rect(page).layout(egui::Layout::top_down(egui::Align::Min)));
 
+        // Recently deleted: a page of its own, with the panel beside it.
+        if self.library_filter == Filter::Deleted {
+            self.deleted_page(&mut page_ui);
+            let mut action = None;
+            if full.width() >= PANEL_FROM {
+                let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel).layout(egui::Layout::top_down(egui::Align::Min)));
+                action = self.panel(&mut panel_ui, &games, &collections);
+            }
+            self.do_action(ui.ctx(), frame, action, &[]);
+            return;
+        }
         if empty_library {
             self.empty_state(&mut page_ui);
             return;
@@ -397,6 +409,9 @@ impl App {
             .to_owned(),
             Filter::All => "All clips".to_owned(),
             Filter::Shared => "Shared".to_owned(),
+            Filter::Here => "On this computer".to_owned(),
+            Filter::CloudOnly => "Only in the cloud".to_owned(),
+            Filter::Deleted => "Recently deleted".to_owned(),
             Filter::Loose => "Other".to_owned(),
             Filter::Folder(name) => name.clone(),
             Filter::Collection(id) => self.collections.get(id).map(|c| c.name.clone()).unwrap_or_default(),
@@ -465,8 +480,12 @@ impl App {
         let card = Rect::from_min_max(Pos2::new(inner.left(), head.bottom()), inner.max);
         let view = self.glass_view;
         crate::glass::paint(ui, card, self, view);
-        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(card.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
-        cui.set_clip_rect(card.intersect(ui.clip_rect()));
+        // With cloud storage, the library's backup in a line along its foot.
+        let summary = self.backup_summary();
+        let foot_h = if summary.is_some() { 36.0 } else { 0.0 };
+        let views = Rect::from_min_max(card.min, Pos2::new(card.right(), card.bottom() - foot_h));
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(views.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+        cui.set_clip_rect(views.intersect(ui.clip_rect()));
         egui::ScrollArea::vertical().id_salt("library_panel_scroll").auto_shrink([false, false]).show(&mut cui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let all = View { filter: Filter::All, label: if self.shown.any_shots { "All" } else { "All clips" }.into(), count: self.clips.len() };
@@ -477,6 +496,22 @@ impl App {
             if self.shown.shared > 0 {
                 let shared = View { filter: Filter::Shared, label: "Shared".into(), count: self.shown.shared };
                 if let Some(a) = self.filter_row(ui, &shared) {
+                    action = Some(a);
+                }
+            }
+            // Where they are, while some are here and some only in the cloud
+            // (or one's showing).
+            for view in self.where_views() {
+                if let Some(a) = self.filter_row(ui, &view) {
+                    action = Some(a);
+                }
+            }
+            // Clips deleted from the cloud, while there are any (or it's
+            // showing).
+            let deleted = self.cloud.deleted_count();
+            if deleted > 0 || self.library_filter == Filter::Deleted {
+                let view = View { filter: Filter::Deleted, label: "Recently deleted".into(), count: deleted };
+                if let Some(a) = self.filter_row(ui, &view) {
                     action = Some(a);
                 }
             }
@@ -511,7 +546,36 @@ impl App {
                 });
             }
         });
+        if let Some((glyph, words, tip, warn)) = summary {
+            let foot = Rect::from_min_max(Pos2::new(card.left(), card.bottom() - foot_h), card.max).shrink2(vec2(6.0, 4.0));
+            ui.painter().hline(foot.x_range().shrink(6.0), foot.top() - 2.0, Stroke::new(1.0, p.line));
+            let resp = ui.interact(foot, ui.id().with("backup_line"), Sense::click());
+            let hv = theme::toggle(ui.ctx(), resp.id.with("hv"), resp.hovered(), theme::FAST);
+            if hv > 0.0 {
+                ui.painter().rect_filled(foot, ui_kit::RADIUS, theme::fade(p.sb_hover, hv));
+            }
+            let mut job = egui::text::LayoutJob::default();
+            job.append(glyph, 0.0, egui::TextFormat::simple(theme::font(13.0, W::Regular), if warn { p.warn } else { p.text3 }));
+            job.append(&format!("  {words}"), 0.0, egui::TextFormat::simple(theme::font(12.5, W::Regular), theme::mix(p.text3, p.text2, hv)));
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(Pos2::new(foot.left() + 10.0, foot.center().y - g.size().y / 2.0), g, p.text3);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                action = Some(Action::CloudSettings);
+            }
+        }
         action
+    }
+
+    /// The views of where clips are, on this computer and only in the
+    /// cloud: while there are some of each, or one of them is showing.
+    fn where_views(&self) -> Vec<View> {
+        let cloud = self.shown.cloud_only;
+        let here = self.clips.len() - cloud;
+        let showing = matches!(self.library_filter, Filter::Here | Filter::CloudOnly);
+        if !showing && (here == 0 || cloud == 0) {
+            return Vec::new();
+        }
+        vec![View { filter: Filter::Here, label: "On this computer".into(), count: here }, View { filter: Filter::CloudOnly, label: "Only in the cloud".into(), count: cloud }]
     }
 
     /// One filter: its picture, name and number of clips. The chosen one is
@@ -572,6 +636,9 @@ impl App {
             Filter::Shared => {
                 p.text(rect.center(), Align2::CENTER_CENTER, icon::LINK, FontId::proportional(18.0), color);
             }
+            Filter::Deleted => bare(egui_phosphor::fill::TRASH, 17.0),
+            Filter::Here => bare(egui_phosphor::fill::DESKTOP, 17.0),
+            Filter::CloudOnly => bare(egui_phosphor::fill::CLOUD, 18.0),
             Filter::Loose => bare(egui_phosphor::fill::FOLDER_SIMPLE, 17.0),
             Filter::Folder(name) => match self.folder_icon(ui.ctx(), name) {
                 Some(tex) => {
@@ -610,7 +677,7 @@ impl App {
             return false;
         }
         let label = match filter {
-            Filter::All | Filter::Shared => return false,
+            Filter::All | Filter::Shared | Filter::Deleted | Filter::Here | Filter::CloudOnly => return false,
             Filter::Collection(id) if drag.files.iter().all(|p| self.collections.contains(id, p)) => return false,
             Filter::Collection(id) => format!("Add to {}", self.collections.get(id).map(|c| c.name.clone()).unwrap_or_default()),
             Filter::Folder(_) | Filter::Loose => {
@@ -721,6 +788,13 @@ impl App {
             pick(ui, &all);
             if self.shown.shared > 0 {
                 pick(ui, &View { filter: Filter::Shared, label: "Shared".into(), count: self.shown.shared });
+            }
+            for view in self.where_views() {
+                pick(ui, &view);
+            }
+            let deleted = self.cloud.deleted_count();
+            if deleted > 0 {
+                pick(ui, &View { filter: Filter::Deleted, label: "Recently deleted".into(), count: deleted });
             }
             if !games.is_empty() {
                 ui_kit::menu_sep(ui);
@@ -933,6 +1007,10 @@ impl App {
         let is_new = self.last_saved.as_ref().is_some_and(|(path, at)| *path == clip.path && at.elapsed() < NEW_FOR) && !self.seen_new.contains(&clip.path);
         let selected = self.selection.paths.contains(&clip.path);
         let ctx = ui.ctx().clone();
+        // Only in the cloud: its picture comes from there.
+        if clip.cloud_only() {
+            self.want_cloud_thumb(&ctx, clip);
+        }
         let thumb = self.thumbs.get(&ctx, clip);
         let tex = thumb.and_then(|t| t.texture.clone());
         let duration = thumb.and_then(|t| t.duration);
@@ -952,7 +1030,7 @@ impl App {
         }
         let image = clip.is_image();
         // Rested on: it plays, after a moment (while nothing's dragged or saved).
-        if hovered && render.is_none() && self.card_drag.is_none() && !image {
+        if hovered && render.is_none() && self.card_drag.is_none() && !image && !clip.cloud_only() {
             crate::hover_play::HoverPlay::hovering(&mut self.hover_play, &clip.path);
             self.hover_seen = true;
         }
@@ -1016,10 +1094,25 @@ impl App {
                 painter.rect_filled(bar, 0, Color32::from_white_alpha(46));
                 painter.rect_filled(Rect::from_min_max(bar.min, Pos2::new(bar.left() + bar.width() * f, bar.bottom())), 0, Color32::WHITE);
             }
+            let mut left = thumb_rect.left() + 7.0;
             if let Some((text, tip)) = mark {
                 let r = pill(&painter, thumb_rect.left_bottom() + vec2(7.0, -7.0), Align2::LEFT_BOTTOM, &text);
+                left = r.right() + 5.0;
                 if ui.interact(r, resp.id.with("link"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
                     action = Some(Action::Share(clip.path.clone(), crate::library::ShareChoice::Link));
+                }
+            }
+            // With cloud storage, only what isn't as usual: going up or coming
+            // down (how far, and a bar), waiting, or not backed up (why).
+            if let Some(m) = self.cloud_mark(clip) {
+                let at = Pos2::new(left, thumb_rect.bottom() - 7.0);
+                let r = pill_marked(&painter, at, Align2::LEFT_BOTTOM, m.glyph, if m.warn { p.warn } else { Color32::WHITE }, &m.words);
+                ui.interact(r, resp.id.with("cloud"), Sense::hover()).on_hover_text(m.tip);
+                if let Some(f) = m.progress {
+                    let bar = Rect::from_min_max(Pos2::new(thumb_rect.left(), thumb_rect.bottom() - 3.0), thumb_rect.max);
+                    painter.rect_filled(bar, 0, Color32::from_white_alpha(46));
+                    painter.rect_filled(Rect::from_min_max(bar.min, Pos2::new(bar.left() + bar.width() * f, bar.bottom())), 0, Color32::WHITE);
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
                 }
             }
         }
@@ -1052,7 +1145,7 @@ impl App {
             let sr = overlay_icon(&mut qui, icon::EXPORT, true, "Share");
             let sr = egui::Response { id: share_id, ..sr };
             let linked = self.links.get(&clip.path).is_some();
-            if let Some(c) = ui_kit::menu_popup(&sr, false, 250.0, |ui| share_items(ui, sr.rect.left_bottom(), linked, image)).flatten() {
+            if let Some(c) = ui_kit::menu_popup(&sr, false, 250.0, |ui| share_items(ui, sr.rect.left_bottom(), linked, image, clip.cloud_only())).flatten() {
                 action = Some(Action::Share(clip.path.clone(), c));
             }
         }
@@ -1112,6 +1205,11 @@ impl App {
         } else {
             when
         };
+        // Where it is, with cloud storage (its card doesn't say).
+        let size_tip = match self.where_tip(clip) {
+            Some(place) => format!("{size_tip}\n{place}"),
+            None => size_tip,
+        };
         ui.interact(size_rect, resp.id.with("size"), Sense::hover()).on_hover_text(size_tip);
 
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1163,22 +1261,48 @@ impl App {
                     }
                 });
             }
+            let chosen: Vec<clips::Clip> = self.clips.iter().filter(|c| paths.contains(&c.path)).cloned().collect();
+            let any_cloud_only = chosen.iter().any(clips::Clip::cloud_only);
             if !paths.iter().any(|p| clips::is_image(p))
+                && !any_cloud_only
                 && Item::new(format!("Export {n} clips…")).icon(icon::PACKAGE).tip("To a file with their originals, markers and collections, to import into HasteClip on another computer").show(ui).clicked()
             {
                 action = Some(Action::Export(paths.clone()));
             }
-            if !paths.iter().all(|p| clips::is_image(p))
+            if chosen.iter().any(|c| !c.is_image() && !c.cloud_only())
                 && Item::new("Free up space…").icon(icon::HARD_DRIVE).tip(FREE_UP_TIP).show(ui).clicked()
             {
-                action = Some(Action::FreeUp(paths.clone()));
+                action = Some(Action::FreeUp(chosen.iter().filter(|c| !c.cloud_only()).map(|c| c.path.clone()).collect()));
+            }
+            // The cloud: down, up, or the room here freed.
+            let only_cloud: Vec<PathBuf> = chosen.iter().filter(|c| c.cloud_only()).map(|c| c.path.clone()).collect();
+            if !only_cloud.is_empty() && Item::new(format!("Download {}", count_words(only_cloud.len(), 0))).icon(icon::CLOUD_ARROW_DOWN).tip("Keep them on this computer").show(ui).clicked() {
+                action = Some(Action::Download(only_cloud));
+            }
+            let up: Vec<&clips::Clip> = chosen.iter().filter(|c| self.can_keep_only_in_cloud(c)).collect();
+            if !up.is_empty() {
+                let frees = clips::human_bytes(up.iter().map(|c| c.size_bytes + c.kept_bytes).sum());
+                if Item::new(format!("Keep {} only in the cloud", count_words(up.len(), 0))).icon(icon::CLOUD).tip(format!("Frees {frees} on this computer. They stay in your library, and play from the cloud")).show(ui).clicked() {
+                    action = Some(Action::KeepOnlyInCloud(up.iter().map(|c| c.path.clone()).collect()));
+                }
+            }
+            let to_back_up: Vec<PathBuf> = chosen.iter().filter(|c| self.can_back_up_clip(c)).map(|c| c.path.clone()).collect();
+            if !to_back_up.is_empty() && Item::new(format!("Back up {}", count_words(to_back_up.len(), 0))).icon(icon::CLOUD_ARROW_UP).tip("To your cloud storage").show(ui).clicked() {
+                action = Some(Action::BackUp(to_back_up));
+            }
+            // Out of the cloud (where they're kept, not deleted): only if
+            // every one of them stays somewhere.
+            if chosen.iter().all(|c| self.can_delete_from_cloud(c))
+                && Item::new(format!("Remove {} from cloud", count_words(n, 0))).icon(icon::CLOUD_X).tip("Frees their cloud storage. They stay on the computers that have them").show(ui).clicked()
+            {
+                action = Some(Action::DeleteFromCloud(paths.clone()));
             }
             ui_kit::menu_sep(ui);
             if Item::new("Deselect all").icon(icon::X_CIRCLE).show(ui).clicked() {
                 action = Some(Action::Deselect);
             }
             ui_kit::menu_sep(ui);
-            if Item::new(self.delete_label(Some(n))).icon(icon::TRASH).danger().show(ui).clicked() {
+            if Item::new(self.delete_word(&paths)).icon(icon::TRASH).danger().tip_opt(self.delete_tip(&paths)).show(ui).clicked() {
                 action = Some(Action::TrashSelected);
             }
             return action;
@@ -1196,8 +1320,9 @@ impl App {
         ui_kit::menu_sep(ui);
         let at = ui.ctx().pointer_latest_pos().unwrap_or_default();
         let linked = self.links.get(&clip.path).is_some();
+        let cloud_only = clip.cloud_only();
         ui_kit::submenu(ui, Item::new("Share").icon(icon::EXPORT), |ui| {
-            if let Some(c) = share_items(ui, at, linked, image) {
+            if let Some(c) = share_items(ui, at, linked, image, cloud_only) {
                 action = Some(Action::Share(clip.path.clone(), c));
             }
         });
@@ -1219,19 +1344,39 @@ impl App {
             });
         }
         ui_kit::menu_sep(ui);
-        if Item::new(if image { "Open in another app" } else { "Open in another player" }).icon(icon::ARROW_SQUARE_OUT).show(ui).clicked() {
+        if cloud_only {
+            if Item::new("Download").icon(icon::CLOUD_ARROW_DOWN).tip("Keep it on this computer").show(ui).clicked() {
+                action = Some(Action::Download(vec![clip.path.clone()]));
+            }
+        } else if Item::new(if image { "Open in another app" } else { "Open in another player" }).icon(icon::ARROW_SQUARE_OUT).show(ui).clicked() {
             action = Some(Action::OpenExternal(clip.path.clone()));
         }
         let selected = self.selection.paths.contains(&clip.path);
         if Item::new(if selected { "Deselect" } else { "Select" }).icon(icon::CHECK_CIRCLE).show(ui).clicked() {
             action = Some(Action::Select { path: clip.path.clone(), range: false });
         }
-        if !image && Item::new("Free up space…").icon(icon::HARD_DRIVE).tip(FREE_UP_TIP).show(ui).clicked() {
+        if !image && !cloud_only && Item::new("Free up space…").icon(icon::HARD_DRIVE).tip(FREE_UP_TIP).show(ui).clicked() {
             action = Some(Action::FreeUp(vec![clip.path.clone()]));
+        }
+        if self.can_keep_only_in_cloud(clip) {
+            let frees = clips::human_bytes(clip.size_bytes + clip.kept_bytes);
+            if Item::new("Keep only in the cloud").icon(icon::CLOUD).tip(format!("Frees {frees} on this computer. It stays in your library, and plays from the cloud")).show(ui).clicked() {
+                action = Some(Action::KeepOnlyInCloud(vec![clip.path.clone()]));
+            }
+        } else if self.can_back_up_clip(clip) && Item::new("Back up").icon(icon::CLOUD_ARROW_UP).tip("To your cloud storage").show(ui).clicked() {
+            action = Some(Action::BackUp(vec![clip.path.clone()]));
+        }
+        // Out of the cloud: where it's kept, beside its opposite (it stays
+        // in the library), not a delete.
+        if self.can_delete_from_cloud(clip)
+            && Item::new("Remove from cloud").icon(icon::CLOUD_X).tip(format!("Frees its cloud storage. It stays on {}", self.kept_on(clip))).show(ui).clicked()
+        {
+            action = Some(Action::DeleteFromCloud(vec![clip.path.clone()]));
         }
         ui_kit::menu_sep(ui);
         let del_key = Some(vec![if cfg!(target_os = "macos") { icon::BACKSPACE.to_owned() } else { "Del".to_owned() }]);
-        if Item::new(self.delete_label(None)).icon(icon::TRASH).danger().keys(del_key).show(ui).clicked() {
+        let one = std::slice::from_ref(&clip.path);
+        if Item::new(self.delete_word(one)).icon(icon::TRASH).danger().keys(del_key).tip_opt(self.delete_tip(one)).show(ui).clicked() {
             action = Some(Action::Trash(clip.path.clone()));
         }
         action
@@ -1355,8 +1500,17 @@ impl App {
                             if !selected.iter().all(|p| clips::is_image(p)) && Btn::ghost("Free up space").with_icon(icon::HARD_DRIVE).small().tip(FREE_UP_TIP).show(ui).clicked() {
                                 action = Some(Action::FreeUp(selected.clone()));
                             }
-                            let label = if self.settings.delete_permanently { format!("Delete {n}") } else { format!("Move {n} to {}", crate::store::bin_name()) };
-                            if Btn::new(Kind::DangerText, label).with_icon(icon::TRASH).small().show(ui).clicked() {
+                            // In the cloud, or deleted for good: Delete (its tip says where from).
+                            let label = if self.settings.delete_permanently || selected.iter().any(|p| self.in_places(p)) {
+                                format!("Delete {n}")
+                            } else {
+                                format!("Move {n} to {}", crate::store::bin_name())
+                            };
+                            let mut delete = Btn::new(Kind::DangerText, label).with_icon(icon::TRASH).small();
+                            if let Some(tip) = self.delete_tip(&selected) {
+                                delete = delete.tip(tip);
+                            }
+                            if delete.show(ui).clicked() {
                                 action = Some(Action::TrashSelected);
                             }
                         });
@@ -1383,7 +1537,15 @@ impl App {
                 }
             }
             Action::Share(p, choice) => self.share(frame, p, choice),
-            Action::DragOut(files, preview) => self.drag_out(ctx, frame, files, preview),
+            // Only what's here goes out: a clip only in the cloud is a
+            // Download away (the button's on the toast).
+            Action::DragOut(files, preview) => {
+                let (there, here): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| self.clips.iter().any(|c| &c.path == p && c.cloud_only()));
+                if !here.is_empty() {
+                    self.drag_out(ctx, frame, here, preview);
+                }
+                self.only_in_cloud_toast(there);
+            }
             Action::StartDrag(files, clip) => {
                 theme::unborn(ctx, egui::Id::new("drag_ghost"));
                 self.card_drag = Some(CardDrag { files, clip, target: None });
@@ -1392,7 +1554,7 @@ impl App {
                 DropOn::View(Filter::Folder(f)) => self.move_clips(ctx, &files, Some(f)),
                 DropOn::View(Filter::Loose) => self.move_clips(ctx, &files, None),
                 DropOn::View(Filter::Collection(id)) => self.put_in_collection(&files, &id, true),
-                DropOn::View(Filter::All | Filter::Shared) => {}
+                DropOn::View(Filter::All | Filter::Shared | Filter::Deleted | Filter::Here | Filter::CloudOnly) => {}
                 DropOn::NewCollection => self.new_collection_with(files),
             },
             Action::Edit(p) => self.open_editor(p),
@@ -1403,6 +1565,9 @@ impl App {
                 let paths: Vec<PathBuf> = self.clips.iter().filter(|c| self.selection.paths.contains(&c.path)).map(|c| c.path.clone()).collect();
                 self.move_clips(ctx, &paths, folder);
             }
+            Action::BackUp(paths) => self.back_up(&paths),
+            Action::KeepOnlyInCloud(paths) => self.keep_only_in_cloud(&paths),
+            Action::Download(paths) => self.download_clips(&paths),
             Action::Filter(f) => {
                 self.library_filter = f;
                 self.selection.clear();
@@ -1430,6 +1595,7 @@ impl App {
             }
             Action::SelectAll => self.selection.paths = shown.iter().map(|c| c.path.clone()).collect(),
             Action::Deselect => self.selection.clear(),
+            Action::CloudSettings => self.open_settings(crate::settings_ui::Pane::Cloud),
             Action::TrashSelected => {
                 let paths: Vec<PathBuf> = self.clips.iter().filter(|c| self.selection.paths.contains(&c.path)).map(|c| c.path.clone()).collect();
                 self.delete_clips(&paths);
@@ -1437,6 +1603,8 @@ impl App {
             Action::Export(paths) => self.export_clips(&paths),
             Action::Import => self.open_import(),
             Action::FreeUp(paths) => self.ask_free_up(&paths),
+            // At once: it stays in the library, and the toast offers Undo.
+            Action::DeleteFromCloud(paths) => self.delete_from_cloud(&paths),
         }
     }
 }
@@ -1554,7 +1722,18 @@ fn new_collection_row(ui: &mut egui::Ui, dragging: bool) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A small dark label on a picture (a clip's length, an upload).
+/// A [`pill`] of an icon (in `glyph_color`) and words: an amber warning.
+fn pill_marked(p: &egui::Painter, pos: Pos2, anchor: Align2, glyph: &str, glyph_color: Color32, words: &str) -> Rect {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(glyph, 0.0, egui::TextFormat::simple(theme::font(11.5, W::Semibold), glyph_color));
+    job.append(&format!(" {words}"), 0.0, egui::TextFormat::simple(theme::font(11.5, W::Semibold), Color32::WHITE));
+    let g = p.layout_job(job);
+    let r = anchor.anchor_size(pos, g.size() + vec2(12.0, 4.0));
+    p.rect_filled(r, 4, Color32::from_black_alpha(158));
+    p.galley(r.min + vec2(6.0, 2.0), g, Color32::WHITE);
+    r
+}
+
 fn pill(p: &egui::Painter, pos: Pos2, anchor: Align2, text: &str) -> Rect {
     let g = p.layout_no_wrap(text.to_owned(), theme::font(11.5, W::Semibold), Color32::WHITE);
     let r = anchor.anchor_size(pos, g.size() + vec2(12.0, 4.0));
@@ -1578,7 +1757,7 @@ fn saving_label(ui: &egui::Ui, thumb: Rect, text: &str, f: f32) {
 
 /// A card's selection circle: hollow when not selected, a filled check when
 /// it is. `t`: how shown it is (it fades in on hover).
-fn check_circle(p: &egui::Painter, c: Pos2, sel: f32, hovered: bool, t: f32) {
+pub(crate) fn check_circle(p: &egui::Painter, c: Pos2, sel: f32, hovered: bool, t: f32) {
     let dark = Color32::from_rgb(20, 21, 24);
     p.circle_filled(c, 11.0, theme::fade(Color32::from_black_alpha(if hovered { 110 } else { 64 }), t * (1.0 - sel)));
     p.circle_stroke(c, 10.25, Stroke::new(1.5, theme::fade(Color32::WHITE, t * 0.92)));
@@ -1615,7 +1794,7 @@ fn vrule(ui: &mut egui::Ui) {
 /// right-click menu, and that it can be dragged out too. `linked`: the clip
 /// has a share link already. `image`: it's a screenshot (its picture, its
 /// file, or where it is).
-pub(crate) fn share_items(ui: &mut egui::Ui, anchor: Pos2, linked: bool, image: bool) -> Option<crate::library::ShareChoice> {
+pub(crate) fn share_items(ui: &mut egui::Ui, anchor: Pos2, linked: bool, image: bool, cloud_only: bool) -> Option<crate::library::ShareChoice> {
     use crate::library::ShareChoice;
     let mut choice = None;
     if image {
@@ -1645,8 +1824,14 @@ pub(crate) fn share_items(ui: &mut egui::Ui, anchor: Pos2, linked: bool, image: 
         if Item::new("Shared link…").icon(icon::GLOBE).tip("Its link, how many have watched it, and Stop sharing").show(ui).clicked() {
             choice = Some(ShareChoice::Link);
         }
-    } else if Item::new("Share with a link…").icon(icon::LINK).tip("Uploads it to HasteClip for a link that plays it in any browser and right in Discord").show(ui).clicked() {
+    } else if Item::new("Share with a link…").icon(icon::LINK).tip(if cloud_only { "A link that plays it in any browser and right in Discord, at once: it's in the cloud" } else { "Uploads it to HasteClip for a link that plays it in any browser and right in Discord" }).show(ui).clicked() {
         choice = Some(ShareChoice::Link);
+    }
+    // Only in the cloud: the file itself is a Download away.
+    if cloud_only {
+        ui_kit::menu_sep(ui);
+        ui_kit::menu_head(ui, "Download it to copy or send the file");
+        return choice;
     }
     ui_kit::menu_sep(ui);
     if Item::new("Copy clip").icon(icon::COPY).keys(Some(crate::shortcuts::command("C"))).tip(format!("Then paste it into Discord, a chat or a folder ({})", crate::hotkey_label_cmd("V"))).show(ui).clicked() {
@@ -1744,7 +1929,7 @@ fn view_menu(ui: &mut egui::Ui, filter: &Filter) -> Option<Action> {
                 action = Some(Action::DeleteCollection(id.clone()));
             }
         }
-        Filter::All | Filter::Shared | Filter::Loose => {}
+        Filter::All | Filter::Shared | Filter::Loose | Filter::Deleted | Filter::Here | Filter::CloudOnly => {}
     }
     action
 }

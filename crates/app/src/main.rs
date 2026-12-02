@@ -10,6 +10,8 @@
 // ui_kit's controls ("Inputs guide" in ui_kit.rs).
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+mod account;
+mod account_ui;
 mod app_icons;
 mod archive;
 mod autostart;
@@ -17,6 +19,9 @@ mod away;
 mod canvas_ui;
 mod clipboard_ui;
 mod clips;
+mod cloud;
+mod cloud_sync;
+mod cloud_ui;
 mod collections;
 mod control;
 mod crop_ui;
@@ -687,6 +692,12 @@ struct App {
     link_jobs: Vec<links::Job>,
     link_checks: Vec<links::Check>,
     pub(crate) link_dialog: Option<links::Dialog>,
+    /// The HasteClip account this computer's signed in to, if any, and the
+    /// Plans dialog (see `account.rs`, `account_ui.rs`).
+    pub(crate) account: account::Account,
+    pub(crate) plans_dialog: Option<account_ui::PlansDialog>,
+    /// Cloud storage: what's up, what's going up (see `cloud_ui.rs`).
+    pub(crate) cloud: cloud_ui::CloudState,
     next_render_id: u64,
     /// Open "Rename clip" dialog.
     pub(crate) rename: Option<library::Rename>,
@@ -837,6 +848,7 @@ impl App {
         let mut collections = collections::Collections::load(&settings.output_dir);
         let folded = library::FoldedDays::load(&settings.output_dir);
         let links = links::Links::load(&settings.output_dir);
+        let cloud = cloud_ui::CloudState::load(&settings.output_dir);
         collections.reconnect(&clips);
         // Assets of clips deleted in Finder go to the Bin.
         store::sweep_orphans(&settings.output_dir, &clips);
@@ -972,6 +984,9 @@ impl App {
             link_jobs: Vec::new(),
             link_checks: Vec::new(),
             link_dialog: None,
+            account: account::Account::load(),
+            plans_dialog: None,
+            cloud,
             next_render_id: 0,
             rename: None,
             selection: library::Selection::default(),
@@ -1164,6 +1179,12 @@ impl App {
     fn refresh_clips(&mut self) {
         store::set_library(&self.settings.output_dir);
         self.clips = clips::scan(&self.settings.output_dir);
+        // The clips only in the cloud, in the library with the rest.
+        let only = self.cloud_only_clips(&self.clips);
+        if !only.is_empty() {
+            self.clips.extend(only);
+            self.clips.sort_by_key(|c| std::cmp::Reverse(c.captured_at()));
+        }
         self.library_version += 1;
         if self.collections.library() != self.settings.output_dir {
             self.collections = collections::Collections::load(&self.settings.output_dir);
@@ -1688,9 +1709,11 @@ impl eframe::App for App {
         self.rename_dialog(&ctx);
         self.collection_dialog(&ctx);
         self.delete_dialog(&ctx);
+        self.purge_dialog(&ctx);
         self.free_up_dialog(&ctx);
         self.import_dialog(&ctx);
         self.link_dialog(&ctx);
+        self.plans_dialog(&ctx);
         self.close_dialog(&ctx);
         self.keys_dialog(&ctx);
         self.go_live_dialog(&ctx);
@@ -2057,6 +2080,8 @@ impl App {
         self.import_dropped(ctx);
         self.pump_transfer();
         self.pump_links();
+        self.pump_account(ctx);
+        self.pump_cloud(ctx);
         // Every frame, not just while the Sources page draws: leaving the page must
         // stop the meters' capture, or macOS keeps showing its recording indicator.
         self.ensure_level_monitor();
@@ -2539,6 +2564,12 @@ impl App {
     /// Open the editor on `clip`; from the player, `from` where it was, with
     /// what it hands over (refused while recording: then that's dropped).
     pub(crate) fn open_editor_at(&mut self, clip: PathBuf, from: Option<viewer::Resume>, handoff: Handoff) {
+        // Only in the cloud: it plays from there while it comes here, and the
+        // editor opens once it's here.
+        if self.clips.iter().any(|c| c.path == clip && c.cloud_only()) {
+            self.edit_cloud_clip(clip);
+            return;
+        }
         if self.rec_state.recording {
             self.toast_error("Stop recording before editing a clip.");
             return;
@@ -2570,8 +2601,14 @@ impl App {
 
     /// A viewer for this clip: its "Saving your edit" screen while an edit
     /// of it is still being written (what was handed over goes: the clip's
-    /// file is about to be replaced), the clip otherwise.
-    fn viewer_for(&self, clip: &std::path::Path, resume: Option<viewer::Resume>, handoff: Handoff) -> viewer::Viewer {
+    /// file is about to be replaced), from the cloud when it's only there,
+    /// the clip otherwise.
+    fn viewer_for(&mut self, clip: &std::path::Path, resume: Option<viewer::Resume>, handoff: Handoff) -> viewer::Viewer {
+        // Opened: Keep on this computer counts from now.
+        self.cloud.index.used(clip);
+        if let Some(id) = self.clips.iter().find(|c| c.path == clip).and_then(|c| c.cloud.clone()) {
+            return self.cloud_viewer(clip, &id, resume, handoff);
+        }
         if self.renders.iter().any(|j| !j.as_new && j.source == clip) {
             viewer::Viewer::saving(clip, resume)
         } else {
@@ -2580,7 +2617,8 @@ impl App {
     }
 
     fn viewer_page(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        let delete_label = self.delete_label(None);
+        let delete_label = self.viewer.as_ref().map(|v| self.delete_word(&[v.clip().to_path_buf()])).unwrap_or_default();
+        let delete_from_cloud = self.viewer.as_ref().and_then(|v| self.clips.iter().find(|c| c.path == v.clip())).is_some_and(|c| self.can_delete_from_cloud(c));
         let saving = self.viewer.as_ref().and_then(|v| self.renders.iter().find(|j| !j.as_new && j.source == v.clip())).map(|j| j.progress());
         let link = self.viewer.as_ref().and_then(|v| self.link_state(v.clip())).map(|s| {
             use egui_phosphor::regular as icon;
@@ -2606,18 +2644,25 @@ impl App {
         let mut collections: Vec<(String, String, bool)> =
             self.collections.list().iter().map(|c| (c.id.clone(), c.name.clone(), self.collections.contains(&c.id, v.clip()))).collect();
         collections.sort_by_key(|(_, name, _)| name.to_lowercase());
+        // Played from Recently deleted.
+        let deleted = v.cloud_id().is_some_and(|id| self.cloud.remote_of(id).is_some_and(|r| r.deleted_at.is_some()));
         let nav = viewer::Nav {
             previous: at.and_then(|i| i.checked_sub(1)).map(|i| list[i].path.clone()),
             next: at.and_then(|i| list.get(i + 1)).map(|c| c.path.clone()),
             position: at.map(|i| (i + 1, list.len())),
             collections,
             delete_label,
+            delete_from_cloud,
             saving,
             linked: self.links.get(v.clip()).is_some(),
             link,
+            cloud_only: deleted || self.clips.iter().any(|c| c.path == v.clip() && c.cloud_only()),
+            deleted,
         };
         let from = v.at();
         let outcome = v.ui(ui, &nav);
+        // A marker added or taken away: the clip's cloud copy has it too.
+        let marked = v.take_marked().then(|| v.clip().to_path_buf());
         if let Some((volume, muted)) = viewer::volume(ui.ctx()) {
             (self.settings.player_volume, self.settings.player_muted) = (volume, muted);
         }
@@ -2629,6 +2674,10 @@ impl App {
                 self.viewer = None; // drops the player: stops audio and decoders
                 self.page = Page::Clips;
             }
+            viewer::ViewerOutcome::Edit if self.clips.iter().any(|c| c.path == v.clip() && c.cloud_only()) => {
+                let clip = v.clip().to_path_buf();
+                self.edit_cloud_clip(clip);
+            }
             viewer::ViewerOutcome::Edit => {
                 let clip = v.clip().to_path_buf();
                 self.reveal_clip = Some(clip.clone());
@@ -2639,7 +2688,29 @@ impl App {
                     self.edit_return = Some(clip);
                 }
             }
-            viewer::ViewerOutcome::Open(clip) => self.viewer = Some(self.viewer_for(&clip, None, Handoff::default())),
+            viewer::ViewerOutcome::Open(clip) => {
+                let next = self.viewer_for(&clip, None, Handoff::default());
+                self.viewer = Some(next);
+            }
+            viewer::ViewerOutcome::Restore => {
+                if let Some(id) = v.cloud_id().map(str::to_owned) {
+                    let ctx = ui.ctx().clone();
+                    self.restore(&ctx, id);
+                }
+            }
+            viewer::ViewerOutcome::DeleteNow => {
+                // Back in Recently deleted, asked first ("Delete for good?").
+                if let Some(id) = v.cloud_id().map(str::to_owned) {
+                    self.viewer = None;
+                    self.page = Page::Clips;
+                    self.library_filter = library::Filter::Deleted;
+                    self.cloud.confirm_purge = Some(vec![id]);
+                }
+            }
+            viewer::ViewerOutcome::Download => {
+                let clip = v.clip().to_path_buf();
+                self.download_clips(&[clip]);
+            }
             viewer::ViewerOutcome::InCollection(id, add) => {
                 let clip = v.clip().to_path_buf();
                 self.put_in_collection(&[clip], &id, add);
@@ -2656,6 +2727,10 @@ impl App {
                 let clip = v.clip().to_path_buf();
                 self.delete_clips(&[clip]);
             }
+            viewer::ViewerOutcome::DeleteFromCloud => {
+                let clip = v.clip().to_path_buf();
+                self.delete_from_cloud(&[clip]);
+            }
             viewer::ViewerOutcome::FreeUp => {
                 let clip = v.clip().to_path_buf();
                 self.ask_free_up(&[clip]);
@@ -2671,11 +2746,18 @@ impl App {
                 }
             }
             viewer::ViewerOutcome::Keys => self.show_keys = Some(shell::Keys::Player),
+            viewer::ViewerOutcome::DragOut if v.cloud_id().is_some() => {
+                let clip = v.clip().to_path_buf();
+                self.only_in_cloud_toast(vec![clip]);
+            }
             viewer::ViewerOutcome::DragOut => {
                 let clip = v.clip().to_path_buf();
                 let preview = self.clips.iter().find(|c| c.path == clip).and_then(thumbs::cached_jpeg);
                 self.drag_out(ui.ctx(), frame, vec![clip], preview);
             }
+        }
+        if let Some(clip) = marked {
+            self.push_details(&clip);
         }
     }
 
