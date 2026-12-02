@@ -825,6 +825,7 @@ pub(crate) fn put(lane: &crate::upload_watch::Lane, link: &str, bytes: &[u8], co
         let counted = AtomicU64::new(0);
         let (res, stalled) = lane.watch(
             patience,
+            &progress.cancel,
             |n| {
                 let now = n.min(len);
                 let before = counted.swap(now, Ordering::Relaxed);
