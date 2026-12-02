@@ -736,8 +736,6 @@ struct App {
     pub(crate) card_drag: Option<library::CardDrag>,
     /// Clips waiting for "Delete permanently?" to be answered.
     pub(crate) confirm_delete: Option<Vec<PathBuf>>,
-    /// Clips waiting for "Delete from the cloud?".
-    pub(crate) confirm_from_cloud: Option<Vec<PathBuf>>,
     /// The library's Free up space dialog, and originals being freed (see
     /// `free_up.rs`).
     pub(crate) free_up: Option<free_up::Ask>,
@@ -1012,7 +1010,6 @@ impl App {
             collection_dialog: None,
             card_drag: None,
             confirm_delete: None,
-            confirm_from_cloud: None,
             free_up: None,
             free_up_batches: Vec::new(),
             last_view: None,
@@ -1708,7 +1705,6 @@ impl eframe::App for App {
         self.rename_dialog(&ctx);
         self.collection_dialog(&ctx);
         self.delete_dialog(&ctx);
-        self.delete_from_cloud_dialog(&ctx);
         self.purge_dialog(&ctx);
         self.free_up_dialog(&ctx);
         self.import_dialog(&ctx);
@@ -2728,7 +2724,7 @@ impl App {
             }
             viewer::ViewerOutcome::DeleteFromCloud => {
                 let clip = v.clip().to_path_buf();
-                self.confirm_from_cloud = Some(vec![clip]);
+                self.delete_from_cloud(&[clip]);
             }
             viewer::ViewerOutcome::FreeUp => {
                 let clip = v.clip().to_path_buf();

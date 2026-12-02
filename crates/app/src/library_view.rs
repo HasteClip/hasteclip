@@ -1293,7 +1293,7 @@ impl App {
             // Out of the cloud (where they're kept, not deleted): only if
             // every one of them stays somewhere.
             if chosen.iter().all(|c| self.can_delete_from_cloud(c))
-                && Item::new(format!("Remove {} from cloud…", count_words(n, 0))).icon(icon::CLOUD_X).tip("Frees their cloud storage. They stay on the computers that have them").show(ui).clicked()
+                && Item::new(format!("Remove {} from cloud", count_words(n, 0))).icon(icon::CLOUD_X).tip("Frees their cloud storage. They stay on the computers that have them").show(ui).clicked()
             {
                 action = Some(Action::DeleteFromCloud(paths.clone()));
             }
@@ -1369,7 +1369,7 @@ impl App {
         // Out of the cloud: where it's kept, beside its opposite (it stays
         // in the library), not a delete.
         if self.can_delete_from_cloud(clip)
-            && Item::new("Remove from cloud…").icon(icon::CLOUD_X).tip(format!("Frees its cloud storage. It stays on {}", self.kept_on(clip))).show(ui).clicked()
+            && Item::new("Remove from cloud").icon(icon::CLOUD_X).tip(format!("Frees its cloud storage. It stays on {}", self.kept_on(clip))).show(ui).clicked()
         {
             action = Some(Action::DeleteFromCloud(vec![clip.path.clone()]));
         }
@@ -1603,7 +1603,8 @@ impl App {
             Action::Export(paths) => self.export_clips(&paths),
             Action::Import => self.open_import(),
             Action::FreeUp(paths) => self.ask_free_up(&paths),
-            Action::DeleteFromCloud(paths) => self.confirm_from_cloud = Some(paths),
+            // At once: it stays in the library, and the toast offers Undo.
+            Action::DeleteFromCloud(paths) => self.delete_from_cloud(&paths),
         }
     }
 }

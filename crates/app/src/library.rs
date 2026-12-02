@@ -299,21 +299,30 @@ pub(crate) enum Action {
 
 impl App {
     /// Delete clips the way the setting says: to the Recycle Bin, or for good.
-    /// Asks first only when deleting for good: to the Bin, the toast says
-    /// where they went and offers Undo instead of asking twice.
+    /// Asks first when it's for good, or when one of them is in the cloud: it
+    /// goes from the account's other computers too, out of sight from here
+    /// (as Photos and Google Photos ask). A clip only here goes to the Bin at
+    /// once, as a file manager does, the toast offering Undo.
     pub(crate) fn delete_clips(&mut self, paths: &[PathBuf]) {
         if paths.is_empty() {
             return;
         }
-        if self.settings.delete_permanently {
+        if self.settings.delete_permanently || self.reaches_cloud(paths) {
             self.confirm_delete = Some(paths.to_vec());
         } else {
             self.delete_now(paths);
         }
     }
 
-    /// "Move … to the Recycle Bin?" or "Delete … for good?", while clips wait
-    /// for it, with the clip's picture and name when it's one. Enter confirms.
+    /// Whether deleting these reaches past this computer: one of them is in
+    /// the cloud (backed up, or only there).
+    pub(crate) fn reaches_cloud(&self, paths: &[PathBuf]) -> bool {
+        paths.iter().any(|p| self.in_places(p) || self.clips.iter().any(|c| c.path == *p && c.cloud_only()))
+    }
+
+    /// "Move … to the Recycle Bin?", "Delete … for good?" or, for clips in
+    /// the cloud, "Delete … from your library?", while clips wait for it, with
+    /// the clip's picture and name when it's one. Enter confirms.
     pub(crate) fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(paths) = self.confirm_delete.clone() else { return };
         let permanently = self.settings.delete_permanently;
@@ -325,11 +334,13 @@ impl App {
         let what = if paths.len() == 1 { "it" } else { "them" };
         let shared = paths.iter().filter(|p| self.links.get(p).is_some()).count();
         let in_cloud = paths.iter().filter(|p| self.in_places(p) || self.clips.iter().any(|c| c.path == **p && c.cloud_only())).count();
-        let title = match (permanently, paths.len()) {
-            (true, 1) => "Delete for good?".to_owned(),
-            (true, n) => format!("Delete {n} clips for good?"),
-            (false, 1) => format!("Move to the {bin}?"),
-            (false, n) => format!("Move {n} clips to the {bin}?"),
+        let title = match (permanently, in_cloud > 0, paths.len()) {
+            (true, _, 1) => "Delete for good?".to_owned(),
+            (true, _, n) => format!("Delete {n} clips for good?"),
+            (false, true, 1) => "Delete from your library?".to_owned(),
+            (false, true, n) => format!("Delete {n} clips from your library?"),
+            (false, false, 1) => format!("Move to the {bin}?"),
+            (false, false, n) => format!("Move {n} clips to the {bin}?"),
         };
         let tex = one.as_ref().and_then(|c| self.thumbs.get(ctx, c).and_then(|t| t.texture.clone()));
         let (mut yes, mut no) = (false, false);
@@ -339,7 +350,12 @@ impl App {
                 clip_row(ui, c, tex.as_ref(), None);
                 ui.add_space(8.0);
             }
-            ui_kit::dialog_text(ui, &if permanently { format!("You can't get {what} back.") } else { format!("You can get {what} back from the {bin}.") });
+            // In the cloud, Recently deleted (said below) is where it comes back from.
+            if permanently {
+                ui_kit::dialog_text(ui, &format!("You can't get {what} back."));
+            } else if in_cloud == 0 {
+                ui_kit::dialog_text(ui, &format!("You can get {what} back from the {bin}."));
+            }
             // Other people may be using its link.
             match (shared, paths.len()) {
                 (0, _) => {}
@@ -350,8 +366,9 @@ impl App {
             // Its cloud copy is the same clip: it goes too (for 30 days).
             match (in_cloud, paths.len()) {
                 (0, _) => {}
-                (_, 1) => ui_kit::dialog_text(ui, "It's deleted from your other computers too, and Recently deleted keeps it in the cloud for 30 days. To free up space here and keep it, choose Keep only in the cloud instead."),
-                (n, _) => ui_kit::dialog_text(ui, &format!("{n} of them are deleted from your other computers too, and Recently deleted keeps them in the cloud for 30 days.")),
+                (_, 1) => ui_kit::dialog_text(ui, "It's removed from this computer and your other computers, and Recently deleted keeps it in the cloud for 30 days. To free up space here and keep it, choose Keep only in the cloud instead."),
+                (n, 1..) if n == paths.len() => ui_kit::dialog_text(ui, "They're removed from this computer and your other computers, and Recently deleted keeps them in the cloud for 30 days."),
+                (n, _) => ui_kit::dialog_text(ui, &format!("{n} of them are removed from your other computers too, and Recently deleted keeps them in the cloud for 30 days.")),
             }
             ui_kit::dialog_buttons(ui, |ui| {
                 let label = if permanently { "Delete".to_owned() } else { format!("Move to {bin}") };
@@ -569,7 +586,7 @@ impl App {
     /// Recycle Bin"; "…" where it asks first (deleting for good).
     pub(crate) fn delete_word(&self, paths: &[PathBuf]) -> String {
         let n = paths.len();
-        let asks = if self.settings.delete_permanently { "…" } else { "" };
+        let asks = if self.settings.delete_permanently || self.reaches_cloud(paths) { "…" } else { "" };
         let cloud_only = paths.iter().all(|p| self.clips.iter().any(|c| c.path == *p && c.cloud_only()));
         if paths.iter().any(|p| self.in_places(p)) {
             return if n == 1 { format!("Delete{asks}") } else { format!("Delete {n} clips{asks}") };
@@ -651,58 +668,6 @@ impl App {
         };
         self.toast_action(egui_phosphor::regular::TRASH, words, "Undo", crate::shell::ToastAction::Undelete(binned));
     }
-
-    /// "Delete from the cloud?", while clips wait for it: where they stay,
-    /// the room it frees, and a link that stops. Enter confirms.
-    pub(crate) fn delete_from_cloud_dialog(&mut self, ctx: &egui::Context) {
-        let Some(paths) = self.confirm_from_cloud.clone() else { return };
-        let picked: Vec<clips::Clip> = paths.iter().filter_map(|p| self.clips.iter().find(|c| &c.path == p).cloned()).collect();
-        let one = match picked.as_slice() {
-            [one] => Some(one.clone()),
-            _ => None,
-        };
-        let mut on: Vec<String> = picked.iter().map(|c| self.kept_on(c)).collect();
-        on.sort();
-        on.dedup();
-        let room: i64 = picked.iter().filter_map(|c| c.cloud.clone().or_else(|| self.cloud.index.get(&c.path).map(|e| e.id.clone()))).filter_map(|id| self.cloud.remote_of(&id).map(|r| r.size)).sum();
-        let shared = picked.iter().filter(|c| self.links.get(&c.path).is_some_and(|l| l.cloud.is_some()) || c.cloud.as_ref().is_some_and(|id| self.cloud.remote_of(id).is_some_and(|r| r.link.is_some()))).count();
-        let title = if picked.len() == 1 { "Remove from the cloud?".to_owned() } else { format!("Remove {} clips from the cloud?", picked.len()) };
-        let tex = one.as_ref().and_then(|c| self.thumbs.get(ctx, c).and_then(|t| t.texture.clone()));
-        let (mut yes, mut no) = (false, false);
-        let modal = ui_kit::dialog(ctx, "confirm_from_cloud", 380.0, |ui| {
-            ui_kit::dialog_title(ui, &title);
-            if let Some(c) = &one {
-                clip_row(ui, c, tex.as_ref(), None);
-                ui.add_space(8.0);
-            }
-            let (it, stays) = if picked.len() == 1 { ("It", "stays") } else { ("They", "stay") };
-            let where_ = match on.as_slice() {
-                [only] => format!("{it} {stays} on {only}"),
-                _ => format!("{it} {stays} on the computers that have them"),
-            };
-            let here = picked.iter().any(|c| c.cloud.is_none());
-            let again = if here { ", and isn't backed up again unless you choose Back up" } else { "" };
-            ui_kit::dialog_text(ui, &format!("{where_}{again}. Its {} of cloud storage is free now, and Recently deleted keeps the cloud copy for 30 days.", crate::cloud_ui::size_words(room)));
-            match shared {
-                0 => {}
-                1 if picked.len() == 1 => ui_kit::dialog_text(ui, "It's shared with a link: the link stops working too."),
-                1 => ui_kit::dialog_text(ui, "One of them is shared with a link: that link stops working too."),
-                n => ui_kit::dialog_text(ui, &format!("{n} of them are shared with a link: those links stop working too.")),
-            }
-            ui_kit::dialog_buttons(ui, |ui| {
-                yes = ui.add(ui_kit::button("Remove from cloud", true)).clicked();
-                no = ui.add(ui_kit::button("Cancel", false).ghost()).clicked();
-            });
-            yes |= ui.input(|i| i.key_pressed(egui::Key::Enter));
-        });
-        if yes {
-            self.confirm_from_cloud = None;
-            self.delete_from_cloud(&paths);
-        } else if no || modal.dismissed() {
-            self.confirm_from_cloud = None;
-        }
-    }
-
 
     /// Ask for a name for a new collection with these clips in it.
     pub(crate) fn new_collection_with(&mut self, paths: Vec<PathBuf>) {

@@ -1463,14 +1463,16 @@ impl App {
         }
     }
 
-    /// Delete clips from the cloud only: into Recently deleted there, kept
+    /// Remove clips from the cloud only: into Recently deleted there, kept
     /// on the computers that have them (here, for those here, where they
-    /// aren't backed up again by themselves). The server takes it only for
+    /// aren't backed up again by themselves). At once, with no question: the
+    /// toast says what happened and offers Undo. The server takes it only for
     /// a clip a computer has said it has: this computer says so first.
     pub(crate) fn delete_from_cloud(&mut self, paths: &[PathBuf]) {
         let ctx = self.ctx();
         let mut ids = Vec::new();
         let mut kept = Vec::new();
+        let (mut here, mut linked) = (false, 0);
         for p in paths {
             let Some(clip) = self.clips.iter().find(|c| &c.path == p).cloned() else { continue };
             if !self.can_delete_from_cloud(&clip) {
@@ -1486,6 +1488,10 @@ impl App {
                 }
             };
             kept.push(self.kept_on(&clip));
+            here |= !clip.cloud_only();
+            if self.links.get(p).is_some_and(|l| l.cloud.is_some()) || self.cloud.remote_of(&id).is_some_and(|r| r.link.is_some()) {
+                linked += 1;
+            }
             self.mark_deleted_from_cloud(&id);
             ids.push(id);
         }
@@ -1508,8 +1514,16 @@ impl App {
             (_, [on]) => format!("They stay on {on}"),
             _ => "They stay on the computers that have them".to_owned(),
         };
-        let what = if ids.len() == 1 { "it".to_owned() } else { format!("{} clips", ids.len()) };
-        self.toast_action(icon::CLOUD, format!("Removed {what} from the cloud. {stays}"), "Undo", crate::shell::ToastAction::Restore(ids));
+        let one = ids.len() == 1;
+        let what = if one { "it".to_owned() } else { format!("{} clips", ids.len()) };
+        let unsafe_now = if !here { "" } else if one { ", and isn't backed up now" } else { ", and aren't backed up now" };
+        let links = match (linked, one) {
+            (0, _) => "",
+            (_, true) => ". Its link stopped working",
+            (1, false) => ". One's link stopped working",
+            _ => ". Their links stopped working",
+        };
+        self.toast_action(icon::CLOUD, format!("Removed {what} from the cloud. {stays}{unsafe_now}{links}"), "Undo", crate::shell::ToastAction::Restore(ids));
     }
 
     /// Free the room these clips take here, keeping them in the library from

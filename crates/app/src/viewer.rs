@@ -623,7 +623,7 @@ impl Viewer {
                         out = ViewerOutcome::Download;
                     }
                     // Out of the cloud: where it's kept, not a delete.
-                    if nav.delete_from_cloud && Item::new("Remove from cloud…").icon(icon::CLOUD_X).enabled(ready).tip("Frees its cloud storage. It stays on the computers that have it").show(ui).clicked() {
+                    if nav.delete_from_cloud && Item::new("Remove from cloud").icon(icon::CLOUD_X).enabled(ready).tip("Frees its cloud storage. It stays on the computers that have it").show(ui).clicked() {
                         out = ViewerOutcome::DeleteFromCloud;
                     }
                     if !nav.cloud_only {
