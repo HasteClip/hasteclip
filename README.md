@@ -209,7 +209,7 @@ cd hasteclip
 cargo run --release
 ```
 
-On macOS, a build run from a terminal asks for permissions on the terminal app's behalf. On Windows, `pwsh scripts/fetch-game-hook.ps1` puts OBS Studio's game capture hook in `target/game-hook`, where a development build finds it. These are signed GPLv2 files that run as separate programs. Without them, games are recorded with Windows' own capture only.
+On macOS, a build run from a terminal asks for permissions on the terminal app's behalf: macOS asks about the terminal, not HasteClip. To give it permissions of its own, run `scripts/run-mac.sh` instead: it runs the build as "HasteClip Dev", an app signed with a certificate that stays the same (your Apple Development one, which Xcode makes for free), so you allow Screen Recording once and it stays allowed through every rebuild. On Windows, `pwsh scripts/fetch-game-hook.ps1` puts OBS Studio's game capture hook in `target/game-hook`, where a development build finds it. These are signed GPLv2 files that run as separate programs. Without them, games are recorded with Windows' own capture only.
 
 ### Project structure
 

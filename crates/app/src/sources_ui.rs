@@ -1714,10 +1714,11 @@ impl App {
                 let whole = frame.as_ref().is_some_and(|f| (f.recorded.0 as f32 / f.recorded.1.max(1) as f32 - aspect).abs() < 0.01);
                 if !(whole && this.paint_preview(p, rect)) {
                     let text = match this.video_preview.as_ref().and_then(|(_, v)| v.error()) {
+                        _ if this.permission == capture::Permission::Denied => "Screen Recording isn't allowed".to_owned(),
                         Some(e) => format!("No preview: {e}"),
                         None => "Starting preview…".to_owned(),
                     };
-                    p.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), Color32::from_gray(170));
+                    preview_message(p, rect, &text);
                 }
                 let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sw as f32, sh as f32));
                 let kept = egui::Rect::from_min_size(egui::pos2(x as f32, y as f32), egui::vec2(w as f32, h as f32));
@@ -1975,9 +1976,7 @@ impl App {
             let p = ui.painter();
             let pal = crate::theme::pal(ui);
             p.rect_filled(rect, 6.0, pal.stage);
-            let message = |text: &str| {
-                p.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), Color32::from_gray(170));
-            };
+            let message = |text: &str| preview_message(p, rect, text);
             let drawn = self.paint_preview(p, rect);
             // Its edge, so it's clear where the video ends (a dark picture
             // on the dark page).
@@ -1986,7 +1985,11 @@ impl App {
             // the last picture stays up; the message is only for when there's
             // none to show. With every source off, the video is black: said.
             let any_on = self.layer_order().into_iter().any(|l| self.layer_enabled(l));
+            // Not allowed to see the screen: that, and what to do, in the
+            // preview's place (below, once it's laid out).
+            let denied = self.permission == capture::Permission::Denied && !drawn;
             match self.video_preview.as_ref().and_then(|(_, p)| p.error()) {
+                _ if denied => {}
                 Some(e) => message(&format!("No preview: {e}")),
                 None if !drawn => message("Starting preview…"),
                 None if !any_on => message("Nothing's in your video: show a source in the list below"),
@@ -1994,6 +1997,10 @@ impl App {
             }
             if frame.is_some() {
                 self.canvas_on_preview(ui, rect, room, &response);
+            }
+            #[cfg(target_os = "macos")]
+            if denied {
+                self.screen_preview_notice(ui, rect);
             }
         }
     }
@@ -2731,6 +2738,17 @@ pub(crate) fn from_db(db: f32) -> f32 {
     if db <= FADER_MIN_DB + 0.05 { 0.0 } else { 10f32.powf(db / 20.0) }
 }
 
+/// A line about the preview, in its middle: wrapped to fit inside it, as a
+/// capture's error can be long.
+fn preview_message(p: &egui::Painter, rect: egui::Rect, text: &str) {
+    let color = Color32::from_gray(170);
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), egui::FontId::proportional(13.0), color, (rect.width() - 48.0).max(80.0));
+    job.halign = egui::Align::Center;
+    let galley = p.layout_job(job);
+    let top = rect.center().y - galley.size().y / 2.0;
+    p.galley(egui::pos2(rect.center().x, top), galley, color);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3065,3 +3083,4 @@ mod tests {
         assert_eq!(heard_twice(&sources, 0), None, "an app recorded nowhere doubles nothing");
     }
 }
+

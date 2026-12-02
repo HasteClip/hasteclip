@@ -854,6 +854,11 @@ impl App {
     fn empty_state(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal(ui);
         self.page_head(ui, "", |_, _| {});
+        // What stops clipping (no ffmpeg; on macOS, Screen Recording not
+        // allowed) is said here too, as over a library with clips. A first
+        // launch's library is empty, and the permissions screen's Not now
+        // leaves the asking to this.
+        self.permission_banner(ui);
         // The keys that save all of it, as said below.
         let save = self.settings.shortcuts.whole_clip().and_then(|a| self.shortcut_keys(a));
         let len = crate::settings_ui::length_words(self.settings.replay_seconds);
