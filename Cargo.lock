@@ -2539,6 +2539,7 @@ dependencies = [
  "anyhow",
  "ashpd",
  "async-io",
+ "block2 0.6.2",
  "bytemuck",
  "capture",
  "chrono",
