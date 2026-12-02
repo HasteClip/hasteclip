@@ -236,8 +236,10 @@ impl Lane {
     /// only slow is tried again with twice the patience, as TCP backs off.
     /// Once everything is sent, the answer is waited for as long as it
     /// takes: a keepalive (see [`Keeping`]) ends a connection to one that's
-    /// gone. Returns the request's result and whether a stall ended it.
-    pub fn watch<T>(&self, patience: u32, mut confirmed: impl FnMut(u64) + Send, request: impl FnOnce(&ureq::Agent) -> T) -> (T, bool) {
+    /// gone. `stop` set (cancelled) shuts them too, so the request ends
+    /// within a moment, not once its part is through. Returns the request's
+    /// result and whether a stall ended it.
+    pub fn watch<T>(&self, patience: u32, stop: &AtomicBool, mut confirmed: impl FnMut(u64) + Send, request: impl FnOnce(&ureq::Agent) -> T) -> (T, bool) {
         let done = AtomicBool::new(false);
         let stalled = AtomicBool::new(false);
         let before: Vec<_> = self.sockets.stats().into_iter().map(|(a, s)| (a, s.acked)).collect();
@@ -247,6 +249,10 @@ impl Lane {
                 let mut moved = Instant::now();
                 let mut out = Vec::new();
                 while !done.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Relaxed) {
+                        self.sockets.shut();
+                        break;
+                    }
                     let now = self.sockets.stats();
                     let total: u64 = now.iter().map(|(a, s)| s.acked - before.iter().find(|(b, _)| b == a).map_or(0, |(_, at)| *at).min(s.acked)).sum();
                     let waiting = now.iter().any(|(_, s)| s.waiting > 0);
@@ -508,7 +514,7 @@ pub(crate) mod tests {
         let body = vec![7u8; 1_000_000];
         let seen = Mutex::new(Vec::new());
         let t0 = Instant::now();
-        let ((res, stalled), raw) = traced(&lane, || lane.watch(1, |n| seen.lock().unwrap().push((t0.elapsed(), n)), |agent| agent.put(&url).send(&body[..])));
+        let ((res, stalled), raw) = traced(&lane, || lane.watch(1, &AtomicBool::new(false), |n| seen.lock().unwrap().push((t0.elapsed(), n)), |agent| agent.put(&url).send(&body[..])));
         let unread = server.join().unwrap();
         // Only where the stand-in kept the small window a slow server over
         // the internet has: opened half at a time, under twice the largest
@@ -546,7 +552,7 @@ pub(crate) mod tests {
         let lane = Lane::new();
         let body = vec![7u8; 1_000_000];
         let t0 = Instant::now();
-        let ((res, stalled), raw) = traced(&lane, || lane.watch(1, |_| {}, |agent| agent.put(&url).send(&body[..])));
+        let ((res, stalled), raw) = traced(&lane, || lane.watch(1, &AtomicBool::new(false), |_| {}, |agent| agent.put(&url).send(&body[..])));
         let took = t0.elapsed();
         assert!(stalled, "the stop wasn't seen ({raw})");
         assert!(res.is_err());

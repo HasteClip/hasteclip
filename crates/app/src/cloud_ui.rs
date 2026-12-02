@@ -209,6 +209,9 @@ pub(crate) struct CloudState {
     /// Going up, one at a time, and what's waiting to (the next first).
     up: Option<Job>,
     queue: VecDeque<PathBuf>,
+    /// Of those, the ones backed up by hand (Back up): they go up whatever
+    /// the setting. The rest go once clips stop backing up by themselves.
+    asked: HashSet<PathBuf>,
     /// Coming down, one at a time, and what's waiting to.
     down: Option<Job>,
     down_queue: VecDeque<Doing>,
@@ -237,8 +240,8 @@ pub(crate) struct CloudState {
     side: Vec<(String, Receiver<Result<(), String>>)>,
     /// Storage's full: said once, and nothing more goes up by itself.
     full: bool,
-    /// A backup was stopped for a game: it starts again after, and isn't
-    /// an error.
+    /// A backup was stopped on purpose (for a game: it starts again after;
+    /// or clips stopped backing up by themselves): not an error.
     paused: bool,
     /// When Keep on this computer last looked for clips to free.
     freed: Option<Instant>,
@@ -308,6 +311,7 @@ impl CloudState {
             index: cloud::Index::load(lib),
             up: None,
             queue: VecDeque::new(),
+            asked: HashSet::new(),
             down: None,
             down_queue: VecDeque::new(),
             remote: None,
@@ -458,6 +462,7 @@ impl App {
         self.jobs_done(ctx);
         self.made_smaller();
         self.queue_backups();
+        self.auto_backup_off();
         self.start_jobs(ctx);
         self.keep_on_this_computer();
         if self.cloud.busy() {
@@ -956,6 +961,24 @@ impl App {
         }
     }
 
+    /// Clips no longer back up by themselves (the setting's off): those
+    /// waiting to go up by themselves don't, and the one going up stops.
+    /// Those backed up by hand carry on.
+    fn auto_backup_off(&mut self) {
+        if self.settings.cloud_backup {
+            return;
+        }
+        let asked = &self.cloud.asked;
+        self.cloud.queue.retain(|p| asked.contains(p));
+        if let Some(job) = &self.cloud.up
+            && let Doing::BackUp(path) = &job.doing
+            && !asked.contains(path)
+        {
+            job.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.cloud.paused = true;
+        }
+    }
+
     /// A clip's details, as they go up with it.
     pub(crate) fn cloud_details(&self, clip: &Clip) -> Details {
         let lib = crate::store::library_of(&clip.path);
@@ -1047,6 +1070,11 @@ impl App {
     fn jobs_done(&mut self, ctx: &egui::Context) {
         if let Some(r) = self.cloud.up.as_ref().and_then(Job::poll) {
             let doing = self.cloud.up.take().map(|j| j.doing);
+            if let Some(Doing::BackUp(path)) = &doing
+                && !self.cloud.queue.contains(path)
+            {
+                self.cloud.asked.remove(path);
+            }
             self.up_done(doing, r);
         }
         if let Some(r) = self.cloud.down.as_ref().and_then(Job::poll) {
@@ -1079,7 +1107,8 @@ impl App {
                 self.cloud.look_soon();
             }
             Ok(_) => {}
-            // Stopped for a game: it's in the queue again.
+            // Stopped for a game (it's in the queue again), or as clips
+            // stopped backing up by themselves.
             Err(_) if self.cloud.paused => {}
             Err(e) => {
                 let Some(Doing::BackUp(path)) = doing else { return };
@@ -1091,6 +1120,7 @@ impl App {
                     }
                     self.cloud.full = true;
                     self.cloud.queue.clear();
+                    self.cloud.asked.clear();
                 } else if !e.is_empty() {
                     self.toast_error(format!("Couldn't back up {title}: {e}"));
                 }
@@ -1440,6 +1470,7 @@ impl App {
                 continue;
             }
             self.cloud.queue.push_front(p.clone());
+            self.cloud.asked.insert(p.clone());
         }
         self.cloud.full = false;
     }
