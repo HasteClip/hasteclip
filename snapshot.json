@@ -1,24 +1,61 @@
 {
- "time": "2026-12-01T12:11:34Z",
+ "time": "2026-12-02T18:30:39Z",
  "releases": {
+  "v0.9.0": {
+   "published": "2026-12-02T14:12:24Z",
+   "files": {
+    "assets.win.json": 1,
+    "HasteClip-0.8.0-full.nupkg": 0,
+    "HasteClip-0.9.0-delta.nupkg": 183,
+    "HasteClip-0.9.0-full.nupkg": 6,
+    "HasteClip-linux-x64.tar.gz": 13,
+    "HasteClip-linux-x64.tar.gz.sha256": 10,
+    "HasteClip-mac-arm64.dmg": 2,
+    "HasteClip-mac-arm64.zip": 9,
+    "HasteClip-mac-arm64.zip.sha256": 10,
+    "HasteClip-web-engine-linux-x64-156.0.26.tar.xz": 1,
+    "HasteClip-web-engine-linux-x64-156.0.26.tar.xz.sha256": 1,
+    "HasteClip-win-Portable.zip": 1,
+    "HasteClip-win-Setup.exe": 4,
+    "RELEASES": 1,
+    "releases.win.json": 325
+   },
+   "ids": {
+    "assets.win.json": 822545696,
+    "HasteClip-0.8.0-full.nupkg": 822546339,
+    "HasteClip-0.9.0-delta.nupkg": 822546029,
+    "HasteClip-0.9.0-full.nupkg": 822546447,
+    "HasteClip-linux-x64.tar.gz": 822546508,
+    "HasteClip-linux-x64.tar.gz.sha256": 822545961,
+    "HasteClip-mac-arm64.dmg": 822546181,
+    "HasteClip-mac-arm64.zip": 822546119,
+    "HasteClip-mac-arm64.zip.sha256": 822545882,
+    "HasteClip-web-engine-linux-x64-156.0.26.tar.xz": 822546233,
+    "HasteClip-web-engine-linux-x64-156.0.26.tar.xz.sha256": 822545801,
+    "HasteClip-win-Portable.zip": 822546401,
+    "HasteClip-win-Setup.exe": 822546564,
+    "RELEASES": 822545759,
+    "releases.win.json": 822545606
+   }
+  },
   "v0.8.0": {
    "published": "2026-11-10T00:41:32Z",
    "files": {
     "assets.win.json": 1,
     "HasteClip-0.7.0-full.nupkg": 2,
-    "HasteClip-0.8.0-delta.nupkg": 395,
-    "HasteClip-0.8.0-full.nupkg": 10,
-    "HasteClip-linux-x64.tar.gz": 78,
+    "HasteClip-0.8.0-delta.nupkg": 396,
+    "HasteClip-0.8.0-full.nupkg": 11,
+    "HasteClip-linux-x64.tar.gz": 81,
     "HasteClip-linux-x64.tar.gz.sha256": 22,
-    "HasteClip-mac-arm64.dmg": 88,
-    "HasteClip-mac-arm64.zip": 12,
-    "HasteClip-mac-arm64.zip.sha256": 11,
+    "HasteClip-mac-arm64.dmg": 92,
+    "HasteClip-mac-arm64.zip": 13,
+    "HasteClip-mac-arm64.zip.sha256": 12,
     "HasteClip-web-engine-linux-x64-156.0.26.tar.xz": 5,
     "HasteClip-web-engine-linux-x64-156.0.26.tar.xz.sha256": 4,
     "HasteClip-win-Portable.zip": 11,
-    "HasteClip-win-Setup.exe": 605,
+    "HasteClip-win-Setup.exe": 618,
     "RELEASES": 2,
-    "releases.win.json": 104467
+    "releases.win.json": 110801
    },
    "ids": {
     "assets.win.json": 729548582,
@@ -53,7 +90,7 @@
     "HasteClip-win-Portable.zip": 15,
     "HasteClip-win-Setup.exe": 304,
     "RELEASES": 2,
-    "releases.win.json": 126323
+    "releases.win.json": 132662
    },
    "ids": {
     "assets.win.json": 706980360,
@@ -86,7 +123,7 @@
     "HasteClip-win-Portable.zip": 3,
     "HasteClip-win-Setup.exe": 86,
     "RELEASES": 1,
-    "releases.win.json": 135173
+    "releases.win.json": 141509
    },
    "ids": {
     "assets.win.json": 692930288,
@@ -119,7 +156,7 @@
     "HasteClip-win-Portable.zip": 2,
     "HasteClip-win-Setup.exe": 14,
     "RELEASES": 2,
-    "releases.win.json": 136351
+    "releases.win.json": 142689
    },
    "ids": {
     "assets.win.json": 689746532,
@@ -150,7 +187,7 @@
     "HasteClip-win-Portable.zip": 6,
     "HasteClip-win-Setup.exe": 360,
     "RELEASES": 1,
-    "releases.win.json": 158405
+    "releases.win.json": 164742
    },
    "ids": {
     "assets.win.json": 660792356,
@@ -179,7 +216,7 @@
     "HasteClip-win-Portable.zip": 4,
     "HasteClip-win-Setup.exe": 90,
     "RELEASES": 1,
-    "releases.win.json": 159761
+    "releases.win.json": 166099
    },
    "ids": {
     "assets.win.json": 657679296,
@@ -208,7 +245,7 @@
     "HasteClip-win-Portable.zip": 3,
     "HasteClip-win-Setup.exe": 200,
     "RELEASES": 1,
-    "releases.win.json": 161563
+    "releases.win.json": 167895
    },
    "ids": {
     "assets.win.json": 651583381,
@@ -235,7 +272,7 @@
     "HasteClip-win-Portable.zip": 1,
     "HasteClip-win-Setup.exe": 11,
     "RELEASES": 1,
-    "releases.win.json": 161601
+    "releases.win.json": 167937
    },
    "ids": {
     "assets.win.json": 648665540,
