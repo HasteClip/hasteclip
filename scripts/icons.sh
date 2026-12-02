@@ -29,8 +29,11 @@
 #   (theme.rs: live, rec, stream).
 # - macOS's menu bar (tray-mac.png): glyph.svg, 32 px with 2 px clear around
 #   it: macOS shows a menu bar icon 18 points high, and its own glyphs
-#   (Wi-Fi, Focus) are about 16 of those. Shown as a template image: macOS
-#   tints it to suit the bar, as its own icons are.
+#   (Wi-Fi, Focus) are about 16 of those. Idle, it's shown as a template
+#   image: macOS tints it to suit the bar, as its own icons are. While
+#   capturing, the app colours it itself (tray_badge.rs), and needs to know
+#   which part is the horse: tray-mac-horse.png, the same with the board and
+#   sticks left out of glyph.svg's mask (its 4 paths before the horse's).
 # - The empty library page (glyph.png): glyph.svg in white on transparent
 #   (tinted black or white by the theme at runtime), 512 px in the middle of
 #   a 768 canvas.
@@ -71,5 +74,7 @@ for state in clipping:3DD68C recording:FF5050 streaming:A970FF; do
     done
 done
 rsvg-convert -w 32 -h 32 glyph.svg | magick - -background none -gravity center -extent 36x36 tray-mac.png
+awk '/id="glyph"/ { m = 1 } m && /<path/ && n < 4 { n++; next } { print }' glyph.svg > "$tmp/horse.svg"
+rsvg-convert -w 32 -h 32 "$tmp/horse.svg" | magick - -background none -gravity center -extent 36x36 tray-mac-horse.png
 rsvg-convert -w 512 -h 512 glyph.svg | magick - -background none -gravity center -extent 768x768 glyph.png
 echo "icons made"

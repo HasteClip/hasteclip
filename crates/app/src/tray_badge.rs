@@ -5,10 +5,10 @@
 //!   red. Streaming: purple (the app's own colours: `theme.rs`). The horse
 //!   stays white. Windows and Linux show these as ready-made images, one per
 //!   state and size trays use (`assets/tray/`, made by `scripts/icons.sh`).
-//! - macOS shows the menu bar icon as a template image, which macOS tints
-//!   itself and so can't be coloured: there a small badge in one colour sits
-//!   bottom-right instead (a ring for clipping, a solid dot for recording, a
-//!   ring with a dot in it for streaming).
+//! - macOS: idle, a template image, which macOS tints to suit the menu bar,
+//!   as its own icons. Capturing, the clapperboard in the state's colour and
+//!   the horse in the bar's own colour (black on a light bar, white on a dark
+//!   one), redrawn by macOS when the bar changes (`tray.rs`).
 
 #[cfg(any(target_os = "macos", test))]
 use image::{Rgba, RgbaImage};
@@ -73,55 +73,36 @@ pub fn glyph_pngs(status: Status) -> [&'static [u8]; 8] {
     }
 }
 
-/// macOS: `base` (the template glyph) with `status`'s badge in its corner,
-/// in black (only its shape counts, macOS tints it).
+/// macOS, while capturing: the glyph with its clapperboard in `status`'s
+/// colour and the horse in the bar's own (black on a light bar, white on a
+/// dark one), as on Windows. `glyph` and `horse` are masks (their alpha
+/// counts): the whole glyph and the horse alone. `dark_bar` picks the app's
+/// dark-look colours, else its light-look ones, which keep their contrast on
+/// a light bar (`theme.rs`).
 #[cfg(any(target_os = "macos", test))]
-pub fn mono_badge(base: &RgbaImage, status: Status) -> RgbaImage {
-    let mut img = base.clone();
-    if status == Status::Idle {
-        return img;
-    }
-    let (w, h) = (img.width() as f32, img.height() as f32);
-    let size = w.min(h);
-    let r = (size * 0.2).max(3.0);
-    let (cx, cy) = (w - r - 0.5, h - r - 0.5);
-    // Clear a gap round the badge, so it doesn't run into the glyph.
-    let gap = r + (size / 16.0).clamp(1.0, 2.0);
-    let ring_width = (r * 0.45).max(1.4);
+pub fn mac_coloured(glyph: &RgbaImage, horse: &RgbaImage, status: Status, dark_bar: bool) -> RgbaImage {
+    let pal = if dark_bar { &crate::theme::DARK } else { &crate::theme::LIGHT };
+    let board = match status {
+        Status::Idle => return glyph.clone(),
+        Status::Clipping => pal.live,
+        Status::Recording => pal.rec,
+        Status::Streaming => pal.stream,
+    };
+    let board = [board.r(), board.g(), board.b()].map(f32::from);
+    let fg = if dark_bar { [255.0; 3] } else { [0.0; 3] };
+    let mut img = RgbaImage::new(glyph.width(), glyph.height());
     for (x, y, p) in img.enumerate_pixels_mut() {
-        let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
-        p[3] = (f32::from(p[3]) * (1.0 - cover(d - gap))).round() as u8;
-        let ring = cover(d - r) - cover(d - (r - ring_width));
-        let a = match status {
-            Status::Idle => 0.0,
-            Status::Clipping => ring,
-            Status::Recording => cover(d - r),
-            Status::Streaming => ring.max(cover(d - r * 0.35)),
-        };
-        over(p, a.clamp(0.0, 1.0));
+        let a = glyph.get_pixel(x, y)[3];
+        if a == 0 {
+            continue;
+        }
+        // How much of what's here is horse (the gaps keep the two apart, so
+        // this is 0 or 1 but at their soft edges).
+        let h = (f32::from(horse.get_pixel(x, y)[3]) / f32::from(a)).min(1.0);
+        let c = |i: usize| (board[i] * (1.0 - h) + fg[i] * h).round() as u8;
+        *p = Rgba([c(0), c(1), c(2), a]);
     }
     img
-}
-
-/// How much of a pixel is inside a shape, given its signed distance to the
-/// shape's edge (negative inside).
-#[cfg(any(target_os = "macos", test))]
-fn cover(signed: f32) -> f32 {
-    (0.5 - signed).clamp(0.0, 1.0)
-}
-
-/// Black at coverage `a` laid over `p` (straight alpha).
-#[cfg(any(target_os = "macos", test))]
-fn over(p: &mut Rgba<u8>, a: f32) {
-    if a <= 0.0 {
-        return;
-    }
-    let below = f32::from(p[3]) / 255.0;
-    let out = a + below * (1.0 - a);
-    for c in &mut p.0[..3] {
-        *c = (f32::from(*c) * below * (1.0 - a) / out).round() as u8;
-    }
-    p[3] = (out * 255.0).round() as u8;
 }
 
 #[cfg(test)]
@@ -154,14 +135,22 @@ mod tests {
         }
     }
 
-    /// Distinct looks for every state, on a template.
+    /// macOS: the clapperboard in the state's colour, the horse in the bar's.
     #[test]
-    fn mono_states_differ() {
-        let glyph = RgbaImage::from_pixel(36, 36, Rgba([0, 0, 0, 255]));
-        let all: Vec<_> = [Status::Idle, Status::Clipping, Status::Recording, Status::Streaming].iter().map(|s| mono_badge(&glyph, *s)).collect();
-        for i in 0..all.len() {
-            for j in i + 1..all.len() {
-                assert_ne!(all[i], all[j], "{i} vs {j}");
+    fn mac_states_are_coloured() {
+        let load = |png: &[u8]| image::load_from_memory(png).unwrap().to_rgba8();
+        let glyph = load(include_bytes!("../assets/tray-mac.png"));
+        let horse = load(include_bytes!("../assets/tray-mac-horse.png"));
+        assert_eq!(glyph.dimensions(), horse.dimensions());
+        for dark in [false, true] {
+            let pal = if dark { &crate::theme::DARK } else { &crate::theme::LIGHT };
+            let fg = if dark { [255; 3] } else { [0; 3] };
+            for (status, c) in [(Status::Clipping, pal.live), (Status::Recording, pal.rec), (Status::Streaming, pal.stream)] {
+                let img = mac_coloured(&glyph, &horse, status, dark);
+                let solid = |rgb: [u8; 3]| img.pixels().filter(|p| p[3] == 255 && p.0[..3] == rgb).count();
+                assert!(solid([c.r(), c.g(), c.b()]) > 100, "{status:?} dark {dark}: too little board colour");
+                assert!(solid(fg) > 60, "{status:?} dark {dark}: too little horse");
+                assert!(img.pixels().zip(glyph.pixels()).all(|(a, b)| a[3] == b[3]), "{status:?}: shape changed");
             }
         }
     }

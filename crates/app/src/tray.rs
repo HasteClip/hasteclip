@@ -64,15 +64,15 @@ struct Inner {
 /// The tray / menu bar icon for `status`: the logo's glyph alone, as the
 /// bar's other icons are (the app icon, with its dark plate, looked small and
 /// boxed in there); while capturing, its clapperboard in the state's colour
-/// (`tray_badge`). Made from its SVG by `scripts/icons.sh`.
+/// (`tray_badge`). Made from its SVG by `scripts/icons.sh`. macOS: idle only
+/// (shown as a template image); capturing, `mac_icon` draws it.
 #[cfg(any(windows, target_os = "macos"))]
 fn tray_image(status: Status) -> Option<tray_icon::Icon> {
-    // macOS: 18 points high on a 2x display; macOS sizes it to the bar. A
-    // template image, which can't be coloured: a badge in one colour instead.
+    // macOS: 18 points high on a 2x display; macOS sizes it to the bar.
     #[cfg(target_os = "macos")]
     let img = {
-        let base = image::load_from_memory_with_format(include_bytes!("../assets/tray-mac.png"), image::ImageFormat::Png).ok()?.to_rgba8();
-        crate::tray_badge::mono_badge(&base, status)
+        let _ = status;
+        image::load_from_memory_with_format(include_bytes!("../assets/tray-mac.png"), image::ImageFormat::Png).ok()?.to_rgba8()
     };
     // Windows: drawn at exactly the size the tray shows it at, which depends
     // on the display's scale (16 px at 100%, 24 at 150%, ...). Windows scaled
@@ -186,10 +186,12 @@ impl Tray {
                 i.buffer.set_text(if buffering { "Stop clipping" } else { "Start clipping" });
             }
             if i.status.replace(status) != status {
+                #[cfg(windows)]
                 if let Some(icon) = tray_image(status) {
-                    // `set_icon` keeps a template image a template (macOS).
                     let _ = i._icon.set_icon(Some(icon));
                 }
+                #[cfg(target_os = "macos")]
+                mac_icon::show(&i._icon, status);
                 let _ = i._icon.set_tooltip(Some(status.tooltip()));
             }
         }
@@ -203,6 +205,63 @@ impl Tray {
         }
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let _ = (buffering, status);
+    }
+}
+
+/// macOS's menu bar icon. Idle, the glyph as a template image, which macOS
+/// tints to suit the bar (black on a light one, white on a dark one), as its
+/// own icons. Capturing, in colour as on Windows, which a template can't be:
+/// the clapperboard in the state's colour, the horse in the bar's. The bar
+/// can be light or dark whatever the system's look is (it follows the
+/// wallpaper), so the image is one macOS draws itself each time the bar's
+/// look changes (a drawing handler), picking the one for that look.
+#[cfg(target_os = "macos")]
+mod mac_icon {
+    use objc2::rc::Retained;
+    use objc2::runtime::Bool;
+    use objc2::{AllocAnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSImage};
+    use objc2_foundation::{NSArray, NSData, NSRect, NSSize};
+
+    use super::Status;
+
+    pub fn show(tray: &tray_icon::TrayIcon, status: Status) {
+        if status == Status::Idle {
+            // Its `set_icon` drops the template flag: this keeps it.
+            if let Some(icon) = super::tray_image(status) {
+                let _ = tray.set_icon_with_as_template(Some(icon), true);
+            }
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let (Some(item), Some(image)) = (tray.ns_status_item(), coloured(status)) else { return };
+        if let Some(button) = item.button(mtm) {
+            button.setImage(Some(&image));
+        }
+    }
+
+    /// `status`'s icon, for a light bar or a dark one as it's drawn.
+    fn coloured(status: Status) -> Option<Retained<NSImage>> {
+        let load = |png: &[u8]| image::load_from_memory_with_format(png, image::ImageFormat::Png).ok().map(|i| i.to_rgba8());
+        let glyph = load(include_bytes!("../assets/tray-mac.png"))?;
+        let horse = load(include_bytes!("../assets/tray-mac-horse.png"))?;
+        let ns_image = |dark: bool| {
+            let img = crate::tray_badge::mac_coloured(&glyph, &horse, status, dark);
+            let mut png = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+            NSImage::initWithData(NSImage::alloc(), &NSData::from_vec(png))
+        };
+        let (light, dark) = (ns_image(false)?, ns_image(true)?);
+        let handler = block2::RcBlock::new(move |rect: NSRect| -> Bool {
+            // SAFETY: AppKit's constant appearance names.
+            let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+            let best = NSAppearance::currentDrawingAppearance().bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[aqua, dark_aqua]));
+            let on_dark = best.is_some_and(|name| &*name == dark_aqua);
+            if on_dark { &dark } else { &light }.drawInRect(rect);
+            Bool::YES
+        });
+        // 18 points, as tray-icon sizes the idle one.
+        Some(NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(18.0, 18.0), false, &handler))
     }
 }
 
