@@ -371,7 +371,9 @@ impl App {
                 (n, _) => ui_kit::dialog_text(ui, &format!("{n} of them are removed from your other computers too, and Recently deleted keeps them in the cloud for 30 days.")),
             }
             ui_kit::dialog_buttons(ui, |ui| {
-                let label = if permanently { "Delete".to_owned() } else { format!("Move to {bin}") };
+                // A clip in the cloud leaves the library, not just this
+                // computer (the title says so): Delete, as on the web.
+                let label = if permanently || in_cloud > 0 { "Delete".to_owned() } else { format!("Move to {bin}") };
                 yes = ui.add(ui_kit::danger_button(label)).clicked();
                 no = ui.add(ui_kit::button("Cancel", false).ghost()).clicked();
             });
