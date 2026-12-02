@@ -807,13 +807,16 @@ pub fn key_text(keys: &[String]) -> String {
             other => other,
         };
         let is_sym = sym != k.as_str();
-        if i > 0 && !is_sym && !keys[i - 1].is_empty() && !matches!(keys[i - 1].as_str(), "Option" | "Cmd" | "Shift" | "Control") {
-            s.push(' ');
+        // One space after a word, before the next key ("Alt F10"; on Windows
+        // and Linux before a symbol too: "Ctrl ⇧S"). None after a symbol,
+        // which runs into the key after it ("⇧S", "⌥F10").
+        if i > 0 {
+            let after_word = !keys[i - 1].is_empty() && !matches!(keys[i - 1].as_str(), "Option" | "Cmd" | "Shift" | "Control");
+            if after_word && (!is_sym || !cfg!(target_os = "macos")) {
+                s.push(' ');
+            }
         }
         s.push_str(sym);
-        if !is_sym && i + 1 < keys.len() && !cfg!(target_os = "macos") {
-            s.push(' ');
-        }
     }
     s
 }
@@ -3524,7 +3527,12 @@ mod tests {
         let k = |v: &[&str]| key_text(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         if cfg!(target_os = "macos") {
             assert_eq!(k(&["Option", "F10"]), format!("{}F10", icon::OPTION));
+        } else {
+            assert_eq!(k(&["Ctrl", "Shift", "S"]), format!("Ctrl {}S", icon::ARROW_FAT_UP));
         }
+        // One space between words, everywhere.
+        assert_eq!(k(&["Alt", "F10"]), "Alt F10");
+        assert_eq!(k(&["Ctrl", "Alt", "F10"]), "Ctrl Alt F10");
         assert_eq!(k(&["F8"]), "F8");
     }
     /// A menu with a heading shows all of its rows. egui sizes a menu by its
