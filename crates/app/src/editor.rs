@@ -108,6 +108,10 @@ struct Ready {
     saved: Edit,
     /// Per source track, growing as the sound is decoded.
     waves: Vec<Arc<crate::waveform::Live>>,
+    /// Every source track's sound, to tell which turn out silent.
+    pcm: Arc<media::pcm::Pcm>,
+    /// How far each sound lane shows, 0 to 1 (see [`Ready::fold_silent_lanes`]).
+    folds: Vec<f32>,
     strip: Filmstrip,
     /// Smoothed meter values (peak, rms) per track, then master; and peak holds.
     meters: Vec<Meter>,
@@ -443,6 +447,9 @@ impl Ready {
         let gains = edit.tracks.clone();
         let n = l.pcm.len();
         let waves = (0..n).map(|i| crate::waveform::follow(l.pcm.clone(), i, ctx)).collect();
+        // Already known silent (the sound was decoded before: it's kept a
+        // while): folded away from the start.
+        let folds = fold_targets(&silent_tracks(&l.pcm), None);
         let playhead = from.map_or(edit.start, |r| settle(&edit.kept(), r.at, l.info.frame_duration()));
         let (mut player, curtain, taken) = Player::handed_over(ctx, source, &l.info, l.pcm.clone(), gains, handoff.player.take());
         if !taken {
@@ -463,6 +470,8 @@ impl Ready {
             saved: edit.clone(),
             edit,
             waves,
+            pcm: l.pcm.clone(),
+            folds,
             strip,
             meters: vec![Meter::default(); n],
             master: Meter::default(),
@@ -748,7 +757,8 @@ impl Ready {
 
         // --- Picture: what's left over after the transport and timeline ---
         let total = ui.available_height();
-        let split = split(total, self.edit.tracks.len(), self.lanes_short, *preview_share);
+        self.fold_silent_lanes(&ctx);
+        let split = split(total, self.lanes_shown(), self.lanes_short, *preview_share);
         let preview_h = split.picture;
         (self.lane_h, self.lanes_cut) = (split.lane, split.cut);
         let (preview_rect, preview_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), preview_h), Sense::click());
@@ -1910,6 +1920,49 @@ impl Ready {
         }
     }
 
+    /// Fold away the lanes of tracks that turn out silent all through:
+    /// nothing was recorded on them, as on the track of an app that wasn't
+    /// running when the clip was recorded (issue #113). Each one is only
+    /// known once all of it is decoded (a voice chat can be quiet for
+    /// minutes and then speak), so until then every lane shows, and then the
+    /// silent ones close up over [`FOLD_SECS`], the lanes under them sliding
+    /// up into their place. Only the lanes go: the tracks stay in the edit
+    /// and in what's saved, where being silent they change nothing.
+    fn fold_silent_lanes(&mut self, ctx: &egui::Context) {
+        let held = match self.dragging {
+            Some(Drag::Line(i) | Drag::Point(i, _)) => Some(i),
+            _ => None,
+        };
+        let to = fold_targets(&silent_tracks(&self.pcm), held);
+        // A soloed track that folds away would leave nothing heard, and
+        // nothing showing why.
+        if self.solo.is_some_and(|s| to.get(s) == Some(&0.0)) {
+            self.solo = None;
+        }
+        let step = ctx.input(|i| i.stable_dt).min(0.1) / FOLD_SECS;
+        let mut moving = false;
+        for (f, to) in self.folds.iter_mut().zip(to) {
+            if *f != to {
+                *f = if to > *f { (*f + step).min(to) } else { (*f - step).max(to) };
+                moving = true;
+            }
+        }
+        if moving {
+            ctx.request_repaint();
+        }
+    }
+
+    /// How far sound lane `i` shows, 0 to 1, eased.
+    fn lane_shown(&self, i: usize) -> f32 {
+        let f = self.folds.get(i).copied().unwrap_or(1.0);
+        f * f * (3.0 - 2.0 * f)
+    }
+
+    /// The sound lanes' room, in lanes (one folding away is part of one).
+    fn lanes_shown(&self) -> f32 {
+        (0..self.edit.tracks.len()).map(|i| self.lane_shown(i)).sum()
+    }
+
     /// The timeline laid out in `outer`, as the view, the sound lanes'
     /// scroll and the edit are now (see [`Layout`]).
     fn layout(&self, outer: Rect) -> Layout {
@@ -1928,12 +1981,30 @@ impl Ready {
         let ruler = Rect::from_min_size(Pos2::new(lanes.left(), outer.top()), Vec2::new(lanes.width(), RULER_H));
         let video = Rect::from_min_size(Pos2::new(lanes.left(), ruler.bottom()), Vec2::new(lanes.width(), VIDEO_H));
         // The sound lanes, as far as they're scrolled.
-        let top = audio_view.top() - self.lane_scroll + 4.0;
-        let lane_rects = (0..n_audio).map(|i| Rect::from_min_size(Pos2::new(lanes.left(), top + i as f32 * lane_step), Vec2::new(lanes.width(), self.lane_h))).collect();
-        let body = Rect::from_x_y_ranges(lanes_x, video.top()..=(top + n_audio as f32 * lane_step - 4.0).min(audio_view.bottom()));
+        // A lane folding away is as tall as it still shows, and only drawn
+        // (an empty lane closing up); folded, it takes no room at all. Either
+        // way it's nowhere for the pointer: `Rect::NOTHING` contains nothing.
+        let mut y = audio_view.top() - self.lane_scroll + 4.0;
+        let mut folding = Vec::new();
+        let lane_rects = (0..n_audio)
+            .map(|i| {
+                let f = self.lane_shown(i);
+                let r = Rect::from_min_size(Pos2::new(lanes.left(), y), Vec2::new(lanes.width(), self.lane_h * f));
+                y += f * lane_step;
+                if f >= 1.0 {
+                    r
+                } else {
+                    if f > 0.0 {
+                        folding.push(r);
+                    }
+                    Rect::NOTHING
+                }
+            })
+            .collect();
+        let body = Rect::from_x_y_ranges(lanes_x, video.top()..=(y - 4.0).min(audio_view.bottom()));
         let hit_area = Rect::from_x_y_ranges(lanes.left() - HANDLE_W - 4.0..=lanes.right() + HANDLE_W + 4.0, ruler.top()..=body_bottom + LENGTH_H);
         let dur = self.info.duration.max(1e-6);
-        let mut l = Layout { lanes, ruler, video, audio_view, meter_col, body, lane_rects, dur, view: self.view, parts: self.edit.parts(), xs: Vec::new(), splits: Vec::new(), grips: Vec::new(), ranges: Vec::new(), dim_y: body_bottom + LENGTH_H / 2.0, hit_area };
+        let mut l = Layout { lanes, ruler, video, audio_view, meter_col, body, lane_rects, folding, dur, view: self.view, parts: self.edit.parts(), xs: Vec::new(), splits: Vec::new(), grips: Vec::new(), ranges: Vec::new(), dim_y: body_bottom + LENGTH_H / 2.0, hit_area };
         l.xs = l.parts.iter().map(|&(a, b)| (l.x_of(a), l.x_of(b))).collect();
         let n = l.parts.len();
         // A split: the film cut through, with a grip on the picture's lane to
@@ -1976,9 +2047,8 @@ impl Ready {
     /// (see [`Ready::timeline_input`]).
     fn timeline(&mut self, ui: &mut egui::Ui, resp: Option<egui::Response>) {
         let pal = crate::theme::pal(ui);
-        let n_audio = self.edit.tracks.len();
         let lane_step = self.lane_h + 4.0;
-        let lanes_h = n_audio as f32 * lane_step;
+        let lanes_h = self.lanes_shown() * lane_step;
         // As tall as it needs, up to what's left; the sound lanes scroll in
         // whatever height that leaves them.
         let room = (ui.available_height() - LENGTH_H - 8.0).max(RULER_H + VIDEO_H + lane_step);
@@ -2086,6 +2156,10 @@ impl Ready {
         let alp = ui.painter_at(lanes.intersect(audio_view));
         let lane_rects = &l.lane_rects;
         let labels: Vec<String> = self.info.source_tracks().iter().map(|a| a.label()).collect();
+        for &lane in &l.folding {
+            let f = lane.height() / self.lane_h.max(1.0);
+            alp.rect_filled(lane, 5, crate::theme::fade(pal.raise, f));
+        }
         for (i, &lane) in lane_rects.iter().enumerate() {
             if !lane.intersects(audio_view) {
                 continue;
@@ -2427,6 +2501,24 @@ impl Ready {
                 _ => {}
             }
         }
+        // More lanes above or below than show: their edge fades out, as the
+        // app's pages and dialogs do while there's more of them (egui's
+        // scroll fade, the same size and strength), lanes and names alike.
+        if max_scroll > 0.0 {
+            let fade = ui.spacing().scroll.fade;
+            let bg = ui.stack().bg_color();
+            let x = outer.left()..=lanes.right();
+            let above = (self.lane_scroll / fade.size).clamp(0.0, 1.0) * fade.strength;
+            let below = ((max_scroll - self.lane_scroll) / fade.size).clamp(0.0, 1.0) * fade.strength;
+            if above > 0.0 {
+                let r = Rect::from_x_y_ranges(x.clone(), audio_view.top()..=audio_view.top() + fade.size);
+                ap.add(egui::Shape::gradient_rect(r, egui::Direction::TopDown, [bg.gamma_multiply(above), Color32::TRANSPARENT]));
+            }
+            if below > 0.0 {
+                let r = Rect::from_x_y_ranges(x, audio_view.bottom() - fade.size..=audio_view.bottom());
+                ap.add(egui::Shape::gradient_rect(r, egui::Direction::BottomUp, [bg.gamma_multiply(below), Color32::TRANSPARENT]));
+            }
+        }
 
         // --- The pointer: what's under it, what it holds (what it does to
         // them was read first thing, see `Ready::timeline_input`) ---
@@ -2683,6 +2775,9 @@ struct Layout {
     /// From the video lane down through the sound lanes: what the parts span.
     body: Rect,
     lane_rects: Vec<Rect>,
+    /// Sound lanes folding away (see [`Ready::fold_silent_lanes`]), as tall
+    /// as they still show.
+    folding: Vec<Rect>,
     /// The clip's length, and the part of it shown (start, length).
     dur: f64,
     view: (f64, f64),
@@ -2763,6 +2858,23 @@ impl Layout {
     }
 }
 
+/// How long a silent track's lane takes to fold away.
+const FOLD_SECS: f32 = 0.25;
+
+/// Which of `pcm`'s tracks are known to be silent all through.
+fn silent_tracks(pcm: &media::pcm::Pcm) -> Vec<bool> {
+    pcm.tracks().iter().map(media::pcm::PcmTrack::is_silent).collect()
+}
+
+/// How far each sound lane should show (1, or 0: folded away), from which
+/// tracks are silent all through. A clip with no sound on any track keeps
+/// every lane (there'd be nothing left to show it has sound tracks at all),
+/// and so does the lane `held` (its volume being dragged).
+fn fold_targets(silent: &[bool], held: Option<usize>) -> Vec<f32> {
+    let any_sound = silent.iter().any(|s| !s);
+    silent.iter().enumerate().map(|(i, &s)| if s && any_sound && held != Some(i) { 0.0 } else { 1.0 }).collect()
+}
+
 /// How the editor's height splits between the picture and, under the
 /// divider, the transport and the timeline.
 struct Split {
@@ -2777,7 +2889,8 @@ struct Split {
     cut: bool,
 }
 
-/// `total` split, with `n_audio` sound lanes, the picture's share as the
+/// `total` split, with `n_audio` sound lanes (a lane folding away is part of
+/// one), the picture's share as the
 /// divider was left (none: fitted). `short`: how far short the lanes came
 /// last frame ([`Ready::lanes_short`]).
 ///
@@ -2789,8 +2902,8 @@ struct Split {
 /// up, they grow taller into the room (up to [`AUDIO_MAX_H`]), the timeline
 /// never taller than its lanes. (Fitted was all there was: with a sound
 /// lane or two, the divider couldn't move.)
-fn split(total: f32, n_audio: usize, short: f32, share: Option<f32>) -> Split {
-    let n = n_audio as f32;
+fn split(total: f32, n_audio: f32, short: f32, share: Option<f32>) -> Split {
+    let n = n_audio;
     let below_min = DIVIDER_H + crate::transport::BAR_H + RULER_H + VIDEO_H + 4.0 + AUDIO_H + LENGTH_H + 10.0;
     // Every lane showing, as tall as it starts. (The same sum the timeline
     // makes: its ruler, video lane, the gap above the sound lanes, each lane
@@ -2801,7 +2914,7 @@ fn split(total: f32, n_audio: usize, short: f32, share: Option<f32>) -> Split {
     let fitted = (total - below_fit).max(total / 3.0);
     let picture = share.map_or(fitted, |s| total * s).clamp(shortest, tallest);
     // The room the timeline has beyond its lanes' need, shared out among them.
-    let lane = if n_audio > 0 { (AUDIO_H + (total - picture - below_fit).max(0.0) / n).min(AUDIO_MAX_H) } else { AUDIO_H };
+    let lane = if n_audio > 0.0 { (AUDIO_H + (total - picture - below_fit).max(0.0) / n).min(AUDIO_MAX_H) } else { AUDIO_H };
     Split { picture, lane, heights: shortest..=tallest, cut: picture > total - below_fit + 0.5 }
 }
 
@@ -3212,13 +3325,33 @@ mod part_tests {
 mod split_tests {
     use super::*;
 
+    /// Lanes of tracks silent all through fold away, but not every lane of
+    /// a clip with no sound, nor the one being dragged.
+    #[test]
+    fn silent_lanes_fold_away() {
+        assert_eq!(fold_targets(&[false, true, true, false], None), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(fold_targets(&[true, true], None), [1.0, 1.0], "no sound anywhere");
+        assert_eq!(fold_targets(&[false, true], Some(1)), [1.0, 1.0], "held");
+        assert_eq!(fold_targets(&[], None), Vec::<f32>::new());
+    }
+
+    /// Silent is told from the sound as decoded: exact zeros all through,
+    /// and only once it's all decoded.
+    #[test]
+    fn silence_is_read_from_the_sound() {
+        let mut faint = vec![0.0f32; 960];
+        faint[500] = 1e-6;
+        let pcm = media::pcm::Pcm::from_tracks(vec![vec![0.0; 960], faint, vec![0.5; 960]]);
+        assert_eq!(silent_tracks(&pcm), [true, false, false]);
+    }
+
     /// The divider moves the picture. (It used to be pinned where the
     /// timeline fitted its lanes, whatever the divider said, with a sound
     /// lane or two.) Down, the picture's taller and the lanes as they were
     /// (they scroll); up, it's shorter and the lanes share what it gave up.
     #[test]
     fn the_divider_moves_the_picture() {
-        let (total, n, short) = (900.0, 2, 12.0);
+        let (total, n, short) = (900.0, 2.0, 12.0);
         let fitted = split(total, n, short, None);
         assert_eq!((fitted.lane, fitted.cut), (AUDIO_H, false), "fitted, every lane as it starts");
         let down = split(total, n, short, Some((fitted.picture + 40.0) / total));
@@ -3234,21 +3367,21 @@ mod split_tests {
     /// lane's room. A small window keeps the picture's least height.
     #[test]
     fn the_divider_stops_at_its_ends() {
-        let (total, n, short) = (900.0, 2, 12.0);
+        let (total, n, short) = (900.0, 2.0, 12.0);
         let top = split(total, n, short, Some(0.0));
         assert_eq!((top.picture, top.lane), (*top.heights.start(), AUDIO_MAX_H));
         let bottom = split(total, n, short, Some(1.0));
         assert_eq!((bottom.picture, bottom.lane), (*bottom.heights.end(), AUDIO_H));
-        assert!(split(300.0, 4, short, Some(0.9)).picture >= MIN_PREVIEW_H);
+        assert!(split(300.0, 4.0, short, Some(0.9)).picture >= MIN_PREVIEW_H);
         // No sound lanes: nothing to grow.
-        assert_eq!(split(total, 0, short, Some(0.0)).lane, AUDIO_H);
+        assert_eq!(split(total, 0.0, short, Some(0.0)).lane, AUDIO_H);
     }
 
     /// Fitted with more sound lanes than fit, the picture keeps a third and
     /// the lanes scroll.
     #[test]
     fn fitted_keeps_a_third_for_the_picture() {
-        let s = split(900.0, 8, 12.0, None);
+        let s = split(900.0, 8.0, 12.0, None);
         assert!((s.picture - 300.0).abs() < 0.01, "{}", s.picture);
         assert_eq!((s.lane, s.cut), (AUDIO_H, true));
     }

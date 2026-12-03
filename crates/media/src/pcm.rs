@@ -54,6 +54,12 @@ pub struct PcmTrack {
     frames: Box<[AtomicU32]>,
     /// How many samples are decoded (2 per stereo frame).
     len: AtomicUsize,
+    /// A sample that isn't exactly zero has been decoded. Told before the
+    /// samples are rounded to 16 bits, so the quietest real sound (a
+    /// microphone's hiss under one step) still counts.
+    heard: AtomicBool,
+    /// Decoded to its end without a fault (not stopped, not failed).
+    finished: AtomicBool,
 }
 
 /// Full scale (1.0) as a stored sample: values up to ±2.0 fit.
@@ -78,7 +84,15 @@ impl PcmTrack {
         let zeroed = vec![0u32; frames].into_boxed_slice();
         // SAFETY: AtomicU32 has the same size, alignment and bit validity as u32.
         let frames = unsafe { Box::from_raw(Box::into_raw(zeroed) as *mut [AtomicU32]) };
-        Self { frames, len: AtomicUsize::new(0) }
+        Self { frames, len: AtomicUsize::new(0), heard: AtomicBool::new(false), finished: AtomicBool::new(false) }
+    }
+
+    /// Decoded to its end, and every sample in it was exactly zero (or it
+    /// had none): nothing was ever recorded on it, as on the track of an app
+    /// that wasn't running. Not a loudness test: the faintest real sound,
+    /// even a microphone's own noise, isn't silent. False until it's known.
+    pub fn is_silent(&self) -> bool {
+        self.finished.load(Ordering::Acquire) && !self.heard.load(Ordering::Acquire)
     }
 
     /// Samples decoded so far (2 per stereo frame).
@@ -120,6 +134,9 @@ impl PcmTrack {
     fn store(&self, at: usize, samples: &[f32]) -> usize {
         let room = self.frames.len().saturating_sub(at);
         let n = (samples.len() / 2).min(room);
+        if !self.heard.load(Ordering::Relaxed) && samples[..n * 2].iter().any(|&v| v != 0.0) {
+            self.heard.store(true, Ordering::Release);
+        }
         for (k, f) in samples.chunks_exact(2).take(n).enumerate() {
             self.frames[at + k].store(pack(f[0], f[1]), Ordering::Relaxed);
         }
@@ -142,6 +159,7 @@ impl Pcm {
                 let track = PcmTrack::with_frames(t.len() / 2);
                 let n = track.store(0, &t);
                 track.len.store(n * 2, Ordering::Release);
+                track.finished.store(true, Ordering::Release);
                 track
             })
             .collect();
@@ -255,6 +273,11 @@ fn decode_track(source: &Path, index: usize, out: &PcmTrack, cancel: &AtomicBool
     if !status.success() && written == 0 {
         anyhow::bail!("couldn't decode the sound");
     }
+    // Stopped part way (cancelled, or ffmpeg failed after some of it): not
+    // known to be silent all through.
+    if status.success() && !cancel.load(Ordering::Relaxed) {
+        out.finished.store(true, Ordering::Release);
+    }
     Ok(())
 }
 
@@ -276,5 +299,24 @@ mod tests {
         assert_eq!(t.frame(1000), Some((back[2000], back[2001])));
         assert_eq!(t.frame(1002), None, "past what's decoded");
         assert_eq!(t.copy(2, 6), back[2..6]);
+    }
+
+    /// Silent is exact zeros all through: sound far under a 16-bit step (it
+    /// rounds to zero as stored) still isn't.
+    #[test]
+    fn silent_is_exact_zeros() {
+        let zeros = vec![0.0f32; 4000];
+        let mut hiss = zeros.clone();
+        hiss[3001] = 1e-7;
+        let pcm = Pcm::from_tracks(vec![zeros, hiss, Vec::new()]);
+        let [zeros, hiss, empty] = pcm.tracks() else { unreachable!() };
+        assert!(zeros.is_silent());
+        assert!(!hiss.is_silent(), "a faint sound");
+        assert_eq!(hiss.to_vec()[3001], 0.0, "rounded away as stored");
+        assert!(empty.is_silent(), "no sound at all");
+        // Not known till it's all decoded.
+        let filling = PcmTrack::with_frames(10);
+        filling.store(0, &[0.0; 8]);
+        assert!(!filling.is_silent());
     }
 }
