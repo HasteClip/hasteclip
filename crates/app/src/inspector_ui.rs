@@ -17,7 +17,7 @@ use egui_phosphor::regular as icon;
 
 use crate::App;
 use crate::canvas_ui::Layer;
-use crate::settings::{CaptureTarget, TextAlign, TextStyle, Visual};
+use crate::settings::{CaptureTarget, SourceKind, TextAlign, TextStyle, Visual};
 use crate::theme::{self, W};
 use crate::ui_kit::{self, Btn, Dismissed, Item, Kind, Row, Seg};
 
@@ -607,6 +607,18 @@ impl App {
         let mut refresh_windows = false;
         let displays = self.sources_view.add_displays.clone();
         let windows = self.windowed_apps.clone();
+        // A window's app's sound: whether it can be recorded, and whether
+        // the desktop's sound has it too until the capture starts again
+        // (on macOS, what a desktop source leaves out is set at the start:
+        // an app source added since isn't left out of it yet).
+        let (hears, doubled) = match &v.visual {
+            Visual::Window { app, .. } => {
+                let started = self.started_sources.iter().any(|s| matches!(&s.kind, capture::sources::SourceKind::App { bundle_id } if crate::settings::same_app(bundle_id, app)));
+                let desktop = self.settings.audio_sources.iter().any(|s| s.enabled && matches!(s.kind, SourceKind::Desktop { exclude_apps: true, .. }));
+                (self.window_sound(app), !capture::DESKTOP_CHANGES_WHILE_CAPTURING && !self.rec_state.idle() && desktop && !started)
+            }
+            _ => (true, false),
+        };
         ui_kit::list(ui, ("inspector_visual", key), |l| match &v.visual {
             Visual::Display { id, name } => {
                 l.row(Row::new("Display"), |ui| {
@@ -624,7 +636,7 @@ impl App {
                     });
                 });
             }
-            Visual::Window { app, name } => {
+            Visual::Window { app, name, sound } => {
                 l.row(Row::new("App").note("Its main window, without its title bar"), |ui| {
                     let r = ui_kit::select(ui, name, 170.0);
                     refresh_windows = r.clicked();
@@ -633,7 +645,7 @@ impl App {
                             for a in &windows {
                                 let tex = self.app_icons.get(ui.ctx(), &a.id).map(|t| t.id());
                                 if Item::new(a.name.clone()).image(tex).check(a.id == *app).show(ui).clicked() && a.id != *app {
-                                    set = Some(Visual::Window { app: a.id.clone(), name: a.name.clone() });
+                                    set = Some(Visual::Window { app: a.id.clone(), name: a.name.clone(), sound: *sound });
                                 }
                             }
                         });
@@ -641,6 +653,24 @@ impl App {
                             ui_kit::menu_head(ui, "No windows found.");
                         }
                     });
+                });
+                // Its app's sound: an app source under Sound, its volume
+                // there (`RecordSettings::sync_window_sounds`).
+                let why = (!hears).then(|| "macOS finds an app's sound by its app bundle, and this program has none".to_owned());
+                let note = if !hears {
+                    "Its sound can't be recorded: it isn't an app with a bundle"
+                } else if *sound && doubled {
+                    "In your clips: its volume is under Sound. Desktop sound has it too until you stop and start again"
+                } else if *sound {
+                    "In your clips: its volume is under Sound"
+                } else {
+                    "Off: only its picture"
+                };
+                l.row(Row::new("Sound").note(note).locked(why), |ui| {
+                    let mut on = *sound && hears;
+                    if ui_kit::switch(ui, &mut on).changed() && hears {
+                        set = Some(Visual::Window { app: app.clone(), name: name.clone(), sound: on });
+                    }
                 });
             }
             Visual::Image { path } => {
@@ -761,11 +791,13 @@ impl App {
         }
         if refresh_windows {
             self.windowed_apps = capture::list_windowed_apps();
+            self.window_sound.clear();
         }
         if let Some(new) = set {
             // Another picture is another shape: it goes where it goes at first.
             let other_video = matches!((&new, &v.visual), (Visual::Video { path: a, .. }, Visual::Video { path: b, .. }) if a != b);
-            let reshaped = matches!(new, Visual::Display { .. } | Visual::Window { .. } | Visual::Image { .. }) || other_video;
+            let other_window = matches!((&new, &v.visual), (Visual::Window { app: a, .. }, Visual::Window { app: b, .. }) if a != b);
+            let reshaped = matches!(new, Visual::Display { .. } | Visual::Image { .. }) || other_video || other_window;
             let page = matches!(new, Visual::Browser { .. });
             let before = self.visual_size(key);
             if let Some(d) = self.settings.visual_mut(key) {

@@ -99,6 +99,84 @@ pub fn track_layout(sources: &[AudioSource]) -> (Vec<String>, String, bool) {
     (titles, format!("{MIX_TAG_PREFIX}{}", in_mix.join(",")), rest)
 }
 
+/// The audio tracks a capture of `sources` starts with, each with its
+/// title and what it is: [`track_layout`]'s, then (with any sources) the
+/// clips' rest track, "Other clip audio" as clips have it (see
+/// `crate::writer::Role`).
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+pub(crate) fn start_tracks(sources: &[AudioSource]) -> Vec<(String, crate::writer::Role)> {
+    use crate::writer::Role;
+    let (titles, _, has_rest) = track_layout(sources);
+    if titles.is_empty() {
+        return Vec::new();
+    }
+    let mut tracks = vec![(titles[0].clone(), Role::Mix)];
+    for (s, title) in sources.iter().filter(|s| s.own_track).zip(&titles[1..]) {
+        tracks.push((title.clone(), Role::Own { in_mix: s.in_mix, late: false }));
+    }
+    if has_rest {
+        tracks.push((REST_TRACK.to_owned(), Role::Rest));
+    }
+    tracks.push((REST_TRACK.to_owned(), Role::ClipRest));
+    tracks
+}
+
+/// Each of a capture's tracks' channel to its encoder (`txs`, in the order
+/// of `roles`), where the mixer wants them: the sums, and the sources'
+/// own tracks, in order.
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+pub(crate) fn sort_tracks(roles: &[crate::writer::Role], txs: Vec<crate::mixer::TrackTx>) -> (crate::mixer::Sums, std::vec::IntoIter<crate::mixer::TrackTx>) {
+    use crate::writer::Role;
+    let mut sums = crate::mixer::Sums::default();
+    let mut own = Vec::new();
+    for (role, tx) in roles.iter().zip(txs) {
+        match role {
+            Role::Mix => sums.mix = Some(tx),
+            Role::Own { .. } => own.push(tx),
+            Role::Rest => sums.rest = Some(tx),
+            Role::ClipRest => sums.clip_rest = Some(tx),
+        }
+    }
+    (sums, own.into_iter())
+}
+
+/// Which sources of a running capture have a track of their own, and how
+/// many tracks it has: a source added while it runs gets one of its own,
+/// started then ([`Self::new_track`]).
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+pub(crate) struct CaptureTracks {
+    count: usize,
+    owners: Vec<String>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+impl CaptureTracks {
+    /// A capture of `sources`, with `count` tracks.
+    pub(crate) fn new(sources: &[AudioSource], count: usize) -> Self {
+        Self { count, owners: sources.iter().filter(|s| s.own_track).map(|s| s.id.clone()).collect() }
+    }
+
+    /// For `source`, added while capturing: the track to start for it, if
+    /// it's to have one (the next): it has one of its own, and hasn't had
+    /// one in this capture (one taken out and added back has its own back,
+    /// from the mixer), which has sound (one started without has no mix).
+    /// Then it has.
+    pub(crate) fn new_track(&mut self, source: &AudioSource) -> Option<(usize, crate::writer::Role)> {
+        if !source.own_track || self.count == 0 || self.owners.contains(&source.id) {
+            return None;
+        }
+        self.owners.push(source.id.clone());
+        self.count += 1;
+        Some((self.count - 1, crate::writer::Role::Own { in_mix: source.in_mix, late: true }))
+    }
+
+    /// Starting `source`'s track failed: it has none.
+    pub(crate) fn not_started(&mut self, source: &AudioSource) {
+        self.owners.retain(|id| *id != source.id);
+        self.count -= 1;
+    }
+}
+
 /// Live capture of a set of sources, each feeding its own [`SourceFeed`].
 pub(crate) struct AudioCapture {
     /// One per source it started with, in the order given.
@@ -1157,7 +1235,7 @@ impl LevelMonitor {
         // the meters got to it (a source sends its sound in blocks), and they
         // stood still.
         let latency = 0.3;
-        let mixer = spawn_mixer(inputs, None, None, live, clock, host_now, latency, stop.clone());
+        let mixer = spawn_mixer(inputs, crate::mixer::Sums::default(), live, clock, host_now, latency, stop.clone());
         Ok(Self { capture: Some(capture), stop, mixer: Some(mixer) })
     }
 }
@@ -1178,7 +1256,7 @@ pub(crate) fn mix_inputs(
     sources: &[AudioSource],
     feeds: &[Arc<SourceFeed>],
     live: &LiveAudio,
-    mut track_for: impl FnMut(&AudioSource) -> Option<std::sync::mpsc::Sender<Vec<f32>>>,
+    mut track_for: impl FnMut(&AudioSource) -> Option<crate::mixer::TrackTx>,
 ) -> Vec<MixInput> {
     sources
         .iter()
@@ -1188,7 +1266,7 @@ pub(crate) fn mix_inputs(
             feed: feed.clone(),
             channel: live.channel(&s.id),
             in_mix: s.in_mix,
-            track: if s.own_track { track_for(s) } else { None },
+            track: if s.own_track { track_for(s).map(|tx| crate::mixer::OwnTrack { tx, late: false }) } else { None },
         })
         .collect()
 }

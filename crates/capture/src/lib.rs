@@ -975,6 +975,30 @@ pub fn list_windowed_apps() -> Vec<Device> {
     }
 }
 
+/// Whether a window layer's app's sound ([`list_windowed_apps`]'s id) can
+/// be recorded as an app source ([`sources::SourceKind::App`], the same id).
+/// On Windows both are its executable, and on Linux its program's file name
+/// (PipeWire's streams are matched to it by their process, else the name
+/// they give). On macOS only an app with a bundle: a program run from a
+/// folder has no bundle id for its sound to be found by. Quick, but it
+/// asks the system on macOS: remember the answer.
+pub fn window_sound(app: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::windows::is_bundle_id(app)
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let _ = app;
+        true
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = app;
+        false
+    }
+}
+
 /// The icon of an app source's app ([`sources::SourceKind::App`]'s id: a
 /// bundle id on macOS, an executable on Windows, a program's file name on
 /// Linux), as `size`×`size` RGBA with straight alpha. `None` where there
@@ -1837,10 +1861,13 @@ pub trait Recorder {
     }
 
     /// Capture these audio sources from now on, without restarting (see
-    /// [`SOURCES_WHILE_CAPTURING`]). The file's tracks stay as they started:
-    /// a source added goes into the mix at once, and into the rest track if
-    /// there's one, having no track of its own (but the one it had at the
-    /// start, if it's added back). One taken out goes silent in its tracks.
+    /// [`SOURCES_WHILE_CAPTURING`]). A source added goes into the mix at
+    /// once. One with a track of its own gets one, started then (or the one
+    /// it had, if it's added back): clips saved from then on have it, each
+    /// clip having the tracks with sound in it (`writer`). A recording's
+    /// tracks stay as they started: there it's in the rest track, if
+    /// there's one, until the capture starts again. One taken out goes
+    /// silent in its tracks.
     /// A microphone given another device switches to it (as
     /// [`Self::set_mic`]). Anything else about a source waits for the next
     /// start. Returns whether it was applied.

@@ -473,8 +473,16 @@ pub enum Visual {
     /// Another display, all of it (`capture::Device::id`; `name` while it
     /// isn't connected).
     Display { id: String, name: String },
-    /// One app's main window, by executable.
-    Window { app: String, name: String },
+    /// One app's main window, by executable. With `sound`, the app's sound
+    /// is in the clip too: an app source in the sound's list (see
+    /// `RecordSettings::sync_window_sounds`). Off in layers from before it
+    /// could be, so nothing changes under them; on in new ones.
+    Window {
+        app: String,
+        name: String,
+        #[serde(default)]
+        sound: bool,
+    },
     /// An image file (its transparency kept).
     Image { path: PathBuf },
     /// All of its box one colour (R, G, B, A).
@@ -1185,6 +1193,11 @@ pub struct AudioSourceCfg {
     /// Also on its own track, to rebalance in the editor.
     #[serde(default = "yes")]
     pub own_track: bool,
+    /// An app source put in for window layer `key`'s sound (see
+    /// `RecordSettings::sync_window_sounds`): it follows the layer, and goes
+    /// when no layer wants it. `None` for one added by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
     #[serde(default)]
     pub volume_db: f32,
     #[serde(default)]
@@ -1321,6 +1334,7 @@ impl AudioSourceCfg {
             enabled: true,
             in_mix: true,
             own_track: true,
+            window: None,
             volume_db: 0.0,
             muted: false,
             noise_reduction: NoiseReduction::Off,
@@ -1328,6 +1342,14 @@ impl AudioSourceCfg {
             old_noise_removal: false,
         }
     }
+}
+
+/// Whether two app ids (`SourceKind::App`'s, a window layer's) are the same
+/// app. Without regard to case, as capture finds them: an executable on
+/// Windows (`Game.exe` is `game.exe`), a program's file name on Linux. On
+/// macOS both come from the same bundle id, so case never differs there.
+pub fn same_app(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 /// A short random-ish id for a new source.
@@ -1715,6 +1737,9 @@ pub struct RecordSettings {
     pub player_muted: bool,
     /// The library's order.
     pub library_sort: LibrarySort,
+    /// Asking for a star on GitHub: what's counted, and whether it was
+    /// answered (see `star.rs`).
+    pub star: crate::star::Ask,
     /// Pre-sources audio list; migrated into `audio_sources` on load.
     #[serde(skip_serializing)]
     audio_tracks: Option<Vec<LegacyAudioTrack>>,
@@ -1794,6 +1819,7 @@ impl Default for RecordSettings {
             editor_snap: false,
             player_volume: 1.0,
             player_muted: false,
+            star: Default::default(),
             audio_tracks: None,
         }
     }
@@ -2849,6 +2875,90 @@ impl RecordSettings {
         }
     }
 
+    /// Each window layer whose sound is on (and whose app's sound can be
+    /// recorded, as `can_hear` says) has its app in the sound's list, as
+    /// an app source (its volume, mute, track there). One already there,
+    /// added by hand or for another layer, is used: an app is never in the
+    /// list twice. Otherwise one is put in for the layer (`window`), named
+    /// as the layer is; it follows the layer to another app, and goes with
+    /// the layer, or its sound turned off, unless another layer showing the
+    /// same app wants it (it's that one's then). One added by hand is never
+    /// taken out or renamed here.
+    pub fn sync_window_sounds(&mut self, can_hear: impl Fn(&str) -> bool) {
+        // Each layer that wants its app's sound: its key, app, the app's
+        // name, and what the source is called (as the layer is).
+        let wanted: Vec<(u64, String, String, String)> = self
+            .visuals
+            .iter()
+            .filter_map(|v| match &v.visual {
+                Visual::Window { app, name, sound: true } if can_hear(app) => Some((v.key, app.clone(), name.clone(), v.title.clone().unwrap_or_else(|| name.clone()))),
+                _ => None,
+            })
+            .collect();
+        let app_of = |s: &AudioSourceCfg| match &s.kind {
+            SourceKind::App { bundle_id, .. } => Some(bundle_id.clone()),
+            _ => None,
+        };
+        // Those put in for a layer: with it, on its app now; else another
+        // layer's showing that app with none of its own yet; else gone.
+        let mut taken: Vec<u64> = self.audio_sources.iter().filter_map(|s| s.window).filter(|k| wanted.iter().any(|w| w.0 == *k)).collect();
+        let mut gone: Vec<String> = Vec::new();
+        for s in &mut self.audio_sources {
+            let Some(key) = s.window else { continue };
+            let layer = wanted.iter().find(|w| w.0 == key).or_else(|| {
+                let app = app_of(s)?;
+                let other = wanted.iter().find(|w| same_app(&w.1, &app) && !taken.contains(&w.0))?;
+                taken.push(other.0);
+                Some(other)
+            });
+            let Some((key, app, app_name, name)) = layer else {
+                gone.push(s.id.clone());
+                continue;
+            };
+            s.window = Some(*key);
+            if !matches!(&s.kind, SourceKind::App { bundle_id, app_name: n } if bundle_id == app && n == app_name) {
+                s.kind = SourceKind::App { bundle_id: app.clone(), app_name: app_name.clone() };
+            }
+            if s.name != *name {
+                s.name = name.clone();
+            }
+        }
+        // One switched to an app that's there already (by hand, or for
+        // another layer): that one's used, this one goes.
+        let mut seen: Vec<String> = self.audio_sources.iter().filter(|s| s.window.is_none()).filter_map(app_of).collect();
+        self.audio_sources.retain(|s| {
+            if gone.contains(&s.id) {
+                return false;
+            }
+            let Some(app) = s.window.and(app_of(s)) else { return true };
+            if seen.iter().any(|a| same_app(a, &app)) {
+                return false;
+            }
+            seen.push(app);
+            true
+        });
+        for (key, app, app_name, name) in wanted {
+            if self.audio_sources.iter().any(|s| app_of(s).is_some_and(|a| same_app(&a, &app))) {
+                continue;
+            }
+            let mut s = AudioSourceCfg::new(&name, SourceKind::App { bundle_id: app, app_name });
+            s.window = Some(key);
+            self.audio_sources.push(s);
+        }
+    }
+
+    /// The user took app `app`'s source out of the sound's list: every
+    /// window layer showing it, its sound off (else it'd be put back).
+    pub fn window_sounds_off(&mut self, app: &str) {
+        for v in &mut self.visuals {
+            if let Visual::Window { app: a, sound, .. } = &mut v.visual
+                && same_app(a, app)
+            {
+                *sound = false;
+            }
+        }
+    }
+
     /// Whether `layer` is locked in the scene shown.
     pub fn is_locked(&self, layer: LayerKey) -> bool {
         self.locked.contains(&layer)
@@ -3016,6 +3126,8 @@ impl RecordSettings {
             }
         }
         for a in &mut s.audio_sources {
+            // A window layer's app's goes with its copy.
+            a.window = a.window.map(new_key);
             // A video's sound goes with its copy (its volume kept).
             a.id = match &mut a.kind {
                 SourceKind::Video { key } => {
@@ -4560,6 +4672,157 @@ mod scene_tests {
         assert!(s.remove_from_scene(LayerKey::Visual(5)));
         s.sync_video_sounds(|_| true);
         assert!(video(&s).is_empty(), "its video gone");
+    }
+
+    /// The app sources in the sound's list: (app, name, layer it's for).
+    fn app_sources(s: &RecordSettings) -> Vec<(String, String, Option<u64>)> {
+        s.audio_sources
+            .iter()
+            .filter_map(|a| match &a.kind {
+                SourceKind::App { bundle_id, .. } => Some((bundle_id.clone(), a.name.clone(), a.window)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn window(s: &mut RecordSettings, key: u64, app: &str, name: &str, sound: bool) {
+        s.visuals.push(VisualCfg::new(key, Visual::Window { app: app.into(), name: name.into(), sound }));
+        s.layer_order.insert(0, LayerKey::Visual(key));
+    }
+
+    fn set_window(s: &mut RecordSettings, key: u64, to: Visual) {
+        if let Some(v) = s.visual_mut(key) {
+            v.visual = to;
+        }
+    }
+
+    /// A window layer with its sound on has its app in the sound's list, on
+    /// its own track and in the mix, named as the layer is; it follows the
+    /// layer to another app and goes with it, or with its sound off. One
+    /// whose app's sound can't be recorded has none, and one from before
+    /// (no `sound`) is left as it was.
+    #[test]
+    fn a_window_layers_sound_is_an_app_source() {
+        let mut s = setup();
+        let before = s.audio_sources.len();
+        let old: Visual = serde_json::from_str(r#"{"type": "window", "app": "game.exe", "name": "Game"}"#).unwrap();
+        assert!(matches!(old, Visual::Window { sound: false, .. }), "a layer from before keeps its sound off");
+        window(&mut s, 5, "Game.exe", "Game", true);
+        s.sync_window_sounds(|_| false);
+        assert!(app_sources(&s).is_empty(), "its sound can't be recorded");
+        s.sync_window_sounds(|_| true);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("Game.exe".to_owned(), "Game".to_owned(), Some(5))]);
+        let a = s.audio_sources.last().unwrap();
+        assert!(a.enabled && a.in_mix && a.own_track);
+        assert_eq!(s.audio_sources.len(), before + 1);
+        let id = a.id.clone();
+        // Renamed: so is its source.
+        s.visual_mut(5).unwrap().title = Some("My game".into());
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s)[0].1, "My game");
+        // Switched to another app: the same source (its volume kept), on that app.
+        s.audio_sources.last_mut().unwrap().volume_db = -6.0;
+        s.visual_mut(5).unwrap().title = None;
+        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: true });
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("discord.exe".to_owned(), "Discord".to_owned(), Some(5))]);
+        let a = s.audio_sources.last().unwrap();
+        assert_eq!((a.id.clone(), a.volume_db, a.kind.clone()), (id, -6.0, SourceKind::App { bundle_id: "discord.exe".into(), app_name: "Discord".into() }));
+        // Its sound off, then on again; then the layer gone.
+        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: false });
+        s.sync_window_sounds(|_| true);
+        assert!(app_sources(&s).is_empty(), "its sound off");
+        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: true });
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s).len(), 1);
+        assert!(s.remove_from_scene(LayerKey::Visual(5)));
+        s.sync_window_sounds(|_| true);
+        assert!(app_sources(&s).is_empty(), "its layer gone");
+        assert_eq!(s.audio_sources.len(), before);
+    }
+
+    /// An app already in the sound's list (added by hand) is used, not added
+    /// again, whatever the case of its executable's name; it's left there,
+    /// as it was, when the layer goes. Two layers of one app share one
+    /// source, and it stays while either wants it.
+    #[test]
+    fn a_window_layer_uses_its_apps_source_if_there_is_one() {
+        let mut s = setup();
+        let mut mine = AudioSourceCfg::new("Game sound", SourceKind::App { bundle_id: "game.exe".into(), app_name: "Game".into() });
+        mine.volume_db = -3.0;
+        s.audio_sources.push(mine);
+        window(&mut s, 5, "Game.exe", "Game", true);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("game.exe".to_owned(), "Game sound".to_owned(), None)], "the one there is used");
+        // Switched to that app from another: its own goes, that one's used.
+        window(&mut s, 6, "discord.exe", "Discord", true);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s).len(), 2);
+        set_window(&mut s, 6, Visual::Window { app: "GAME.EXE".into(), name: "Game".into(), sound: true });
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("game.exe".to_owned(), "Game sound".to_owned(), None)]);
+        assert!(s.remove_from_scene(LayerKey::Visual(5)));
+        assert!(s.remove_from_scene(LayerKey::Visual(6)));
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("game.exe".to_owned(), "Game sound".to_owned(), None)], "added by hand: it stays");
+        assert_eq!(s.audio_sources.last().unwrap().volume_db, -3.0);
+
+        // Two layers of one app: one source, the first's; the second's once
+        // the first goes.
+        let mut s = setup();
+        window(&mut s, 5, "osu!.exe", "osu!", true);
+        window(&mut s, 6, "osu!.exe", "osu!", true);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("osu!.exe".to_owned(), "osu!".to_owned(), Some(5))]);
+        let id = s.audio_sources.last().unwrap().id.clone();
+        assert!(s.remove_from_scene(LayerKey::Visual(5)));
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("osu!.exe".to_owned(), "osu!".to_owned(), Some(6))]);
+        assert_eq!(s.audio_sources.last().unwrap().id, id, "the same source, its volume and meter kept");
+    }
+
+    /// Taking the app's source out of the sound's list turns the sound of
+    /// every layer of that app off, so it isn't put back; another app's
+    /// layer is left alone.
+    #[test]
+    fn removing_a_window_layers_source_turns_its_sound_off() {
+        let mut s = setup();
+        window(&mut s, 5, "Game.exe", "Game", true);
+        window(&mut s, 6, "discord.exe", "Discord", true);
+        s.sync_window_sounds(|_| true);
+        let at = s.audio_sources.iter().position(|a| a.window == Some(5)).unwrap();
+        let gone = s.audio_sources.remove(at);
+        if let SourceKind::App { bundle_id, .. } = &gone.kind {
+            s.window_sounds_off(bundle_id);
+        }
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("discord.exe".to_owned(), "Discord".to_owned(), Some(6))]);
+        assert!(matches!(s.visual(5).unwrap().visual, Visual::Window { sound: false, .. }));
+        assert!(matches!(s.visual(6).unwrap().visual, Visual::Window { sound: true, .. }));
+    }
+
+    /// A copied preset's window layer has its app's source, linked to the
+    /// copy (its volume kept), and the two presets' don't touch.
+    #[test]
+    fn a_copied_presets_window_layer_keeps_its_sound() {
+        let mut s = setup();
+        window(&mut s, 5, "Game.exe", "Game", true);
+        s.sync_window_sounds(|_| true);
+        s.audio_sources.last_mut().unwrap().volume_db = -9.0;
+        let first = s.active_preset;
+        let p = s.add_preset("Copy", true);
+        s.switch_preset(p);
+        let copy = s.visuals.iter().find(|v| matches!(v.visual, Visual::Window { .. })).map(|v| v.key).unwrap();
+        assert_ne!(copy, 5);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("Game.exe".to_owned(), "Game".to_owned(), Some(copy))]);
+        assert_eq!(s.audio_sources.last().unwrap().volume_db, -9.0);
+        let copied_id = s.audio_sources.last().unwrap().id.clone();
+        s.switch_preset(first);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("Game.exe".to_owned(), "Game".to_owned(), Some(5))]);
+        assert_ne!(s.audio_sources.last().unwrap().id, copied_id, "a source of its own");
     }
 
     #[test]

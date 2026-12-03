@@ -215,6 +215,9 @@ impl App {
         let arriving = ui_kit::just_arrived(page_ui.ctx());
         let now = page_ui.input(|i| i.time);
         ui_kit::arrive(&mut grid_ui, |ui| ui_kit::scroll(ui, "library_clips", |ui| {
+            // Asking for a star, when it's due: above the clips, scrolling
+            // away with them.
+            self.star_card(ui, !query.is_empty());
             origin = ui.cursor().min;
             let avail = ui.available_width();
             let m = crate::library_grid::Metrics::for_width(avail);

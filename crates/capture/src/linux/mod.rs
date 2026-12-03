@@ -93,14 +93,14 @@ pub(crate) use layers::{app_window_size, video_size};
 pub use kwin::helper as kde_stream_helper;
 pub use web_host::helper as web_helper;
 
-use crate::mixer::{self, Clock, LiveAudio, MixChange, MixInput};
+use crate::mixer::{self, Clock, LiveAudio, MixChange, MixInput, OwnTrack, TrackBlock, TrackTx};
 use crate::mp4file::Layout;
 use crate::mp4mux::Spec;
 use crate::outputs::{Capture, Outputs};
 use crate::shutter::Shutter;
-use crate::sources::{AudioCapture, mix_inputs, track_layout};
+use crate::sources::{AudioCapture, CaptureTracks, mix_inputs, sort_tracks, start_tracks};
 use crate::stream::StreamSettings;
-use crate::writer::{self, Writer};
+use crate::writer::{self, NewTrack, Writer};
 use crate::{AUDIO_BITRATE, BlendShape, Device, EncodeSettings, Mode, Recorder, Running, VideoSource};
 use image::Canvas;
 
@@ -650,6 +650,8 @@ struct Session {
     mix_changes: Option<Sender<MixChange>>,
     /// AAC encoder threads, one per track; they end when the mixer drops its senders.
     encoders: Vec<JoinHandle<()>>,
+    /// Which sources have a track of their own: one added gets one.
+    tracks: CaptureTracks,
     writer_tx: Sender<writer::Command>,
     writer: Option<Writer>,
     /// Frames a second, the frame's size, and whether the graphics card's
@@ -709,12 +711,11 @@ impl Session {
         let (width, height) = feed.recorded_size(s.size);
         let clock = Arc::new(Clock::default());
 
-        let (titles, comment, has_rest) = track_layout(&s.sources);
-        let tracks = titles.len();
+        let (titles, roles): (Vec<String>, Vec<writer::Role>) = start_tracks(&s.sources).into_iter().unzip();
         let layout = Layout {
-            spec: Spec { width, height, fps: s.fps, audio_titles: titles, audio_bitrate: AUDIO_BITRATE, comment, mov, reorder: 0 },
+            spec: Spec { width, height, fps: s.fps, audio_titles: titles, audio_bitrate: AUDIO_BITRATE, comment: String::new(), mov, reorder: 0 },
         };
-        let writer = Writer::new(layout, s.fps);
+        let writer = Writer::new(layout, roles.clone(), s.fps);
         let writer_tx = writer.tx.clone();
 
         let mut session = Self {
@@ -725,6 +726,7 @@ impl Session {
             mixer: None,
             mix_changes: None,
             encoders: Vec::new(),
+            tracks: CaptureTracks::new(&s.sources, roles.len()),
             writer_tx,
             writer: Some(writer),
             fps: s.fps,
@@ -737,21 +739,19 @@ impl Session {
             // One PCM channel + AAC encoder per track, in layout order: the
             // mix, each own track, the rest.
             let mut pcm_senders = Vec::new();
-            for track in 0..tracks {
-                let (tx, rx) = mpsc::channel::<Vec<f32>>();
+            for track in 0..roles.len() {
+                let (tx, rx) = mpsc::channel::<TrackBlock>();
                 pcm_senders.push(tx);
                 session.encoders.push(ffmpeg::spawn_aac(track, AUDIO_BITRATE, rx, session.writer_tx.clone())?);
             }
-            let mut tracks = pcm_senders.into_iter();
-            let mix_track = tracks.next();
+            let (sums, mut own) = sort_tracks(&roles, pcm_senders);
             let audio = AudioCapture::start(&s.sources, live, clock.clone())?;
-            let inputs = mix_inputs(&s.sources, &audio.feeds, live, |_| tracks.next());
-            let rest_track = if has_rest { tracks.next() } else { None };
+            let inputs = mix_inputs(&s.sources, &audio.feeds, live, |_| own.next());
             session.audio = Some(audio);
             let stop = Arc::new(AtomicBool::new(false));
             let (mix_changes, changes) = mpsc::channel();
             session.mix_changes = Some(mix_changes);
-            let mixer = mixer::spawn_changing_mixer(inputs, changes, mix_track, rest_track, live.clone(), clock.clone(), host_now, MIX_LATENCY, stop.clone());
+            let mixer = mixer::spawn_changing_mixer(inputs, changes, sums, live.clone(), clock.clone(), host_now, MIX_LATENCY, stop.clone());
             session.mixer = Some((stop, mixer));
 
             let picture = Picture::new(feed.clone(), width, height, s.fps, s.screen.clone(), s.layers.clone());
@@ -792,8 +792,20 @@ impl Session {
             let _ = changes.send(MixChange::Remove(source.id));
         }
         for (source, feed) in added {
-            eprintln!("audio source \"{}\": added while capturing, into the mix", source.name);
-            let input = MixInput { channel: live.channel(&source.id), id: source.id, feed, in_mix: source.in_mix, track: None };
+            let track = self.tracks.new_track(&source).and_then(|(index, role)| match start_track(index, role, &source, &self.writer_tx) {
+                Ok((tx, encoder)) => {
+                    self.encoders.push(encoder);
+                    Some(OwnTrack { tx, late: true })
+                }
+                Err(e) => {
+                    eprintln!("audio source \"{}\": its own track couldn't start: {e:#}", source.name);
+                    self.tracks.not_started(&source);
+                    None
+                }
+            });
+            let into = if track.is_some() { "into the mix and a track of its own" } else { "into the mix" };
+            eprintln!("audio source \"{}\": added while capturing, {into}", source.name);
+            let input = MixInput { channel: live.channel(&source.id), id: source.id, feed, in_mix: source.in_mix, track };
             let _ = changes.send(MixChange::Add(input));
         }
         true
@@ -1489,9 +1501,66 @@ impl Drop for PreviewCapture {
     }
 }
 
+/// Start audio track `index` (`role`) for `source`, added while capturing:
+/// its encoder, and the writer told of it. Its sound goes to what's
+/// returned.
+fn start_track(index: usize, role: writer::Role, source: &crate::sources::AudioSource, out: &Sender<writer::Command>) -> Result<(TrackTx, JoinHandle<()>)> {
+    out.send(writer::Command::AddTrack(NewTrack { title: source.name.clone(), role, format: crate::mp4file::TrackFormat })).map_err(|_| anyhow::anyhow!("the writer has stopped"))?;
+    let (tx, rx) = mpsc::channel();
+    Ok((tx, ffmpeg::spawn_aac(index, AUDIO_BITRATE, rx, out.clone())?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source with a track of its own added while clipping (a microphone,
+    /// `HASTECLIP_MIC`) has its track in the next clip saved, from when it
+    /// was added, silent before; an app source whose app doesn't run has
+    /// none, being silent all along (issue #113). The desktop's sound keeps
+    /// its own: play something meanwhile, and into the mic. Needs an X
+    /// display, PipeWire, and ffprobe on `PATH`.
+    #[test]
+    #[ignore = "captures the screen, the desktop's sound and a microphone: cargo test -p capture a_source_added_while_clipping -- --ignored"]
+    fn a_source_added_while_clipping_has_its_own_track() {
+        use crate::sources::{AudioSource, SourceKind};
+        let live = LiveAudio::new();
+        let mut rec = LinuxRecorder::new(live.clone());
+        let mic = std::env::var("HASTECLIP_MIC").unwrap_or_else(|_| crate::audio::list_audio_devices().default_input.expect("a microphone"));
+        let desktop = AudioSource { id: "desktop".into(), name: "Desktop".into(), kind: SourceKind::Desktop { exclude_app_sources: false, leave_out: Vec::new() }, in_mix: true, own_track: true };
+        let app = AudioSource { id: "app".into(), name: "No such app".into(), kind: SourceKind::App { bundle_id: "no-such-app".into() }, in_mix: true, own_track: true };
+        let mic = AudioSource { id: "mic".into(), name: "Mic".into(), kind: SourceKind::Microphone { device: mic }, in_mix: true, own_track: true };
+        let screen = list_screens().into_iter().next().expect("a screen");
+        let dir = std::env::temp_dir().join(format!("hc-added-track-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = EncodeSettings {
+            output_dir: dir.clone(), container_ext: "mp4".into(), fps: 30, blend_samples: 1, blend_shape: Default::default(), video_bitrate_kbps: 4000,
+            size: crate::VideoSize { short_side: Some(480), ..Default::default() }, codec: crate::VideoCodec::H264, encoder: crate::EncoderMode::Software, replay_seconds: 10,
+            video: VideoSource::Screen { id: screen.id, hook: crate::GameHook { auto: false }, method: Default::default() },
+            away_screen: None, webcam: None, layers: crate::layers::main_only(), screen: Arc::new(Mutex::new(crate::ScreenPlacement::whole(crate::Framing::Fit))),
+            sources: vec![desktop.clone(), app.clone()], stream: None,
+        };
+        rec.start(Mode::ReplayBuffer, &settings).unwrap();
+        thread::sleep(Duration::from_secs(3));
+        assert!(rec.set_sources(&[desktop.clone(), app.clone(), mic.clone()]), "taken while capturing");
+        thread::sleep(Duration::from_secs(3));
+        let clip = rec.save_clip(&dir).unwrap().finish().expect("a clip");
+        rec.stop_all();
+        let probe = |entries: &str| {
+            let out = std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries", entries, "-of", "csv=p=0"]).arg(&clip).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let streams = probe("stream=codec_type,duration:stream_tags=handler_name");
+        eprintln!("clip {}:\n{streams}{}", clip.display(), probe("format_tags=comment"));
+        let titles: Vec<&str> = streams.lines().filter(|l| l.starts_with("audio")).map(|l| l.rsplit(',').next().unwrap()).collect();
+        assert_eq!(titles, ["Mix", "Desktop", "Mic"], "{streams}");
+        let durations: Vec<f64> = streams.lines().filter_map(|l| l.split(',').nth(1)?.parse().ok()).collect();
+        let (shortest, longest) = durations.iter().fold((f64::MAX, 0f64), |(a, b), d| (a.min(*d), b.max(*d)));
+        assert!(longest - shortest < 0.1, "{durations:?}");
+        assert!(probe("format_tags=comment").contains("hasteclip:mix=1,2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Recording games and apps follows the picked program's window once
     /// it's in focus, at the window's own size, and says which it is.

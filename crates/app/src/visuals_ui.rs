@@ -196,6 +196,23 @@ impl App {
         self.settings.sync_video_sounds(|p| known.get(p).copied().flatten().is_some_and(|i| i.3));
     }
 
+    /// Whether window layers' app `app`'s sound can be recorded
+    /// (`capture::window_sound`), asked once.
+    pub(crate) fn window_sound(&mut self, app: &str) -> bool {
+        *self.window_sound.entry(app.to_owned()).or_insert_with(|| capture::window_sound(app))
+    }
+
+    /// Each window layer's app's sound source kept with it (see
+    /// `RecordSettings::sync_window_sounds`). Every frame, as videos' are.
+    pub(crate) fn sync_window_sounds(&mut self) {
+        let apps: Vec<String> = self.settings.visuals.iter().filter_map(|v| if let Visual::Window { app, sound: true, .. } = &v.visual { Some(app.clone()) } else { None }).collect();
+        for a in &apps {
+            self.window_sound(a);
+        }
+        let known = &self.window_sound;
+        self.settings.sync_window_sounds(|a| known.get(a).copied().unwrap_or(false));
+    }
+
     /// A boxed source's picture's size as it shows: cropped, then turned.
     pub(crate) fn visual_size(&mut self, key: u64) -> Option<(u32, u32)> {
         let own = self.visual_own_size(key)?;

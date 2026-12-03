@@ -4,8 +4,9 @@
 //! skip or get wrong (a build of your own says so, and its commit: its version
 //! number is only a placeholder), and the log file shown in the file manager,
 //! ready to drag in as the form asks. The ideas others asked for are a click
-//! away too, to add a thumbs up to rather than ask again. Nothing here pops up
-//! by itself.
+//! away too, to add a thumbs up to rather than ask again, and so is starring
+//! HasteClip, for anyone who'd like to (the library asks once too: see
+//! `star`). Nothing here pops up by itself.
 //!
 //! Only the forms' text fields are filled in: GitHub fills those from the
 //! link, and a link it won't take (a label someone may not set) is a 404.
@@ -24,6 +25,7 @@ pub(crate) enum Choice {
     Bug,
     Idea,
     Ideas,
+    Star,
 }
 
 /// The rail's feedback item in `r`, and its menu: what was chosen in it.
@@ -52,6 +54,9 @@ pub(crate) fn item(ui: &mut egui::Ui, r: Rect) -> Option<Choice> {
         if Item::new("Ideas others asked for").icon(icon::THUMBS_UP).tip("The most wanted first: give the ones you'd like a thumbs up").show(ui).clicked() {
             return Some(Choice::Ideas);
         }
+        if Item::new("Star HasteClip").icon(icon::STAR).tip("Stars help other people find HasteClip").show(ui).clicked() {
+            return Some(Choice::Star);
+        }
         None
     })
     .flatten()
@@ -72,6 +77,11 @@ impl App {
             }
             Choice::Idea => feature_request_url(),
             Choice::Ideas => ideas_url(),
+            Choice::Star => {
+                // Gone to star it: the library won't ask.
+                self.settings.star.done = true;
+                crate::update::REPO.to_owned()
+            }
         };
         ctx.open_url(egui::OpenUrl::new_tab(url));
     }
@@ -251,5 +261,45 @@ mod tests {
             }
         }
         assert_eq!(got, Some(Choice::Bug), "the first choice in the menu");
+    }
+
+    /// The menu's last row, Star HasteClip, shows whole once the menu has
+    /// settled, and choosing it says so.
+    #[test]
+    fn star_row() {
+        fn row(shape: &egui::Shape, clip: Rect) -> Option<(Rect, Rect)> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == "Star HasteClip" => Some((t.galley.rect.translate(t.pos.to_vec2()), clip)),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| row(s, clip)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let item_rect = Rect::from_min_size(egui::pos2(8.0, 500.0), egui::vec2(64.0, 58.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let frame = |events: Vec<egui::Event>, time: f64| {
+            let raw = egui::RawInput { screen_rect: Some(screen), max_texture_side: Some(8192), time: Some(time), events, ..Default::default() };
+            let mut chosen = None;
+            let mut out = ctx.run_ui(raw, |ui| chosen = item(ui, item_rect));
+            out.textures_delta.clear();
+            (chosen, out.shapes.iter().find_map(|c| row(&c.shape, c.clip_rect)))
+        };
+        let click = |at: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ]
+        };
+        frame(vec![], 0.0);
+        frame(click(item_rect.center()), 0.1);
+        let mut star = None;
+        for i in 2..8 {
+            star = frame(vec![], 0.1 * f64::from(i)).1;
+        }
+        let (words, shown) = star.expect("the Star HasteClip row");
+        assert!(shown.contains_rect(words), "it's cut off: {words:?}, of which {shown:?} shows");
+        assert_eq!(frame(click(words.center()), 0.9).0, Some(Choice::Star));
     }
 }
