@@ -20,6 +20,17 @@
 //!
 //! The file itself is written by `FileWriter`: AVAssetWriter on macOS
 //! (`avwriter`), our own MP4 muxer on Windows and Linux (`mp4file`).
+//!
+//! **Tracks.** The audio tracks are the capture's: the mix, each source's
+//! own, and the rest of the mix ([`Role`]); a source added while capturing
+//! gets a track of its own from then on ([`Command::AddTrack`]). A
+//! recording's tracks are set when it starts, so it has those the capture
+//! started with, a source added since in its rest track. A clip's are
+//! chosen when it's saved, from what's in it: the mix, and each other track
+//! with sound in it ([`clip_tracks`]). A track that starts partway through
+//! starts with silence ([`SILENT_AAC`]), so it stays in time with the
+//! others, and one that's silent all through (an app that doesn't run, a
+//! source added after) isn't there at all.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -30,10 +41,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 
 #[cfg(target_os = "macos")]
-pub(crate) use crate::avwriter::{FileWriter, Layout, VideoFrame};
-use crate::mixer::RATE;
+pub(crate) use crate::avwriter::{FileWriter, Layout, TrackFormat, VideoFrame};
+use crate::mixer::{RATE, TrackBlock};
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-pub(crate) use crate::mp4file::{FileWriter, Layout, VideoFrame};
+pub(crate) use crate::mp4file::{FileWriter, Layout, TrackFormat, VideoFrame};
 use crate::stream::{Sink, StreamFrame, StreamSettings};
 
 /// One encoded AAC packet and the frame (48 kHz sample index) it starts at.
@@ -42,15 +53,139 @@ pub struct AacPacket {
     pub frame: i64,
 }
 
+/// Frames in an AAC packet.
+const PACKET_FRAMES: i64 = 1024;
+
 /// How long an AAC packet's sound lasts (1024 samples).
-const PACKET_SECS: f64 = 1024.0 / RATE as f64;
+const PACKET_SECS: f64 = PACKET_FRAMES as f64 / RATE as f64;
+
+/// One AAC-LC packet of silence, 48 kHz stereo: what a track that starts
+/// partway through a clip starts with. Any AAC-LC decoder takes it, whichever
+/// encoder made the track's other packets (it's ffmpeg's, for silence).
+pub(crate) const SILENT_AAC: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
 
 /// Something to write: a video frame, one AAC packet for audio track
 /// `track`, or one of the stream's own pictures (from its encoder).
 pub(crate) enum Media {
     Video { frame: VideoFrame, pts: f64, key: bool },
-    Audio { track: usize, packet: AacPacket },
+    /// `silent`: made from silence only (see [`TrackBlock::silent`]).
+    Audio { track: usize, packet: AacPacket, silent: bool },
     Stream(StreamFrame),
+}
+
+/// What an audio track is, which decides the files it's in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// The clip's mix: in every file, its first audio track.
+    Mix,
+    /// A source's own track. `in_mix`: part of the mix (the mix tag says
+    /// so). `late`: started while capturing, so not in a recording.
+    Own { in_mix: bool, late: bool },
+    /// "Other clip audio" in a recording (`crate::mixer::Sums::rest`).
+    Rest,
+    /// "Other clip audio" in a clip (`crate::mixer::Sums::clip_rest`).
+    ClipRest,
+}
+
+impl Role {
+    /// Part of the mix: the editor rebuilds the mix from the tracks that
+    /// are.
+    fn in_mix(self) -> bool {
+        matches!(self, Role::Own { in_mix: true, .. } | Role::Rest | Role::ClipRest)
+    }
+}
+
+/// An audio track started while capturing (a source's own, added).
+pub(crate) struct NewTrack {
+    pub title: String,
+    pub role: Role,
+    /// What its packets are (their encoder's format, on macOS).
+    pub format: TrackFormat,
+}
+
+/// The mix tag (`crate::sources::MIX_TAG_PREFIX`) of a file with tracks
+/// `roles`: which are part of the mix. None for a file without sound.
+fn mix_tag(roles: &[Role]) -> String {
+    if roles.is_empty() {
+        return String::new();
+    }
+    let members: Vec<String> = roles.iter().enumerate().filter(|(_, r)| r.in_mix()).map(|(i, _)| i.to_string()).collect();
+    format!("{}{}", crate::sources::MIX_TAG_PREFIX, members.join(","))
+}
+
+/// The tracks a file of `layout`'s, with tracks `roles`, has when it's of
+/// the tracks `picks` alone (in that order): its layout, and where each of
+/// the capture's tracks is in it, if it is.
+fn file_layout(layout: &Layout, roles: &[Role], picks: &[usize]) -> (Layout, Vec<Option<usize>>) {
+    let tag = mix_tag(&picks.iter().map(|&k| roles[k]).collect::<Vec<_>>());
+    let mut place = vec![None; roles.len()];
+    for (i, &k) in picks.iter().enumerate() {
+        place[k] = Some(i);
+    }
+    (layout.pick(picks, tag), place)
+}
+
+/// The tracks a recording has: those the capture started with.
+fn recording_tracks(roles: &[Role]) -> Vec<usize> {
+    (0..roles.len()).filter(|&k| matches!(roles[k], Role::Mix | Role::Own { late: false, .. } | Role::Rest)).collect()
+}
+
+/// The tracks a clip has, of the capture's (`roles`), given which have
+/// sound in it (`sound`: a packet that isn't silent): the mix, always; each
+/// source's own with sound; and the rest with sound, if a source's own is
+/// there (with none, the mix alone is all the sound, as when a capture has
+/// no tracks of its own).
+fn clip_tracks(roles: &[Role], sound: &[bool]) -> Vec<usize> {
+    let own = (0..roles.len()).any(|k| matches!(roles[k], Role::Own { .. }) && sound[k]);
+    (0..roles.len())
+        .filter(|&k| match roles[k] {
+            Role::Mix => true,
+            Role::Own { .. } => sound[k],
+            Role::ClipRest => own && sound[k],
+            Role::Rest => false,
+        })
+        .collect()
+}
+
+/// What an AAC encoder's thread knows of its track's sound
+/// ([`TrackBlock`]s), to place and mark the packets that come out.
+#[derive(Default)]
+pub(crate) struct TrackSound {
+    /// Where its sound starts in the capture (in frames): an encoder counts
+    /// its packets from its own start, a track started while capturing
+    /// later than the others.
+    start: Option<i64>,
+    /// The spans of its sound that weren't silent, oldest first.
+    sound: VecDeque<(i64, i64)>,
+}
+
+impl TrackSound {
+    /// The mixer sent `block`, which goes to the encoder now.
+    pub(crate) fn took(&mut self, block: &TrackBlock) {
+        self.start.get_or_insert(block.frame);
+        if block.silent {
+            return;
+        }
+        let end = block.frame + (block.pcm.len() / 2) as i64;
+        match self.sound.back_mut() {
+            Some(last) if last.1 >= block.frame => last.1 = last.1.max(end),
+            _ => self.sound.push_back((block.frame, end)),
+        }
+    }
+
+    /// `packet` from the encoder, its frame counted from the encoder's
+    /// start, for track `track`: placed in the capture, and silent if none
+    /// of the sound around it wasn't. Around it: a packet's sound overlaps
+    /// its neighbours', and an encoder holds some back.
+    pub(crate) fn media(&mut self, track: usize, mut packet: AacPacket) -> Media {
+        packet.frame += self.start.unwrap_or(0);
+        let (from, to) = (packet.frame - 2 * PACKET_FRAMES, packet.frame + 2 * PACKET_FRAMES);
+        while self.sound.front().is_some_and(|s| s.1 < from) {
+            self.sound.pop_front();
+        }
+        let silent = !self.sound.iter().any(|&(a, b)| a < to && b > from);
+        Media::Audio { track, packet, silent }
+    }
 }
 
 pub(crate) enum Command {
@@ -72,6 +207,9 @@ pub(crate) enum Command {
     EndRecord(Sender<Result<()>>),
     /// Start streaming to these destinations (`Some`), or end the stream.
     Stream(Option<StreamSettings>),
+    /// A track started while capturing: the next audio track. Its packets
+    /// come after this.
+    AddTrack(NewTrack),
 }
 
 /// Ask the replay writer behind `tx` for a clip of the last `seconds` in `dir`.
@@ -107,14 +245,17 @@ impl Writer {
     /// A writer with nothing running yet: clipping, recording and streaming
     /// are each started (and stopped) by their own [`Command`]. When every
     /// sender's gone, a recording still running is finished, and what that
-    /// gave is what [`Self::join`] says.
-    pub(crate) fn new(layout: Layout, fps: u32) -> Self {
-        Self::spawn(move |rx| writer_loop(rx, layout, fps))
+    /// gave is what [`Self::join`] says. `roles`: what each of `layout`'s
+    /// audio tracks is.
+    pub(crate) fn new(layout: Layout, roles: Vec<Role>, fps: u32) -> Self {
+        Self::spawn(move |rx| writer_loop(rx, layout, roles, fps))
     }
 
-    /// Record straight to `file` (hidden partial path; the caller renames it).
+    /// Record straight to `file` (hidden partial path; the caller renames
+    /// it), every track of `layout` (the first the mix, the others in it).
     pub(crate) fn record(file: PathBuf, layout: Layout, fps: u32) -> Self {
-        let w = Self::new(layout, fps);
+        let roles = (0..layout.audio_tracks()).map(|k| if k == 0 { Role::Mix } else { Role::Own { in_mix: true, late: false } }).collect();
+        let w = Self::new(layout, roles, fps);
         let _ = w.tx.send(Command::Record(file));
         w
     }
@@ -135,18 +276,17 @@ impl Writer {
     }
 }
 
-fn writer_loop(rx: Receiver<Command>, layout: Layout, fps: u32) -> Result<()> {
-    let tracks = layout.audio_tracks();
+fn writer_loop(rx: Receiver<Command>, mut layout: Layout, mut roles: Vec<Role>, fps: u32) -> Result<()> {
     let mut ring: Option<Ring> = None;
     let mut asked = Asked::default();
     let mut recording: Option<Recording> = None;
     let mut stream: Option<Sink> = None;
     let mut saves: Vec<JoinHandle<()>> = Vec::new();
-    let mut save = |ask: Ask, items: Vec<(f64, Media)>| {
-        let layout = layout.clone();
+    let mut save = |ask: Ask, items: Vec<(f64, Media)>, layout: &Layout, roles: &[Role]| {
+        let (layout, roles) = (layout.clone(), roles.to_vec());
         // Writing happens off this thread so the ring keeps filling.
         saves.push(thread::spawn(move || {
-            let _ = ask.done.send(write_clip(&ask.out, &items, &layout, fps));
+            let _ = ask.done.send(write_clip(&ask.out, &items, &layout, &roles, fps));
         }));
         saves.retain(|h| !h.is_finished());
     };
@@ -168,18 +308,22 @@ fn writer_loop(rx: Receiver<Command>, layout: Layout, fps: u32) -> Result<()> {
                 if let Some(s) = &mut stream {
                     match &m {
                         Media::Stream(f) => s.video(f),
-                        Media::Audio { track: 0, packet } => s.audio(&packet.data, packet.frame),
+                        Media::Audio { track: 0, packet, .. } => s.audio(&packet.data, packet.frame),
                         _ => {}
                     }
                 }
                 if !matches!(m, Media::Stream(_)) {
                     if let Some(r) = &mut recording {
-                        r.push(&m, &layout, fps);
+                        r.push(&m, fps);
                     }
                     if let Some(ring) = &mut ring {
                         ring.push(m);
                     }
                 }
+            }
+            Some(Command::AddTrack(track)) => {
+                layout.add_track(track.title, track.format);
+                roles.push(track.role);
             }
             Some(Command::SetWindow(window)) => {
                 if let Some(ring) = &mut ring {
@@ -193,8 +337,8 @@ fn writer_loop(rx: Receiver<Command>, layout: Layout, fps: u32) -> Result<()> {
             Some(Command::Replay(None)) => {
                 // Clips still waiting for their sound get what there is.
                 if let Some(ring) = ring.take() {
-                    for (ask, items) in asked.ready(&ring, tracks, Instant::now() + Asked::WAIT) {
-                        save(ask, items);
+                    for (ask, items) in asked.ready(&ring, roles.len(), Instant::now() + Asked::WAIT) {
+                        save(ask, items, &layout, &roles);
                     }
                 }
             }
@@ -205,18 +349,18 @@ fn writer_loop(rx: Receiver<Command>, layout: Layout, fps: u32) -> Result<()> {
                 Some(ring) => match ring.newest_video() {
                     Some(end) => asked.0.push(Ask { out, seconds, done, end, until: Instant::now() + Asked::WAIT }),
                     // No picture yet: nothing to wait for (`write_clip` says so).
-                    None => save(Ask { out, seconds, done, end: 0.0, until: Instant::now() }, Vec::new()),
+                    None => save(Ask { out, seconds, done, end: 0.0, until: Instant::now() }, Vec::new(), &layout, &roles),
                 },
             },
             Some(Command::Record(file)) => {
                 if let Some(old) = recording.take() {
                     let _ = old.finish();
                 }
-                let mut r = Recording::new(file, tracks);
+                let mut r = Recording::new(file, &layout, &roles);
                 // Clipping: from the newest keyframe it has, so it starts now.
                 if let Some(ring) = &ring {
                     for m in ring.since_newest_key() {
-                        r.push(m, &layout, fps);
+                        r.push(m, fps);
                     }
                 }
                 recording = Some(r);
@@ -231,7 +375,7 @@ fn writer_loop(rx: Receiver<Command>, layout: Layout, fps: u32) -> Result<()> {
                 if let Some(old) = stream.take() {
                     old.stop();
                 }
-                stream = Some(Sink::start(&s, tracks > 0, fps));
+                stream = Some(Sink::start(&s, !roles.is_empty(), fps));
             }
             // Each destination's ffmpeg ends its stream properly, which can
             // take a moment: waited for off this thread, so the ring and the
@@ -244,8 +388,8 @@ fn writer_loop(rx: Receiver<Command>, layout: Layout, fps: u32) -> Result<()> {
             None => {}
         }
         if let Some(ring) = &mut ring {
-            for (ask, items) in asked.ready(ring, tracks, Instant::now()) {
-                save(ask, items);
+            for (ask, items) in asked.ready(ring, roles.len(), Instant::now()) {
+                save(ask, items, &layout, &roles);
             }
             ring.hold = asked.hold();
         }
@@ -258,8 +402,8 @@ fn writer_loop(rx: Receiver<Command>, layout: Layout, fps: u32) -> Result<()> {
     // The capture stopped (its sound is all in): clips still waiting get
     // what there is.
     if let Some(ring) = &ring {
-        for (ask, items) in asked.ready(ring, tracks, Instant::now() + Asked::WAIT) {
-            save(ask, items);
+        for (ask, items) in asked.ready(ring, roles.len(), Instant::now() + Asked::WAIT) {
+            save(ask, items, &layout, &roles);
         }
     }
     if let Some(s) = stream.take() {
@@ -286,6 +430,10 @@ fn writer_loop(rx: Receiver<Command>, layout: Layout, fps: u32) -> Result<()> {
 /// A recording being written, straight to its file.
 struct Recording {
     file: PathBuf,
+    /// Its tracks: those the capture started with (see [`recording_tracks`]).
+    layout: Layout,
+    /// Where each of the capture's tracks is in the file, if it is.
+    place: Vec<Option<usize>>,
     /// Opened at the first keyframe, so the file opens on a clean picture.
     writer: Option<FileWriter>,
     /// The first thing that went wrong: what's written up to it is kept.
@@ -307,11 +455,13 @@ struct Ending {
 }
 
 impl Recording {
-    fn new(file: PathBuf, tracks: usize) -> Self {
-        Self { file, writer: None, error: None, newest_video: None, sound: vec![None; tracks], ending: None }
+    fn new(file: PathBuf, layout: &Layout, roles: &[Role]) -> Self {
+        let (layout, place) = file_layout(layout, roles, &recording_tracks(roles));
+        let tracks = layout.audio_tracks();
+        Self { file, layout, place, writer: None, error: None, newest_video: None, sound: vec![None; tracks], ending: None }
     }
 
-    fn push(&mut self, media: &Media, layout: &Layout, fps: u32) {
+    fn push(&mut self, media: &Media, fps: u32) {
         if self.error.is_some() {
             return; // keep draining so capture never blocks on us
         }
@@ -322,7 +472,7 @@ impl Recording {
         }
         if self.writer.is_none() {
             let Media::Video { pts, key: true, .. } = media else { return };
-            match FileWriter::create(&self.file, layout, *pts, fps, true) {
+            match FileWriter::create(&self.file, &self.layout, *pts, fps, true) {
                 Ok(w) => self.writer = Some(w),
                 Err(e) => {
                     self.error = Some(e);
@@ -330,18 +480,31 @@ impl Recording {
                 }
             }
         }
-        if let Err(e) = self.writer.as_mut().map_or(Ok(()), |w| w.append(media)) {
+        // A track the file hasn't (one started since) isn't written.
+        let track = match media {
+            Media::Audio { track, .. } => match self.place.get(*track).copied().flatten() {
+                Some(k) => Some(k),
+                None => return,
+            },
+            _ => None,
+        };
+        let Some(w) = self.writer.as_mut() else { return };
+        let written = match (media, track) {
+            (Media::Audio { packet, .. }, Some(k)) => w.append_audio(k, packet),
+            _ => w.append(media),
+        };
+        if let Err(e) = written {
             self.error = Some(e);
             return;
         }
-        match media {
-            Media::Video { pts, .. } => self.newest_video = Some(self.newest_video.map_or(*pts, |v| v.max(*pts))),
-            Media::Audio { track, .. } => {
-                if let Some(s) = self.sound.get_mut(*track) {
+        match (media, track) {
+            (Media::Video { pts, .. }, _) => self.newest_video = Some(self.newest_video.map_or(*pts, |v| v.max(*pts))),
+            (Media::Audio { .. }, Some(k)) => {
+                if let Some(s) = self.sound.get_mut(k) {
                     *s = Some(s.map_or(t, |s| s.max(t)));
                 }
             }
-            Media::Stream(_) => {}
+            _ => {}
         }
     }
 
@@ -443,23 +606,30 @@ impl Ring {
 
     /// The newest moment every track has reached, up to `until`. The sound
     /// runs a little behind the picture, so a clip cut at the newest picture
-    /// would end with a fraction of a second of silence.
+    /// would end with a fraction of a second of silence. Of the tracks
+    /// there's sound of: one with none yet (started a moment ago) isn't
+    /// waited for, and isn't in the clip.
     fn reached(&self, audio_tracks: usize, until: f64) -> Option<f64> {
         let newest_video = self.newest_video()?;
-        let newest_audio = (0..audio_tracks)
-            .map(|k| {
-                self.items.iter().rev().find_map(|(t, m)| match m {
-                    Media::Audio { track, .. } if *track == k => Some(*t),
-                    _ => None,
-                })
-            })
-            .collect::<Option<Vec<f64>>>()
-            .and_then(|v| v.into_iter().reduce(f64::min));
-        match (audio_tracks, newest_audio) {
-            (0, _) => Some(newest_video.min(until)),
-            (_, Some(a)) => Some(newest_video.min(a).min(until)),
-            (_, None) => None,
+        if audio_tracks == 0 {
+            return Some(newest_video.min(until));
         }
+        let mut newest: Vec<Option<f64>> = vec![None; audio_tracks];
+        let mut found = 0;
+        for (t, m) in self.items.iter().rev() {
+            if let Media::Audio { track, .. } = m
+                && let Some(n) = newest.get_mut(*track)
+                && n.is_none()
+            {
+                *n = Some(*t);
+                found += 1;
+                if found == audio_tracks {
+                    break;
+                }
+            }
+        }
+        let newest_audio = newest.into_iter().flatten().reduce(f64::min)?;
+        Some(newest_video.min(newest_audio).min(until))
     }
 
     /// Everything from the keyframe nearest `end - seconds` up to `end`,
@@ -548,16 +718,69 @@ impl Asked {
     }
 }
 
-fn write_clip(out: &Path, items: &[(f64, Media)], layout: &Layout, fps: u32) -> Result<PathBuf> {
+/// Write the clip of `items`, from its first keyframe, with the tracks
+/// [`clip_tracks`] picks of the capture's (`layout`'s, `roles`), each
+/// starting with silence up to its first packet if it starts after the
+/// clip does.
+fn write_clip(out: &Path, items: &[(f64, Media)], layout: &Layout, roles: &[Role], fps: u32) -> Result<PathBuf> {
     let Some((start, _)) = items.iter().find(|(_, m)| matches!(m, Media::Video { key: true, .. })) else {
         bail!("no buffered footage yet — give it a second");
     };
-    let mut w = FileWriter::create(out, layout, *start, fps, false)?;
+    let mut sound = vec![false; roles.len()];
+    let mut first: Vec<Option<i64>> = vec![None; roles.len()];
     for (_, m) in items {
-        w.append(m)?;
+        if let Media::Audio { track, packet, silent } = m
+            && *track < roles.len()
+        {
+            sound[*track] |= !silent;
+            first[*track] = Some(first[*track].map_or(packet.frame, |f| f.min(packet.frame)));
+        }
+    }
+    let (layout, place) = file_layout(layout, roles, &clip_tracks(roles, &sound));
+    let mut pads = silence_before(&first, &place, (start * RATE as f64).round() as i64);
+    let mut w = FileWriter::create(out, &layout, *start, fps, false)?;
+    // The file opens at its first picture (on Windows and Linux): the
+    // silence goes in after it, in time with the rest.
+    let mut opened = false;
+    for (t, m) in items {
+        while opened && pads.front().is_some_and(|(_, p)| p.frame as f64 / RATE as f64 <= *t) {
+            let (k, p) = pads.pop_front().unwrap();
+            w.append_audio(k, &p)?;
+        }
+        opened |= matches!(m, Media::Video { key: true, .. });
+        match m {
+            Media::Audio { track, packet, .. } => {
+                if let Some(k) = place.get(*track).copied().flatten() {
+                    w.append_audio(k, packet)?;
+                }
+            }
+            _ => w.append(m)?,
+        }
+    }
+    for (k, p) in pads {
+        w.append_audio(k, &p)?;
     }
     w.finish()?;
     Ok(out.to_path_buf())
+}
+
+/// Silent packets for each track in a file starting at frame `start` (of
+/// the capture) whose first packet (`first`, by the capture's track) comes
+/// a packet or more after it: back from that packet to the start, so the
+/// track starts with the others. Track `k` of the capture is the file's
+/// `place[k]`. In time order, each with the file's track.
+fn silence_before(first: &[Option<i64>], place: &[Option<usize>], start: i64) -> VecDeque<(usize, AacPacket)> {
+    let mut pads = Vec::new();
+    for (k, f) in first.iter().enumerate() {
+        let (Some(f), Some(Some(at))) = (f, place.get(k)) else { continue };
+        let mut frame = f - PACKET_FRAMES;
+        while frame >= start {
+            pads.push((*at, AacPacket { data: SILENT_AAC.to_vec(), frame }));
+            frame -= PACKET_FRAMES;
+        }
+    }
+    pads.sort_by_key(|(k, p)| (p.frame, *k));
+    pads.into()
 }
 
 fn media_time(m: &Media) -> f64 {
@@ -573,8 +796,8 @@ impl Media {
     fn share(&self) -> Media {
         match self {
             Media::Video { frame, pts, key } => Media::Video { frame: frame.clone(), pts: *pts, key: *key },
-            Media::Audio { track, packet } => {
-                Media::Audio { track: *track, packet: AacPacket { data: packet.data.clone(), frame: packet.frame } }
+            Media::Audio { track, packet, silent } => {
+                Media::Audio { track: *track, packet: AacPacket { data: packet.data.clone(), frame: packet.frame }, silent: *silent }
             }
             Media::Stream(f) => Media::Stream(f.clone()),
         }
@@ -592,7 +815,7 @@ mod tests {
     }
 
     fn audio(t: f64) -> Media {
-        Media::Audio { track: 0, packet: AacPacket { data: vec![0; 4], frame: (t * RATE as f64) as i64 } }
+        Media::Audio { track: 0, packet: AacPacket { data: vec![0; 4], frame: (t * RATE as f64) as i64 }, silent: false }
     }
 
     /// Video stalls for a moment while audio keeps coming: an audio packet newer
@@ -658,7 +881,7 @@ mod tests {
             pushed.0 += 1;
             while sound && pushed.1 as f64 * packet <= t - 0.4 {
                 for track in 0..2 {
-                    ring.push(Media::Audio { track, packet: AacPacket { data: vec![0; 4], frame: pushed.1 as i64 * 1024 } });
+                    ring.push(Media::Audio { track, packet: AacPacket { data: vec![0; 4], frame: pushed.1 as i64 * 1024 }, silent: false });
                 }
                 pushed.1 += 1;
             }
@@ -731,12 +954,18 @@ mod tests {
     /// A writer like a capture's: 60 fps, one track of sound.
     fn capture_writer() -> Writer {
         let spec = crate::mp4mux::Spec { width: 1920, height: 1080, fps: 60, audio_titles: vec!["Mix".into()], audio_bitrate: 192_000, comment: String::new(), mov: false, reorder: 0 };
-        Writer::new(Layout { spec }, 60)
+        Writer::new(Layout { spec }, vec![Role::Mix], 60)
     }
 
     /// Pictures at 60 fps (a keyframe every second, with its set-up) from
     /// frame `from` to `to`, and the sound 0.4 s behind them, into `w`.
     fn feed(w: &Writer, frames: std::ops::RangeInclusive<i64>) {
+        feed_tracks(w, frames, &[(0, i64::MIN, false)]);
+    }
+
+    /// [`feed`], with the sound of each of `tracks`: (track, from which
+    /// packet, silent).
+    fn feed_tracks(w: &Writer, frames: std::ops::RangeInclusive<i64>, tracks: &[(usize, i64, bool)]) {
         // x264's 1080p SPS, and a PPS.
         let sps = vec![0x67, 0x64, 0x00, 0x2a, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x01, 0xe0, 0x3c, 0x60, 0xc6, 0x58];
         let config = crate::mp4mux::VideoConfig::Avc(crate::mp4mux::AvcConfig { sps, pps: vec![0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0] });
@@ -748,7 +977,9 @@ mod tests {
             // The sound's packets up to 0.4 s ago.
             let (from, to) = ((((n - 1) as f64 / 60.0 - 0.4) / PACKET_SECS).floor() as i64, ((t - 0.4) / PACKET_SECS).floor() as i64);
             for p in (from + 1).max(0)..=to {
-                w.tx.send(Command::Media(Media::Audio { track: 0, packet: AacPacket { data: vec![0x21, 0, 0, 0], frame: p * 1024 } })).unwrap();
+                for &(track, _, silent) in tracks.iter().filter(|t| p >= t.1) {
+                    w.tx.send(Command::Media(Media::Audio { track, packet: AacPacket { data: vec![0x21, 0, 0, 0], frame: p * 1024 }, silent })).unwrap();
+                }
             }
         }
     }
@@ -838,5 +1069,157 @@ mod tests {
         ring.hold = asked.hold();
         play(&mut ring, &mut pushed, 42.2, true);
         assert!(ring.items.front().unwrap().0 >= 42.0 - 7.0 - 1.0, "kept from {}", ring.items.front().unwrap().0);
+    }
+
+    /// A track started a moment ago, with no sound in the ring yet, isn't
+    /// waited for: the clip ends where the others' sound got to. Once its
+    /// sound comes, it's waited for as they are.
+    #[test]
+    fn a_new_track_without_sound_yet_isnt_waited_for() {
+        let mut ring = Ring::new(12.0);
+        let mut pushed = (0, 0);
+        play(&mut ring, &mut pushed, 5.0, true);
+        let two = ring.reached(2, f64::INFINITY).unwrap();
+        assert_eq!(ring.reached(3, f64::INFINITY), Some(two), "track 2 has nothing yet");
+        // Its first packet, behind the others'.
+        let behind = two - 0.1;
+        ring.push(Media::Audio { track: 2, packet: AacPacket { data: vec![0; 4], frame: (behind * RATE as f64) as i64 }, silent: false });
+        let three = ring.reached(3, f64::INFINITY).unwrap();
+        assert!((three - behind).abs() < 1e-3, "{three}: now it's waited for");
+    }
+
+    /// The tracks of every audio track in the MP4 at `path`, in order: its
+    /// name and how many packets it has.
+    fn audio_tracks(path: &Path) -> Vec<(String, u32)> {
+        fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
+            let mut out = Vec::new();
+            let mut off = 0;
+            while off + 8 <= b.len() {
+                let size = u32::from_be_bytes(b[off..off + 4].try_into().unwrap()) as usize;
+                out.push((b[off + 4..off + 8].try_into().unwrap(), &b[off + 8..off + size]));
+                off += size;
+            }
+            out
+        }
+        fn child<'a>(b: &'a [u8], kind: &[u8; 4]) -> &'a [u8] {
+            boxes(b).into_iter().find(|(k, _)| k == kind).map(|(_, c)| c).unwrap()
+        }
+        let file = std::fs::read(path).unwrap();
+        let moov = child(&file, b"moov");
+        boxes(moov)
+            .into_iter()
+            .filter(|(k, _)| k == b"trak")
+            .filter_map(|(_, trak)| {
+                let mdia = child(trak, b"mdia");
+                let hdlr = child(mdia, b"hdlr");
+                if &hdlr[8..12] != b"soun" {
+                    return None;
+                }
+                let name = String::from_utf8_lossy(&hdlr[24..]).trim_end_matches('\0').to_string();
+                let stsz = child(child(child(mdia, b"minf"), b"stbl"), b"stsz");
+                Some((name, u32::from_be_bytes(stsz[8..12].try_into().unwrap())))
+            })
+            .collect()
+    }
+
+    /// A capture started with the mix, a game's own track (its app not
+    /// running: silent) and the clips' rest; a mic added 3 s in, with a
+    /// track of its own. A clip saved then has the mix and the mic's track,
+    /// as long as the mix (silence up to where the mic came); not the
+    /// game's, silent all through, nor the rest, silent too. A recording
+    /// started after the mic came has the tracks the capture started with.
+    #[test]
+    fn a_clip_has_the_tracks_with_sound_in_it() {
+        let dir = std::env::temp_dir().join(format!("hc-writer-test3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let titles = ["Mix", "Game", "Other clip audio"];
+        let spec = crate::mp4mux::Spec { width: 1920, height: 1080, fps: 60, audio_titles: titles.map(String::from).to_vec(), audio_bitrate: 192_000, comment: String::new(), mov: false, reorder: 0 };
+        let roles = vec![Role::Mix, Role::Own { in_mix: true, late: false }, Role::ClipRest];
+        let w = Writer::new(Layout { spec }, roles, 60);
+        w.tx.send(Command::Replay(Some(30.0))).unwrap();
+        let start = [(0, i64::MIN, false), (1, i64::MIN, true), (2, i64::MIN, true)];
+        feed_tracks(&w, 0..=180, &start);
+        w.tx.send(Command::AddTrack(NewTrack { title: "Mic".into(), role: Role::Own { in_mix: true, late: true }, format: TrackFormat })).unwrap();
+        // The mic's sound from 3 s on (packet 140), behind like the rest.
+        let with_mic = [start[0], start[1], start[2], (3, 141, false)];
+        feed_tracks(&w, 181..=330, &with_mic);
+        let clip = dir.join("clip.mp4");
+        let (tx, rx) = mpsc::channel();
+        w.tx.send(Command::SaveClip { out: clip.clone(), seconds: 5.0, done: tx }).unwrap();
+        let recording = dir.join("recording.mp4");
+        w.tx.send(Command::Record(recording.clone())).unwrap();
+        feed_tracks(&w, 331..=400, &with_mic);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let tracks = audio_tracks(&clip);
+        assert_eq!(tracks.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["Mix", "Mic"]);
+        assert_eq!(tracks[0].1, tracks[1].1, "the mic's track as long as the mix: {tracks:?}");
+        let (done_tx, done_rx) = mpsc::channel();
+        w.tx.send(Command::EndRecord(done_tx)).unwrap();
+        feed_tracks(&w, 401..=440, &with_mic);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let names: Vec<String> = audio_tracks(&recording).into_iter().map(|t| t.0).collect();
+        assert_eq!(names, ["Mix", "Game"], "the tracks it started with, not the clips' rest");
+        w.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// How a capture's tracks make each file's (none of it needs a picture).
+#[cfg(test)]
+mod track_tests {
+    use super::*;
+
+    const MIX: Role = Role::Mix;
+    const GAME: Role = Role::Own { in_mix: true, late: false };
+    const MIC: Role = Role::Own { in_mix: true, late: true };
+    const ALONE: Role = Role::Own { in_mix: false, late: false };
+
+    /// A clip has the mix, and each other track with sound in it; the rest
+    /// only with a source's own track there too. A recording has the ones
+    /// the capture started with: its own rest, never the clips'.
+    #[test]
+    fn which_tracks_a_file_has() {
+        let roles = [MIX, GAME, ALONE, Role::Rest, Role::ClipRest, MIC];
+        assert_eq!(clip_tracks(&roles, &[true, true, true, true, true, true]), [0, 1, 2, 4, 5]);
+        assert_eq!(clip_tracks(&roles, &[false, false, true, true, true, false]), [0, 2, 4], "silent ones left out, the mix never");
+        assert_eq!(clip_tracks(&roles, &[true, false, false, true, true, false]), [0], "no own track: the mix alone");
+        assert_eq!(recording_tracks(&roles), [0, 1, 2, 3]);
+        assert_eq!(mix_tag(&[MIX, GAME, ALONE, Role::ClipRest]), "hasteclip:mix=1,3");
+        assert_eq!(mix_tag(&[MIX]), "hasteclip:mix=");
+        assert_eq!(mix_tag(&[]), "");
+    }
+
+    /// An encoder's packets are counted from its start: a track started 1 s
+    /// into the capture has them placed from there. One is silent when the
+    /// sound around it is, by what the mixer said of each block.
+    #[test]
+    fn packets_are_placed_and_marked() {
+        let mut sound = TrackSound::default();
+        let block = |frame: i64, silent| TrackBlock { frame, pcm: vec![0.0; 960 * 2], silent };
+        // 1 s in; silent for 0.2 s, then sound for 0.2 s, then silent.
+        for k in 0..30 {
+            sound.took(&block(48_000 + k * 960, !(10..20).contains(&k)));
+        }
+        let marks: Vec<(i64, bool)> = (0..28)
+            .map(|p| match sound.media(3, AacPacket { data: Vec::new(), frame: p * 1024 }) {
+                Media::Audio { track: 3, packet, silent } => (packet.frame, silent),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(marks[0].0, 48_000, "from where the track started");
+        let loud = (48_000 + 9_600, 48_000 + 19_200);
+        for (frame, silent) in marks {
+            let near = frame + 2048 > loud.0 && frame - 2048 < loud.1;
+            assert_eq!(silent, !near, "the packet at {frame}");
+        }
+    }
+
+    /// A track whose first packet is 2.5 packets after the clip's start
+    /// starts with two silent ones; one that starts with it has none.
+    #[test]
+    fn a_late_track_starts_with_silence() {
+        let pads = silence_before(&[Some(1000), None, Some(1000 + 2560)], &[Some(0), None, Some(1)], 1000);
+        let pads: Vec<(usize, i64, Vec<u8>)> = pads.into_iter().map(|(k, p)| (k, p.frame, p.data)).collect();
+        assert_eq!(pads, [(1, 1000 + 512, SILENT_AAC.to_vec()), (1, 1000 + 1536, SILENT_AAC.to_vec())]);
     }
 }

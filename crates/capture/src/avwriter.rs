@@ -44,9 +44,29 @@ pub(crate) struct Layout {
     pub comment: String,
 }
 
+/// What an audio track's packets are: their encoder's format.
+pub(crate) type TrackFormat = SendFormat;
+
 impl Layout {
     pub(crate) fn audio_tracks(&self) -> usize {
         self.audio_formats.len()
+    }
+
+    /// One more audio track, at the end.
+    pub(crate) fn add_track(&mut self, title: String, format: TrackFormat) {
+        self.audio_titles.push(title);
+        self.audio_formats.push(format);
+    }
+
+    /// This, with only the audio tracks `picks` (in that order), and the
+    /// file comment `comment`.
+    pub(crate) fn pick(&self, picks: &[usize], comment: String) -> Layout {
+        Layout {
+            video_format: self.video_format.clone(),
+            audio_formats: picks.iter().map(|&k| self.audio_formats[k].clone()).collect(),
+            audio_titles: picks.iter().map(|&k| self.audio_titles[k].clone()).collect(),
+            comment,
+        }
     }
 }
 
@@ -121,25 +141,34 @@ impl FileWriter {
     }
 
     pub(crate) fn append(&mut self, media: &Media) -> Result<()> {
-        let (input, sample) = match media {
+        match media {
             Media::Video { frame, pts, .. } => {
                 // Exact CFR timestamps relative to the file start.
                 let n = ((pts - self.start) * self.fps as f64).round() as i64;
-                (&self.video, retime_video(&frame.0, n, self.fps)?)
+                let sample = retime_video(&frame.0, n, self.fps)?;
+                self.write(&self.video, &sample)
             }
-            Media::Audio { track, packet } => {
-                let Some(input) = self.audio.get(*track) else { return Ok(()) };
-                let start_frame = (self.start * RATE as f64).round() as i64;
-                if packet.frame < start_frame {
-                    return Ok(());
-                }
-                let shifted = AacPacket { data: packet.data.clone(), frame: packet.frame - start_frame };
-                let fmt = &self.audio_formats[*track].0;
-                (input, packet_sample(&shifted, fmt).context("couldn't wrap an audio packet")?)
-            }
+            Media::Audio { track, packet, .. } => self.append_audio(*track, packet),
             // The stream's own pictures never go in a file.
-            Media::Stream(_) => return Ok(()),
-        };
+            Media::Stream(_) => Ok(()),
+        }
+    }
+
+    /// An AAC packet for the file's audio track `track`.
+    pub(crate) fn append_audio(&mut self, track: usize, packet: &AacPacket) -> Result<()> {
+        let Some(input) = self.audio.get(track) else { return Ok(()) };
+        let start_frame = (self.start * RATE as f64).round() as i64;
+        if packet.frame < start_frame {
+            return Ok(());
+        }
+        let shifted = AacPacket { data: packet.data.clone(), frame: packet.frame - start_frame };
+        let fmt = &self.audio_formats[track].0;
+        let sample = packet_sample(&shifted, fmt).context("couldn't wrap an audio packet")?;
+        self.write(input, &sample)
+    }
+
+    /// Hand `sample` to `input`.
+    fn write(&self, input: &AVAssetWriterInput, sample: &CMSampleBuffer) -> Result<()> {
         unsafe {
             // Real-time inputs interleave themselves; this only waits when the disk
             // briefly can't keep up.
@@ -154,7 +183,7 @@ impl FileWriter {
                     bail!("the file writer stopped accepting data");
                 }
             }
-            if !input.appendSampleBuffer(&sample) {
+            if !input.appendSampleBuffer(sample) {
                 bail!("writing failed: {}", writer_error(&self.writer));
             }
         }

@@ -1819,10 +1819,13 @@ pub trait Recorder {
     }
 
     /// Capture these audio sources from now on, without restarting (see
-    /// [`SOURCES_WHILE_CAPTURING`]). The file's tracks stay as they started:
-    /// a source added goes into the mix at once, and into the rest track if
-    /// there's one, having no track of its own (but the one it had at the
-    /// start, if it's added back). One taken out goes silent in its tracks.
+    /// [`SOURCES_WHILE_CAPTURING`]). A source added goes into the mix at
+    /// once. One with a track of its own gets one, started then (or the one
+    /// it had, if it's added back): clips saved from then on have it, each
+    /// clip having the tracks with sound in it (`writer`). A recording's
+    /// tracks stay as they started: there it's in the rest track, if
+    /// there's one, until the capture starts again. One taken out goes
+    /// silent in its tracks.
     /// A microphone given another device switches to it (as
     /// [`Self::set_mic`]). Anything else about a source waits for the next
     /// start. Returns whether it was applied.

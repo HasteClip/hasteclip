@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::mixer::RATE;
 use crate::mp4mux::{Data, Muxer, Spec, VideoConfig};
-use crate::writer::Media;
+use crate::writer::{AacPacket, Media};
 
 /// An encoded video frame (AVCC for H.264, normalized OBUs for AV1), shared
 /// between the replay ring and the clips being saved from it.
@@ -27,9 +27,25 @@ pub(crate) struct Layout {
     pub spec: Spec,
 }
 
+/// What an audio track's packets are: AAC-LC, 48 kHz stereo, all alike.
+#[derive(Clone, Copy)]
+pub(crate) struct TrackFormat;
+
 impl Layout {
     pub(crate) fn audio_tracks(&self) -> usize {
         self.spec.audio_titles.len()
+    }
+
+    /// One more audio track, at the end.
+    pub(crate) fn add_track(&mut self, title: String, _format: TrackFormat) {
+        self.spec.audio_titles.push(title);
+    }
+
+    /// This, with only the audio tracks `picks` (in that order), and the
+    /// file comment `comment`.
+    pub(crate) fn pick(&self, picks: &[usize], comment: String) -> Layout {
+        let audio_titles = picks.iter().map(|&k| self.spec.audio_titles[k].clone()).collect();
+        Layout { spec: Spec { audio_titles, comment, ..self.spec.clone() } }
     }
 }
 
@@ -62,17 +78,20 @@ impl FileWriter {
                 }
                 self.mux.as_mut().unwrap().video(frame.0.data.clone(), pts - self.start, *key)
             }
-            Media::Audio { track, packet } => {
-                let Some(mux) = self.mux.as_mut() else { return Ok(()) };
-                let frame = packet.frame - (self.start * RATE as f64).round() as i64;
-                if frame < 0 {
-                    return Ok(());
-                }
-                mux.audio(*track, Arc::from(packet.data.as_slice()), frame)
-            }
+            Media::Audio { track, packet, .. } => self.append_audio(*track, packet),
             // The stream's own pictures never go in a file.
             Media::Stream(_) => Ok(()),
         }
+    }
+
+    /// An AAC packet for the file's audio track `track`.
+    pub(crate) fn append_audio(&mut self, track: usize, packet: &AacPacket) -> Result<()> {
+        let Some(mux) = self.mux.as_mut() else { return Ok(()) };
+        let frame = packet.frame - (self.start * RATE as f64).round() as i64;
+        if frame < 0 {
+            return Ok(());
+        }
+        mux.audio(track, Arc::from(packet.data.as_slice()), frame)
     }
 
     pub(crate) fn finish(self) -> Result<()> {

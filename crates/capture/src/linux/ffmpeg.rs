@@ -26,7 +26,8 @@ use crate::mixer::RATE;
 use crate::mp4file::{EncodedFrame, VideoFrame};
 use crate::mp4mux::{AvcConfig, VideoConfig, annexb_to_avcc};
 use crate::stream::StreamFrame;
-use crate::writer::{AacPacket, Command as WriterCommand, Media};
+use crate::mixer::TrackBlock;
+use crate::writer::{AacPacket, Command as WriterCommand, Media, TrackSound};
 
 /// The ffmpeg to run: one shipped next to the app wins over the one on `PATH`
 /// (as the editor does it). It dies with the thread that starts it — the
@@ -576,7 +577,7 @@ const AAC_FRAMES: i64 = 1024;
 
 /// AAC-encode one track's PCM (interleaved stereo at 48 kHz) and pass the
 /// packets to the writer as audio track `track`. Ends when `rx` closes.
-pub(crate) fn spawn_aac(track: usize, bitrate: u32, rx: Receiver<Vec<f32>>, out: Sender<WriterCommand>) -> Result<JoinHandle<()>> {
+pub(crate) fn spawn_aac(track: usize, bitrate: u32, rx: Receiver<TrackBlock>, out: Sender<WriterCommand>) -> Result<JoinHandle<()>> {
     let mut child = ffmpeg()
         .args(["-f", "f32le", "-ar", &RATE.to_string(), "-ac", "2", "-i", "pipe:0"])
         .args(["-c:a", "aac", "-b:a", &bitrate.to_string(), "-flush_packets", "1", "-f", "adts", "pipe:1"])
@@ -588,18 +589,22 @@ pub(crate) fn spawn_aac(track: usize, bitrate: u32, rx: Receiver<Vec<f32>>, out:
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let errors = spawn_stderr(child.stderr.take().unwrap());
+    // What's fed, to place and mark what comes out (on another thread).
+    let sound = Arc::new(Mutex::new(TrackSound::default()));
+    let fed = sound.clone();
     let feeder = thread::spawn(move || {
         let mut bytes = Vec::new();
-        while let Ok(pcm) = rx.recv() {
+        while let Ok(block) = rx.recv() {
+            fed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).took(&block);
             bytes.clear();
-            bytes.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
+            bytes.extend(block.pcm.iter().flat_map(|s| s.to_le_bytes()));
             if stdin.write_all(&bytes).is_err() {
                 break;
             }
         }
     });
     Ok(thread::Builder::new().name("aac".into()).spawn(move || {
-        if let Err(e) = read_aac(stdout, track, &out) {
+        if let Err(e) = read_aac(stdout, track, &sound, &out) {
             let detail = errors.join().unwrap_or_default();
             eprintln!("audio encoder stopped: {e:#}{}", detail.map(|d| format!("\n{d}")).unwrap_or_default());
         }
@@ -612,7 +617,7 @@ pub(crate) fn spawn_aac(track: usize, bitrate: u32, rx: Receiver<Vec<f32>>, out:
 /// one packet of priming (its delay), so packets are numbered from -1024:
 /// packet k holds the samples from 1024·(k−1) on, and the priming one falls
 /// before the file's start.
-fn read_aac(mut stdout: impl Read, track: usize, out: &Sender<WriterCommand>) -> Result<()> {
+fn read_aac(mut stdout: impl Read, track: usize, sound: &Mutex<TrackSound>, out: &Sender<WriterCommand>) -> Result<()> {
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 16 * 1024];
     let mut frame = -AAC_FRAMES;
@@ -633,7 +638,8 @@ fn read_aac(mut stdout: impl Read, track: usize, out: &Sender<WriterCommand>) ->
             let packet = AacPacket { data: pending[at + header..at + len].to_vec(), frame };
             frame += AAC_FRAMES;
             at += len;
-            if out.send(WriterCommand::Media(Media::Audio { track, packet })).is_err() {
+            let media = sound.lock().unwrap_or_else(std::sync::PoisonError::into_inner).media(track, packet);
+            if out.send(WriterCommand::Media(media)).is_err() {
                 bail!("the file writer stopped");
             }
         }
