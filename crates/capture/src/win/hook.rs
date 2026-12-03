@@ -14,6 +14,13 @@
 //!
 //! The hook doesn't draw the cursor (OBS draws it itself), so neither does
 //! this; [`super::cursor`] puts it on.
+//!
+//! Anti-cheat software lets OBS's hook in by its signature, so a game with
+//! anti-cheat is hooked like any other. Not one that doesn't allow it
+//! ([`NOT_ALLOWED`]), nor one it can't get into: one that keeps other
+//! programs out of its process, runs as administrator while we don't, or
+//! kept the hook out each time it was tried (see `HookFailures`). Which
+//! anti-cheat a game uses (`anticheat.rs`) only goes into saying why.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,19 +63,63 @@ pub fn available() -> bool {
     files().is_some()
 }
 
-/// Games known to need the hook, none with anti-cheat: Windows' capture
-/// records osu! stable in fullscreen as one frozen frame, and loses the
-/// cursor in Geometry Dash.
+/// Games known to need the hook: Windows' capture records osu! stable in
+/// fullscreen as one frozen frame, and loses the cursor in Geometry Dash.
 const NEEDS_HOOK: &[&str] = &["osu!.exe", "GeometryDash.exe"];
 
+/// Games that don't allow the hook, by executable: never hooked, even where
+/// it's needed. Counter-Strike 2's Trusted Mode lets nothing else into the
+/// game, and Valve says software that tries during a match can disconnect
+/// you from it, with a cooldown that can't be lifted (CS:GO had the same
+/// mode). Roblox's anti-cheat has kept OBS's hook out since 2023, and
+/// Bungie says Destiny 2 doesn't support it.
+const NOT_ALLOWED: &[&str] = &["cs2.exe", "csgo.exe", "RobloxPlayerBeta.exe", "destiny2.exe"];
+
+/// Whether game `exe` doesn't allow the hook (see [`NOT_ALLOWED`]).
+fn not_allowed(exe: &str) -> bool {
+    NOT_ALLOWED.iter().any(|n| n.eq_ignore_ascii_case(exe))
+}
+
+/// Why the hook can't be used on the game `window` is of, which keeps it
+/// out: its anti-cheat, named where it can be told.
+pub(crate) fn kept_out(window: HWND) -> crate::HookBlocked {
+    crate::HookBlocked::KeptOut { anticheat: super::system::window_app_path(window).and_then(|p| super::anticheat::anticheat(&p)) }
+}
+
 /// How to capture a game's window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Plan {
+    /// The hook, from the start: a game known to need it.
     Hook,
     /// Windows' capture (or Desktop Duplication), switching to the hook if
     /// the game's pictures stop reaching it.
     Watch,
+    /// Windows' capture (or Desktop Duplication): the hook can't be used on
+    /// this game (`why`). Its pictures are watched as `Watch`'s are, so a
+    /// game that needs the hook (`needed`: known to, or they stop) is said
+    /// to (see [`crate::game_capture_now`]).
+    Blocked { why: crate::HookBlocked, needed: bool },
+    /// Windows' capture (or Desktop Duplication): game capture is off, or
+    /// its files aren't there.
     Wgc,
+}
+
+impl Plan {
+    /// Whether the game's pictures are watched for stopping (exclusive
+    /// fullscreen): to hook it, or to say why it can't be.
+    pub(crate) fn watches(&self) -> bool {
+        matches!(self, Plan::Watch | Plan::Blocked { .. })
+    }
+
+    /// Whether the hook's for this game: it's known to need it, or it's
+    /// watched and its pictures stopped reaching the capture (`unseen`).
+    pub(crate) fn hooks(&self, unseen: bool) -> bool {
+        match self {
+            Plan::Hook => true,
+            Plan::Watch => unseen,
+            Plan::Blocked { .. } | Plan::Wgc => false,
+        }
+    }
 }
 
 /// How to capture `exe`'s window (see [`crate::GameHook`]), and why, for the
@@ -82,22 +133,27 @@ pub(crate) fn plan(exe: &str, window: HWND, settings: &crate::GameHook) -> (Plan
         return (Plan::Hook, "forced (HASTECLIP_FORCE_HOOK)".into());
     }
     if !settings.auto {
-        return (Plan::Wgc, "the hook is off".into());
+        return (Plan::Wgc, "game capture is off".into());
+    }
+    let needed = NEEDS_HOOK.iter().any(|n| n.eq_ignore_ascii_case(exe));
+    let blocked = |why| Plan::Blocked { why, needed };
+    if not_allowed(exe) {
+        return (blocked(crate::HookBlocked::NotAllowed), "the game doesn't allow game capture".into());
     }
     // Opening the game's process is the hook's first step: a game that keeps
-    // every other program out of it can't have the hook, allowed or not.
-    if !super::system::can_open(super::system::window_pid(window)) {
-        return (Plan::Wgc, "it keeps other programs out of its process, as anti-cheat does".into());
+    // every other program out of it can't have the hook.
+    let pid = super::system::window_pid(window);
+    if !super::system::can_open(pid) {
+        return (blocked(kept_out(window)), "it keeps other programs out of its process, as anti-cheat does".into());
     }
-    let allowed = settings.allowed.iter().any(|a| a.eq_ignore_ascii_case(exe));
-    let anticheat = super::system::window_app_path(window).and_then(|p| super::anticheat::anticheat(&p));
-    if let Some(ac) = anticheat.filter(|_| !allowed) {
-        return (Plan::Wgc, format!("uses {ac}"));
+    // Windows keeps a program's hooks out of programs running above it.
+    if super::system::runs_elevated(pid) == Some(true) && !super::system::elevated() {
+        return (blocked(crate::HookBlocked::Administrator), "it runs as administrator, and HasteClip doesn't".into());
     }
-    if NEEDS_HOOK.iter().any(|n| n.eq_ignore_ascii_case(exe)) {
+    if needed {
         return (Plan::Hook, "a game that needs it".into());
     }
-    (Plan::Watch, "no anti-cheat found; hooked if it turns out to be exclusive fullscreen".into())
+    (Plan::Watch, "hooked if it turns out to be exclusive fullscreen".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -272,9 +328,36 @@ impl Drop for View {
 pub(crate) struct HookCapture {
     stop: Arc<AtomicBool>,
     /// Over: the game closed, or the hook failed (why).
-    ended: Arc<Mutex<Option<String>>>,
+    ended: Arc<Mutex<Option<Ended>>>,
     thread: Option<JoinHandle<()>>,
 }
+
+/// Why a hook capture is over (see [`HookCapture::ended`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Ended {
+    pub(crate) why: String,
+    /// The hook never got into the game, and trying again soon won't
+    /// change that (see [`KeptOut`]).
+    pub(crate) kept_out: bool,
+}
+
+/// The hook didn't get into the game though it had every chance: its helper
+/// failed, or the game took messages all along (the hook loads at the next
+/// one) and the hook still never came up. Something keeps it out
+/// (anti-cheat), and each try is another knock: OBS's endless tries froze
+/// Vanguard's games while it turned the hook away. Unlike a game still
+/// loading, too busy to take the hook in time (issue #46), which is worth
+/// trying again.
+#[derive(Debug)]
+struct KeptOut(String);
+
+impl std::fmt::Display for KeptOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KeptOut {}
 
 impl HookCapture {
     pub(crate) fn start(gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureRate) -> Result<Self> {
@@ -289,20 +372,20 @@ impl HookCapture {
             super::system::multimedia_thread("Capture");
             let window = window;
             let result = run(&dir, &gpu, window.0, &latest, rate, &stop2);
-            let reason = match result {
-                Ok(()) => "stopped".to_owned(),
+            let end = match result {
+                Ok(()) => Ended { why: "stopped".to_owned(), kept_out: false },
                 Err(e) => {
                     eprintln!("game hook: {e:#}");
-                    format!("{e:#}")
+                    Ended { why: format!("{e:#}"), kept_out: e.downcast_ref::<KeptOut>().is_some() }
                 }
             };
-            *ended2.lock().unwrap() = Some(reason);
+            *ended2.lock().unwrap() = Some(end);
         })?;
         Ok(Self { stop, ended, thread: Some(thread) })
     }
 
     /// The capture is over (the game closed, or the hook failed): why.
-    pub(crate) fn ended(&self) -> Option<String> {
+    pub(crate) fn ended(&self) -> Option<Ended> {
         self.ended.lock().unwrap().clone()
     }
 }
@@ -320,6 +403,12 @@ impl Drop for HookCapture {
 /// window thread next handles a message, then waits for the game's next
 /// frame. (A guess; OBS retries forever.)
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// While the hook's helper nudges the game (OBS's: 4 s), how often to ask
+/// whether the game takes messages, and how long it gets to: a game that
+/// doesn't is busy, and the hook can't load in it yet.
+const ASK_EVERY: Duration = Duration::from_millis(500);
+const ASK_WITHIN: Duration = Duration::from_millis(250);
 
 fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureRate, stop: &AtomicBool) -> Result<()> {
     super::system::com_init();
@@ -360,8 +449,13 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureR
 
     // The hook's objects appear once it's loaded. The helper keeps nudging the
     // game's window thread for a few seconds after (to be sure); no need to
-    // wait for it, only to hear if it failed.
+    // wait for it, only to hear if it failed. Meanwhile, whether the game
+    // takes messages: the hook loads at the next one it takes, so one that
+    // took them all along and still has no hook was kept out (`KeptOut`).
     let deadline = Instant::now() + START_TIMEOUT;
+    let injected = helper.is_some();
+    let mut busy = false;
+    let mut ask_at = Instant::now();
     let (mutexes, info) = loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -369,11 +463,16 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureR
         if let Some(status) = helper.as_mut().and_then(|h| h.try_wait().ok().flatten()) {
             helper = None;
             if status.code() != Some(0) {
-                // inject-library.h: -1 OpenProcess, -2…-4 memory, -5 thread,
-                // -6 the hook's entry point, -7 SetWindowsHookEx, -8 the
-                // window thread never ran it; else a Windows error code.
-                bail!("the hook couldn't be loaded into the game (its helper said {:?})", status.code());
+                // inject-library.h: -1 the injection failed, -2 bad
+                // arguments, -3 the game's process couldn't be opened, -4 the
+                // helper couldn't load the hook itself; else a Windows error
+                // code (5: access denied, a game above us).
+                return Err(KeptOut(format!("the hook couldn't be loaded into the game (its helper said {:?})", status.code())).into());
             }
+        }
+        if helper.is_some() && Instant::now() >= ask_at {
+            ask_at = Instant::now() + ASK_EVERY;
+            busy |= !super::system::responding(window, ASK_WITHIN);
         }
         let found = (|| {
             let m1 = open_mutex(&format!("CaptureHook_TextureMutex1{pid}"))?;
@@ -389,7 +488,10 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureR
             if let Some(mut h) = helper {
                 let _ = h.kill();
             }
-            bail!("the hook didn't load in the game (anti-cheat, or the game runs as administrator?)");
+            if injected && !busy {
+                return Err(KeptOut("the hook didn't load in the game, though the game took messages all along (its anti-cheat keeps it out?)".into()).into());
+            }
+            bail!("the hook didn't load in the game{}", if busy { ", which was too busy to take it (still loading?)" } else { "" });
         }
         thread::sleep(Duration::from_millis(50));
     };
@@ -870,5 +972,28 @@ mod tests {
         assert_eq!(std::mem::offset_of!(HookInfo, frame_interval), 56);
         assert_eq!(std::mem::offset_of!(HookInfo, offsets), 68);
         assert_eq!(std::mem::size_of::<GraphicsOffsets>(), 76);
+    }
+
+    /// The games that don't allow the hook, in any case; games with other
+    /// anti-cheat aren't among them.
+    #[test]
+    fn games_that_dont_allow_the_hook() {
+        for exe in ["cs2.exe", "CS2.EXE", "csgo.exe", "RobloxPlayerBeta.exe", "robloxplayerbeta.exe", "destiny2.exe"] {
+            assert!(not_allowed(exe), "{exe}");
+        }
+        for exe in ["VALORANT-Win64-Shipping.exe", "FortniteClient-Win64-Shipping.exe", "r5apex.exe", "osu!.exe", "cs2", "dota2.exe"] {
+            assert!(!not_allowed(exe), "{exe}");
+        }
+    }
+
+    /// A failure the game kept the hook out of is told from the others
+    /// through the error, whatever context goes round it.
+    #[test]
+    fn kept_out_is_told_through_context() {
+        let e: anyhow::Error = KeptOut("kept out".into()).into();
+        assert!(e.downcast_ref::<KeptOut>().is_some());
+        let e = e.context("game hook");
+        assert!(e.downcast_ref::<KeptOut>().is_some());
+        assert!(anyhow::anyhow!("busy").downcast_ref::<KeptOut>().is_none());
     }
 }

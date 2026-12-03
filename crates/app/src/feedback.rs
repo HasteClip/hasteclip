@@ -98,7 +98,7 @@ impl App {
                 format!("records the screen with {how}")
             }
         };
-        let hook = match (capture::game_hook_available(), self.settings.game_capture) {
+        let hook = match (capture::game_hook_available(), self.settings.screen.game_capture) {
             (false, _) => "without the game capture hook's files",
             (true, true) => "game capture on",
             (true, false) => "game capture off",

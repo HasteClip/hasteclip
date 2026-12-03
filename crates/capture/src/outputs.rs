@@ -275,7 +275,7 @@ pub(crate) mod tests {
             }
         }
         let screen = crate::list_screens().into_iter().next().expect("a screen");
-        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() };
+        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false }, method: Default::default() };
         let fps = if crate::max_blend_rate(&video).unwrap_or(120) >= 120 { 60 } else { 30 };
         let size = crate::VideoSize { short_side: Some(1080), shape: None, exact: None };
         let (_, height) = crate::frame_size(&video, size).expect("the screen's size");
@@ -425,7 +425,7 @@ mod stream_alone_tests {
             codec: VideoCodec::Av1,
             encoder: crate::EncoderMode::Auto,
             replay_seconds: 10,
-            video: crate::VideoSource::Screen { id: String::new(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() },
+            video: crate::VideoSource::Screen { id: String::new(), hook: crate::GameHook { auto: false }, method: Default::default() },
             away_screen: None,
             webcam: None,
             layers: crate::layers::main_only(),

@@ -1,7 +1,7 @@
 // Refreshes crates/capture/src/win/anticheat-games.tsv, the games known to
 // use anti-cheat, from AreWeAntiCheatYet's list (MIT licence,
-// https://github.com/AreWeAntiCheatYet/AreWeAntiCheatYet). The game capture
-// hook is never used on these unless you ask for it.
+// https://github.com/AreWeAntiCheatYet/AreWeAntiCheatYet). Only to name the
+// anti-cheat that keeps the game capture hook out of a game, where one does.
 //
 //   node scripts/update-anticheat-list.mjs
 //

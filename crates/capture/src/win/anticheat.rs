@@ -1,6 +1,7 @@
-//! Whether a game uses anti-cheat, so the game capture hook stays out of it
-//! unless you ask for it. Anti-cheat software watches what's loaded into its
-//! game; a hook it doesn't recognise can get the game closed, or worse.
+//! Which anti-cheat a game uses, to name it when the game capture hook can't
+//! get into the game. The hook itself goes into games with anti-cheat like
+//! any other: it's OBS's own, signed, loaded the way OBS loads it, which
+//! anti-cheat software knows and lets in (see `hook.rs`).
 //!
 //! Three ways to tell, any one enough: the anti-cheat's own files next to the
 //! game (Easy Anti-Cheat, BattlEye and most others ship a folder or a

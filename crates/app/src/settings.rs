@@ -397,11 +397,16 @@ pub struct ScreenCfg {
     pub turns: u8,
     pub flip_h: bool,
     pub flip_v: bool,
+    /// Games Windows' own capture can't record properly (exclusive
+    /// fullscreen, a lost cursor) are recorded through game capture, OBS's
+    /// hook (see `capture::GameHook`). Off: the display (or the window) as
+    /// Windows shows it, overlays drawn by other apps included. Windows only.
+    pub game_capture: bool,
 }
 
 impl Default for ScreenCfg {
     fn default() -> Self {
-        Self { enabled: true, in_front: false, placed: None, turns: 0, flip_h: false, flip_v: false }
+        Self { enabled: true, in_front: false, placed: None, turns: 0, flip_h: false, flip_v: false, game_capture: true }
     }
 }
 
@@ -1099,16 +1104,6 @@ pub struct CaptureApp {
     pub name: String,
 }
 
-/// A game with anti-cheat that game capture may be used on anyway (the user
-/// accepted the risk), by executable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AllowedGame {
-    pub id: String,
-    pub name: String,
-    /// The anti-cheat it was found to use, to show.
-    pub anticheat: String,
-}
-
 /// Where an audio source's sound comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1687,14 +1682,12 @@ pub struct RecordSettings {
     pub audio_sources: Vec<AudioSourceCfg>,
     /// Keep the clip's mix from clipping when sources add up too loud.
     pub limiter: bool,
-    /// Record games Windows' own capture can't see properly (exclusive
-    /// fullscreen, a lost cursor) through the game capture hook, where it's
-    /// safe: never on games with anti-cheat unless allowed below (see
-    /// `capture::GameHook`). Recording the screen or games and
-    /// apps alike.
-    pub game_capture: bool,
-    /// Games with anti-cheat game capture may be used on anyway.
-    pub game_capture_allowed: Vec<AllowedGame>,
+    /// Game capture as Settings had it, for every preset's screen, before it
+    /// was the screen's own (`ScreenCfg::game_capture`): read only, moved
+    /// there on load. (Its list of games with anti-cheat it could be used on
+    /// went: it's used on them like any other game now.)
+    #[serde(skip_serializing)]
+    game_capture: Option<bool>,
     /// How a whole display is captured (Windows).
     pub screen_capture: ScreenCapture,
 
@@ -1791,8 +1784,7 @@ impl Default for RecordSettings {
             game_titles: GameTitles::default(),
             audio_sources: default_sources(),
             limiter: true,
-            game_capture: true,
-            game_capture_allowed: Vec::new(),
+            game_capture: None,
             screen_capture: ScreenCapture::Auto,
             screenshot_format: ScreenshotFormat::Png,
             copy_screenshots: true,
@@ -2155,6 +2147,7 @@ impl RecordSettings {
         s.upgrade_scenes();
         s.upgrade_save_sound();
         s.upgrade_noise_reduction();
+        s.upgrade_game_capture();
         s.clean_app_names();
         if let Some(old) = s.audio_tracks.take() {
             s.audio_sources = migrate(&old);
@@ -2162,6 +2155,17 @@ impl RecordSettings {
             Self::save_json(&s.to_json());
         }
         s
+    }
+
+    /// Game capture turned off in Settings, from before it was the screen's
+    /// own, stays off: on the screen of every preset.
+    fn upgrade_game_capture(&mut self) {
+        if self.game_capture.take() == Some(false) {
+            self.screen.game_capture = false;
+            for s in self.presets.iter_mut().filter_map(|p| p.setup.as_deref_mut()) {
+                s.screen.game_capture = false;
+            }
+        }
     }
 
     /// A single chosen app (from before several could be) becomes a list of one.
@@ -3138,9 +3142,6 @@ impl RecordSettings {
                 clean(&mut s.audio_sources, &mut s.capture, &mut s.idle_apps);
             }
         }
-        for g in &mut self.game_capture_allowed {
-            cut(&mut g.name, g.id.trim_end_matches(".exe"));
-        }
     }
 
     /// A built-in sound that's gone (Silverfish) becomes the default, so the
@@ -3911,8 +3912,7 @@ mod tests {
                 {"id": "c", "name": "Microphone", "kind": {"type": "microphone", "device": "default"}}
             ],
             "capture": {"type": "apps", "apps": [{"id": "Spotify.exe", "name": "Spotify\u00008\u0016\u0001FileV"}, {"id": "game.exe", "name": "Game"}]},
-            "idle_apps": {"type": "apps", "apps": [{"id": "Spotify.exe", "name": "Spotify \u0000"}]},
-            "game_capture_allowed": [{"id": "Spotify.exe", "name": "Spotify\u00008\u0016\u0001FileV", "anticheat": "Easy Anti-Cheat"}]
+            "idle_apps": {"type": "apps", "apps": [{"id": "Spotify.exe", "name": "Spotify \u0000"}]}
         }"#;
         let s = RecordSettings::from_saved(Some(saved.as_bytes()));
         let sources: Vec<_> = s
@@ -3927,7 +3927,6 @@ mod tests {
         let app = |id: &str, name: &str| CaptureApp { id: id.into(), name: name.into() };
         assert_eq!(s.capture, CaptureTarget::Apps { apps: vec![app("Spotify.exe", "Spotify"), app("game.exe", "Game")], away_screen: true });
         assert_eq!(s.idle_apps, Some(CaptureTarget::Apps { apps: vec![app("Spotify.exe", "Spotify")], away_screen: true }));
-        assert_eq!(s.game_capture_allowed[0].name, "Spotify");
         assert!(!s.to_json().contains("\\u0000"), "saved without them");
     }
 
@@ -3951,6 +3950,42 @@ mod tests {
         assert!(matches!(&kept.audio_sources[0].kind, SourceKind::App { app_name, .. } if app_name == "Spotify"));
         assert!(matches!(&kept.capture, CaptureTarget::Apps { apps, .. } if apps[0].name == "Spotify"));
         assert!(!s.to_json().contains("\\u0000"), "saved without them");
+    }
+
+    /// Game capture turned off in Settings, from before it was the Screen
+    /// source's own, stays off on the screen of every preset, and is saved
+    /// as theirs; its list of games with anti-cheat goes. On, or never
+    /// set, leaves them on.
+    #[test]
+    fn game_capture_off_in_settings_stays_off_in_every_preset() {
+        let saved = r#"{
+            "game_capture": false,
+            "game_capture_allowed": [{"id": "VALORANT-Win64-Shipping.exe", "name": "VALORANT", "anticheat": "Vanguard"}],
+            "presets": [
+                {"id": 1, "name": "Default"},
+                {"id": 2, "name": "Stream", "setup": {"screen": {"enabled": true}}}
+            ],
+            "active_preset": 1
+        }"#;
+        let s = RecordSettings::from_saved(Some(saved.as_bytes()));
+        assert!(!s.screen.game_capture);
+        let kept = |s: &RecordSettings| s.presets.iter().find(|p| p.id == 2).and_then(|p| p.setup.as_deref()).map(|p| p.screen.game_capture);
+        assert_eq!(kept(&s), Some(false), "the preset kept aside too");
+        let json = s.to_json();
+        let top: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(top.get("game_capture").is_none() && top.get("game_capture_allowed").is_none(), "Settings' own are gone");
+        let again = RecordSettings::from_saved(Some(json.as_bytes()));
+        assert!(!again.screen.game_capture);
+        assert_eq!(kept(&again), Some(false));
+
+        // One turned back on stays on: nothing of Settings' is left to turn it off.
+        let mut on = again;
+        on.screen.game_capture = true;
+        assert!(RecordSettings::from_saved(Some(on.to_json().as_bytes())).screen.game_capture);
+
+        for saved in [r#"{"game_capture": true}"#, "{}"] {
+            assert!(RecordSettings::from_saved(Some(saved.as_bytes())).screen.game_capture, "{saved}");
+        }
     }
 }
 

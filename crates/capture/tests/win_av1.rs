@@ -43,7 +43,7 @@ fn win_recorder_av1_record_and_replay() {
         replay_seconds: 10,
         video: VideoSource::Screen {
             id: screen.id,
-            hook: capture::GameHook { auto: false, allowed: Vec::new() },
+            hook: capture::GameHook { auto: false },
             method: Default::default(),
         },
         away_screen: None,

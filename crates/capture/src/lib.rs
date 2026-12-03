@@ -744,22 +744,61 @@ pub enum VideoSource {
 /// When a game is recorded through the game capture hook (Windows) instead
 /// of Windows' own capture (whether recording games and apps or the screen), which can't see some games (exclusive fullscreen
 /// OpenGL records one frozen frame) and loses the cursor in others. The hook
-/// is OBS Studio's, loaded into the game; it's never used on a game with
-/// anti-cheat unless it's in `allowed`, and never on one that keeps other
-/// programs out of its process.
+/// is OBS Studio's own, loaded into the game the way OBS loads it, which is
+/// what anti-cheat software knows and lets in. It's never used on a game
+/// that doesn't allow it, nor on one it can't get into: one that runs as
+/// administrator while HasteClip doesn't, keeps other programs out of its
+/// process, or kept the hook out each time it was tried (see
+/// [`HookBlocked`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameHook {
     /// Where it's needed: games known to need it, and games that turn out to
-    /// be exclusive fullscreen. Never on a game with anti-cheat.
+    /// be exclusive fullscreen. Off: Windows' capture only, the display as
+    /// it's shown (overlays drawn by other apps included).
     pub auto: bool,
-    /// Games with anti-cheat (by executable name) it may be used on anyway,
-    /// where they need it: the user accepted the risk.
-    pub allowed: Vec<String>,
 }
 
 impl Default for GameHook {
     fn default() -> Self {
-        Self { auto: true, allowed: Vec::new() }
+        Self { auto: true }
+    }
+}
+
+/// What game capture is doing for the game it follows (Windows), to say
+/// beside its switch: recording it, or why it can't where it's needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameCaptureNow {
+    /// The game, as its program calls itself ("osu!").
+    pub game: String,
+    /// `None`: it's recorded through game capture now. Else why game
+    /// capture can't record it, though the game needs it (it's known to, or
+    /// the display can't see it).
+    pub blocked: Option<HookBlocked>,
+}
+
+/// Why game capture can't be used on a game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookBlocked {
+    /// The game doesn't allow it: Counter-Strike 2 (its Trusted Mode can
+    /// disconnect you from the match for it), Roblox, Destiny 2.
+    NotAllowed,
+    /// It runs as administrator, and HasteClip doesn't.
+    Administrator,
+    /// It keeps other programs out of its process, or kept the hook out each
+    /// time it was tried: anti-cheat, by its name where it can be told.
+    KeptOut { anticheat: Option<String> },
+}
+
+/// What game capture is doing now (see [`GameCaptureNow`]): `None` while
+/// nothing is captured, or while no game that needs it is followed.
+pub fn game_capture_now() -> Option<GameCaptureNow> {
+    #[cfg(target_os = "windows")]
+    {
+        win::game_capture_now()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }
 
@@ -881,27 +920,6 @@ pub fn game_hook_available() -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         false
-    }
-}
-
-/// The running apps with a window that use anti-cheat (as far as can be
-/// told), and which ("BattlEye"). Not those that keep every other program
-/// out of their process: the hook can't be used on them, allowed or not.
-pub fn running_anticheat_apps() -> Vec<(Device, String)> {
-    #[cfg(target_os = "windows")]
-    {
-        list_windowed_apps()
-            .into_iter()
-            .filter_map(|app| {
-                let ac = win::anticheat::anticheat(&win::system::running_app_path(&app.id)?)?;
-                Some((app, ac))
-            })
-            .filter(|(app, _)| win::system::app_can_be_opened(&app.id))
-            .collect()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Vec::new()
     }
 }
 

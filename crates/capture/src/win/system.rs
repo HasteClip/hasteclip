@@ -24,7 +24,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -707,11 +708,6 @@ pub fn app_window_size(exe: &str) -> Option<(u32, u32)> {
     (w >= 2 && h >= 2).then_some((w, h))
 }
 
-/// The full path of a running app, by executable name.
-pub(crate) fn running_app_path(exe: &str) -> Option<std::path::PathBuf> {
-    processes().iter().filter(|p| p.exe.eq_ignore_ascii_case(exe)).find_map(|p| image_path(p.pid)).map(Into::into)
-}
-
 /// The full path of the app a window belongs to.
 pub(crate) fn window_app_path(hwnd: HWND) -> Option<std::path::PathBuf> {
     let mut pid = 0;
@@ -895,10 +891,68 @@ pub(crate) fn can_open(pid: u32) -> bool {
     }
 }
 
-/// Whether running app `exe`'s window's process lets us open it (see
-/// [`can_open`]).
-pub(crate) fn app_can_be_opened(exe: &str) -> bool {
-    find_app_window(exe).is_some_and(|hwnd| can_open(window_pid(hwnd)))
+/// Whether process `pid` runs as administrator (elevated): `None` when its
+/// token can't be read. The game capture hook can't get into one from a
+/// program that doesn't (Windows keeps hooks out of programs above them).
+pub(crate) fn runs_elevated(pid: u32) -> Option<bool> {
+    // SAFETY: a handle closed as soon as it's had.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let elevated = token_elevated(process);
+    let _ = unsafe { CloseHandle(process) };
+    elevated
+}
+
+/// Whether HasteClip itself runs as administrator.
+pub(crate) fn elevated() -> bool {
+    static OWN: OnceLock<bool> = OnceLock::new();
+    *OWN.get_or_init(|| token_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false))
+}
+
+/// Whether `process`'s token says it's elevated.
+fn token_elevated(process: windows::Win32::Foundation::HANDLE) -> Option<bool> {
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    let mut token = windows::Win32::Foundation::HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    let read = unsafe { GetTokenInformation(token, TokenElevation, Some((&raw mut elevation).cast()), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len) };
+    let _ = unsafe { CloseHandle(token) };
+    read.ok().map(|()| elevation.TokenIsElevated != 0)
+}
+
+/// One run of a game: its process, and when it started (Windows gives a
+/// process's number to another once it's gone).
+pub(crate) type Launch = (u32, u64);
+
+/// The run of the program a window belongs to (see [`Launch`]), if its
+/// process lets us ask.
+pub(crate) fn launch_of(hwnd: HWND) -> Option<Launch> {
+    use windows::Win32::Foundation::FILETIME;
+    let pid = window_pid(hwnd);
+    // SAFETY: a handle closed as soon as it's had.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let read = unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    let _ = unsafe { CloseHandle(process) };
+    read.ok()?;
+    Some((pid, (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)))
+}
+
+/// Whether a window's program takes messages within `within`: it isn't
+/// busy (a game still loading may not). The game capture hook loads when
+/// the game's window takes its next message.
+pub(crate) fn responding(hwnd: HWND, within: std::time::Duration) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
+    let ms = within.as_millis().min(u128::from(u32::MAX)) as u32;
+    unsafe { SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, ms, None) }.0 != 0
+}
+
+/// What a window's program calls itself (its file description, as Task
+/// Manager shows it), else its executable's name without `.exe`.
+pub(crate) fn window_app_name(hwnd: HWND, exe: &str) -> String {
+    let stem = exe.len().checked_sub(4).filter(|&n| exe.get(n..).is_some_and(|e| e.eq_ignore_ascii_case(".exe"))).map_or(exe, |n| &exe[..n]);
+    window_app_path(hwnd).and_then(|p| file_description(&p.to_string_lossy())).unwrap_or_else(|| stem.to_owned())
 }
 
 /// The "File description" from an executable's version info — what Task
