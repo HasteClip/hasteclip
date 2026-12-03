@@ -972,17 +972,58 @@ pub(crate) struct MixInput {
     pub channel: Arc<Channel>,
     pub in_mix: bool,
     /// Its own track, if it has one.
-    pub track: Option<Sender<Vec<f32>>>,
+    pub track: Option<OwnTrack>,
+}
+
+/// A span of one track's sound as the mixer sends it: interleaved 48 kHz
+/// stereo from (48 kHz) frame `frame` of the capture on.
+pub(crate) struct TrackBlock {
+    pub frame: i64,
+    pub pcm: Vec<f32>,
+    /// What it was made from was silent: exact zeros from its sources (an
+    /// app that doesn't run, a device that sends nothing, or no source in
+    /// it), before their volume and mute. Not a level: the faintest noise
+    /// isn't silent. A clip leaves out a track that's silent all through
+    /// (see `crate::writer`).
+    pub silent: bool,
+}
+
+/// Where a track's sound goes: its AAC encoder.
+pub(crate) type TrackTx = Sender<TrackBlock>;
+
+/// A source's own track.
+pub(crate) struct OwnTrack {
+    pub tx: TrackTx,
+    /// Started while capturing (the source added since): a recording begun
+    /// before doesn't have it, so the source's sound is in its rest track
+    /// too ([`Sums::rest`]).
+    pub late: bool,
+}
+
+/// The tracks a mixer sums its sources into; each `None`: not made.
+#[derive(Default)]
+pub(crate) struct Sums {
+    /// The clip's mix, through the limiter.
+    pub mix: Option<TrackTx>,
+    /// "Other clip audio" in a recording: the sources in the mix without a
+    /// track of their own since the capture started, those added since
+    /// with one of their own too. A recording's tracks are the ones the
+    /// capture started with, and add up to the mix with this.
+    pub rest: Option<TrackTx>,
+    /// "Other clip audio" in a clip: the sources in the mix without a track
+    /// of their own. A clip has every track there is when it's saved, and
+    /// adds up to the mix with this.
+    pub clip_rest: Option<TrackTx>,
 }
 
 /// A change to the sources of a mixer that's running (see
-/// [`spawn_changing_mixer`]). The tracks stay as they are: a file's are set
-/// once it's started.
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+/// [`spawn_changing_mixer`]).
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) enum MixChange {
     /// Mix this source in from now on. One taken out before (by its id)
-    /// gets its own track back, if it had one. Any other has none: in the
-    /// mix, it goes into the rest track, with the others that have none.
+    /// gets its own track back, if it had one. Any other has the track
+    /// it's given (one started for it now: [`OwnTrack::late`]), or none:
+    /// then it goes into the rest tracks, with the others that have none.
     Add(MixInput),
     /// Take out the source with this id: the sound it has sent is mixed,
     /// then it goes, and its own track, if it has one, goes on silent.
@@ -1010,14 +1051,12 @@ const STALLED: f64 = 0.5;
 /// lag just as far. Each tick they look ahead at audio only [`METER_LAG`] old,
 /// which the feeds still hold, and run the same volume, mix and limiter on it.
 ///
-/// `rest_track` gets the sum of sources that are in the mix without a track of
-/// their own, so the separate tracks always add up to the mix (the editor
-/// rebuilds it from them).
-#[allow(clippy::too_many_arguments)]
+/// The rest tracks ([`Sums`]) get the sum of sources that are in the mix
+/// without a track of their own, so the separate tracks always add up to the
+/// mix (the editor rebuilds it from them).
 pub(crate) fn spawn_mixer(
     inputs: Vec<MixInput>,
-    mix_track: Option<Sender<Vec<f32>>>,
-    rest_track: Option<Sender<Vec<f32>>>,
+    sums: Sums,
     live: Arc<LiveAudio>,
     clock: Arc<Clock>,
     now: fn() -> f64,
@@ -1026,7 +1065,7 @@ pub(crate) fn spawn_mixer(
 ) -> JoinHandle<()> {
     // Nothing sends it changes: its sources stay as they are.
     let (_, changes) = std::sync::mpsc::channel();
-    spawn_changing_mixer(inputs, changes, mix_track, rest_track, live, clock, now, latency, stop)
+    spawn_changing_mixer(inputs, changes, sums, live, clock, now, latency, stop)
 }
 
 /// [`spawn_mixer`], with its sources changed while it runs by what `changes`
@@ -1035,8 +1074,7 @@ pub(crate) fn spawn_mixer(
 pub(crate) fn spawn_changing_mixer(
     inputs: Vec<MixInput>,
     changes: Receiver<MixChange>,
-    mix_track: Option<Sender<Vec<f32>>>,
-    rest_track: Option<Sender<Vec<f32>>>,
+    sums: Sums,
     live: Arc<LiveAudio>,
     clock: Arc<Clock>,
     now: fn() -> f64,
@@ -1044,7 +1082,7 @@ pub(crate) fn spawn_changing_mixer(
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        let mut mixer = Mixing::new(inputs, mix_track, rest_track, live.clone(), latency);
+        let mut mixer = Mixing::new(inputs, sums, live.clone(), latency);
         loop {
             let tick = Instant::now();
             let stopping = stop.load(Ordering::Relaxed);
@@ -1074,9 +1112,8 @@ struct Mixing {
     /// The own tracks of sources taken out, by the source's id. They go on,
     /// silent (every track runs to the file's end), and go back to the
     /// source if it's added again.
-    parked: Vec<(String, Sender<Vec<f32>>)>,
-    mix_track: Option<Sender<Vec<f32>>>,
-    rest_track: Option<Sender<Vec<f32>>>,
+    parked: Vec<(String, OwnTrack)>,
+    sums: Sums,
     live: Arc<LiveAudio>,
     latency: f64,
     limiter: Limiter,
@@ -1108,12 +1145,11 @@ impl Input {
 }
 
 impl Mixing {
-    fn new(inputs: Vec<MixInput>, mix_track: Option<Sender<Vec<f32>>>, rest_track: Option<Sender<Vec<f32>>>, live: Arc<LiveAudio>, latency: f64) -> Self {
+    fn new(inputs: Vec<MixInput>, sums: Sums, live: Arc<LiveAudio>, latency: f64) -> Self {
         Self {
             inputs: inputs.into_iter().map(Input::new).collect(),
             parked: Vec::new(),
-            mix_track,
-            rest_track,
+            sums,
             live,
             latency,
             limiter: Limiter::new(),
@@ -1138,13 +1174,13 @@ impl Mixing {
                 if let Some(at) = self.parked.iter().position(|(id, _)| *id == input.id) {
                     tracks.push(self.parked.remove(at).1);
                 }
-                for tx in tracks {
+                for track in tracks {
                     if input.track.is_none() {
-                        input.track = Some(tx);
+                        input.track = Some(track);
                     } else {
                         // A source has one track of its own at most, but a
                         // track is never let go of before the file ends.
-                        self.parked.push((input.id.clone(), tx));
+                        self.parked.push((input.id.clone(), track));
                     }
                 }
                 self.inputs.push(Input::new(input));
@@ -1220,9 +1256,14 @@ impl Mixing {
         while *from < target {
             let n = ((target - *from) as usize).min(RATE as usize / 50);
             let mut mix = vec![[0f32; 2]; n];
-            let mut rest = vec![[0f32; 2]; if self.rest_track.is_some() { n } else { 0 }];
+            let mut rest = vec![[0f32; 2]; if self.sums.rest.is_some() { n } else { 0 }];
+            let mut clip_rest = vec![[0f32; 2]; if self.sums.clip_rest.is_some() { n } else { 0 }];
+            // Each sum is silent while every source in it is.
+            let (mut mix_silent, mut rest_silent, mut clip_rest_silent) = (true, true, true);
             for input in &mut self.inputs {
                 let mut block = input.mix.feed.take(*from, n);
+                // Before its volume and mute: one muted keeps its track.
+                let silent = block.iter().all(|f| f[0] == 0.0 && f[1] == 0.0);
                 // Ramp to the new volume across the block so fader moves don't click.
                 let target_gain = input.mix.channel.effective_gain();
                 for (k, f) in block.iter_mut().enumerate() {
@@ -1233,25 +1274,31 @@ impl Mixing {
                 input.gain = target_gain;
                 if input.mix.in_mix {
                     add(&mut mix, &block);
-                    if input.mix.track.is_none() {
+                    mix_silent &= silent;
+                    let own = input.mix.track.as_ref();
+                    if own.is_none_or(|t| t.late) {
                         add(&mut rest, &block);
+                        rest_silent &= silent;
+                    }
+                    if own.is_none() {
+                        add(&mut clip_rest, &block);
+                        clip_rest_silent &= silent;
                     }
                 }
-                if let Some(tx) = &input.mix.track {
-                    let _ = tx.send(interleave(&block));
+                if let Some(t) = &input.mix.track {
+                    let _ = t.tx.send(TrackBlock { frame: *from, pcm: interleave(&block), silent });
                 }
             }
-            for (_, tx) in &self.parked {
-                let _ = tx.send(vec![0.0; n * 2]);
+            for (_, t) in &self.parked {
+                let _ = t.tx.send(TrackBlock { frame: *from, pcm: vec![0.0; n * 2], silent: true });
             }
             if self.live.limiter.load(Ordering::Relaxed) {
                 self.limiter.process(&mut mix);
             }
-            if let Some(tx) = &self.mix_track {
-                let _ = tx.send(interleave(&mix));
-            }
-            if let Some(tx) = &self.rest_track {
-                let _ = tx.send(interleave(&rest));
+            for (tx, sum, silent) in [(&self.sums.mix, mix, mix_silent), (&self.sums.rest, rest, rest_silent), (&self.sums.clip_rest, clip_rest, clip_rest_silent)] {
+                if let Some(tx) = tx {
+                    let _ = tx.send(TrackBlock { frame: *from, pcm: interleave(&sum), silent });
+                }
             }
             *from += n as i64;
         }
@@ -1750,13 +1797,13 @@ mod tests {
     }
 
     /// Everything a track got, as frames.
-    fn frames(track: &Receiver<Vec<f32>>) -> Vec<[f32; 2]> {
-        track.try_iter().flatten().collect::<Vec<f32>>().chunks_exact(2).map(|f| [f[0], f[1]]).collect()
+    fn frames(track: &Receiver<TrackBlock>) -> Vec<[f32; 2]> {
+        track.try_iter().flat_map(|b| b.pcm).collect::<Vec<f32>>().chunks_exact(2).map(|f| [f[0], f[1]]).collect()
     }
 
     /// A source of the clip's sound (unity gain), in or out of the mix.
-    fn source(live: &LiveAudio, id: &str, feed: &Arc<SourceFeed>, track: Option<Sender<Vec<f32>>>) -> MixInput {
-        MixInput { id: id.into(), feed: feed.clone(), channel: live.channel(id), in_mix: true, track }
+    fn source(live: &LiveAudio, id: &str, feed: &Arc<SourceFeed>, track: Option<TrackTx>) -> MixInput {
+        MixInput { id: id.into(), feed: feed.clone(), channel: live.channel(id), in_mix: true, track: track.map(|tx| OwnTrack { tx, late: false }) }
     }
 
     /// Frame `at` seconds in.
@@ -1782,7 +1829,7 @@ mod tests {
         let (rest_tx, rest) = std::sync::mpsc::channel();
         let (game_tx, game_track) = std::sync::mpsc::channel();
         let game = SourceFeed::new(RATE, clock.clone());
-        let mut mixer = Mixing::new(vec![source(&live, "game", &game, Some(game_tx))], Some(mix_tx), Some(rest_tx), live.clone(), 0.25);
+        let mut mixer = Mixing::new(vec![source(&live, "game", &game, Some(game_tx))], Sums { mix: Some(mix_tx), rest: Some(rest_tx), clip_rest: None }, live.clone(), 0.25);
         game.push(1000.0, &steady(0.25, 2.0), 2);
         mixer.mix(1.25, false);
         // Added when the mix is at 1 s; its sound from 1.1 s on.
@@ -1797,6 +1844,45 @@ mod tests {
         assert!(rest[..frame(1.1)].iter().all(|f| f[0] == 0.0));
         assert!(rest[frame(1.1)..].iter().all(|f| f[0] == 0.5), "and in the rest track");
         assert!(game_track.iter().all(|f| f[0] == 0.25), "the game's own track, the game alone");
+    }
+
+    /// A source added while clipping with a track started for it: its
+    /// sound goes on that track from where the mix is, and into the mix; in
+    /// the recording's rest track (a recording begun before hasn't that
+    /// track), not the clip's. Each block says whether its sources were
+    /// silent, before volume and mute: a muted source's track isn't.
+    #[test]
+    fn a_source_added_with_a_track_of_its_own() {
+        let clock = clock_at_zero();
+        let live = LiveAudio::new();
+        live.set_limiter(false);
+        let (mix_tx, mix) = std::sync::mpsc::channel();
+        let (rest_tx, rest) = std::sync::mpsc::channel();
+        let (clip_rest_tx, clip_rest) = std::sync::mpsc::channel();
+        let (game_tx, game_track) = std::sync::mpsc::channel();
+        // The game's app doesn't run: nothing comes from it.
+        let game = SourceFeed::new(RATE, clock.clone());
+        let sums = Sums { mix: Some(mix_tx), rest: Some(rest_tx), clip_rest: Some(clip_rest_tx) };
+        let mut mixer = Mixing::new(vec![source(&live, "game", &game, Some(game_tx))], sums, live.clone(), 0.25);
+        mixer.mix(1.25, false);
+        let (mic_tx, mic_track) = std::sync::mpsc::channel();
+        let mic = SourceFeed::new(RATE, clock.clone());
+        let mut input = source(&live, "mic", &mic, None);
+        input.track = Some(OwnTrack { tx: mic_tx, late: true });
+        live.channel("mic").set_volume(1.0, true);
+        mixer.change(MixChange::Add(input));
+        mic.push(1001.0, &steady(0.5, 1.0), 2);
+        mixer.mix(2.25, false);
+        let mic_blocks: Vec<TrackBlock> = mic_track.try_iter().collect();
+        assert_eq!(mic_blocks[0].frame, frame(1.0) as i64, "from where the mix was");
+        assert!(mic_blocks.iter().all(|b| !b.silent), "muted, but not silent");
+        assert!(mic_blocks.iter().all(|b| b.pcm.iter().all(|s| *s == 0.0)), "muted");
+        assert!(game_track.try_iter().all(|b| b.silent), "the game's app doesn't run");
+        let silent = |rx: &Receiver<TrackBlock>| rx.try_iter().map(|b| (b.frame, b.silent)).collect::<Vec<_>>();
+        let (rest, clip_rest) = (silent(&rest), silent(&clip_rest));
+        assert!(rest.iter().all(|(f, s)| *s == (*f < frame(1.0) as i64)), "the mic in the recording's rest track: {rest:?}");
+        assert!(clip_rest.iter().all(|(_, s)| *s), "not in the clip's: it has a track of its own");
+        assert!(mix.try_iter().all(|b| b.silent == (b.frame < frame(1.0) as i64)));
     }
 
     /// A source taken out while mixing (its capture stopped when the mix is
@@ -1814,7 +1900,7 @@ mod tests {
         let (mic_tx, mic_track) = std::sync::mpsc::channel();
         let (game, mic) = (SourceFeed::new(RATE, clock.clone()), SourceFeed::new(RATE, clock.clone()));
         let inputs = vec![source(&live, "game", &game, Some(game_tx)), source(&live, "mic", &mic, Some(mic_tx))];
-        let mut mixer = Mixing::new(inputs, Some(mix_tx), Some(rest_tx), live.clone(), 0.25);
+        let mut mixer = Mixing::new(inputs, Sums { mix: Some(mix_tx), rest: Some(rest_tx), clip_rest: None }, live.clone(), 0.25);
         game.push(1000.0, &steady(0.25, 3.0), 2);
         mic.push(1000.0, &steady(0.5, 1.0), 2);
         mixer.mix(1.0, false);
@@ -1884,7 +1970,7 @@ mod tests {
         music.push(1000.0, &steady(0.5, 1.0), 2);
         changes.send(MixChange::Add(source(&live, "music", &music, None))).unwrap();
         let stop = Arc::new(AtomicBool::new(true));
-        spawn_changing_mixer(Vec::new(), changed, Some(mix_tx), None, live, clock, now, 0.25, stop).join().unwrap();
+        spawn_changing_mixer(Vec::new(), changed, Sums { mix: Some(mix_tx), ..Sums::default() }, live, clock, now, 0.25, stop).join().unwrap();
         let mix = frames(&mix);
         assert_eq!(mix.len(), frame(1.0));
         assert!(mix.iter().all(|f| f[0] == 0.5));

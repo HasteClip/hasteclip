@@ -1579,14 +1579,17 @@ impl App {
     }
 
     /// What a source added while capturing doesn't have yet, said on its
-    /// card, and whether that leaves something out (a warning). The file's
-    /// tracks are set when the capture starts: a source added since is in
-    /// the clip's sound at once, with no track of its own, and in the track
-    /// of the rest of it if there is one. Without, the editor, which makes
-    /// the clip's sound again from the tracks, leaves it out. None for a
-    /// source the capture started with (its own track goes on, though it's
-    /// turned off and on), one it doesn't have, or one that's all there (as
-    /// it is while only streaming, once there's sound: a stream sends the
+    /// card, and whether that leaves something out (a warning). A clip has
+    /// the tracks there are when it's saved: a source added has its own
+    /// track from then on (or is in the one of the rest of the clip's
+    /// sound), so clips have it all. A recording's tracks are set when the
+    /// capture starts: a source added since is in the clip's sound at once,
+    /// with no track of its own, and in the track of the rest of it if
+    /// there is one. Without, the editor, which makes the clip's sound
+    /// again from the tracks, leaves it out. None for a source the capture
+    /// started with (its own track goes on, though it's turned off and on),
+    /// one it doesn't have, or one that's all there (as it is while only
+    /// clipping, or only streaming, once there's sound: a stream sends the
     /// clip's sound alone).
     fn added_note(&self, source: &AudioSourceCfg) -> Option<(String, bool)> {
         let has = |list: &[capture::sources::AudioSource]| list.iter().any(|s| s.id == source.id);
@@ -2383,19 +2386,33 @@ fn added_source_note(state: crate::RecState, started: &[capture::sources::AudioS
     }
     // Streaming alone writes no file, and a stream sends the mix: a source
     // added goes into it at once (and one left out of the mix never does).
-    if !(state.clipping || state.recording) {
+    // Clips have the tracks there are when they're saved: its own from now
+    // on, or the rest of the clip's sound's.
+    if !state.recording {
         return None;
     }
+    // The recording's tracks are the ones it started with. While clipping
+    // too, clips have it all, and what's said is of the recording.
+    let clipping = state.clipping;
+    let of = if clipping { " of the recording" } else { "" };
     if !source.in_mix {
+        if clipping && source.own_track {
+            return Some((format!("On its own track in clips now. Not in the recording until {again}: its own track starts then."), true));
+        }
         return Some((format!("Not recorded until {again}: its own track starts then."), true));
     }
     // In a track apart: the rest's, or there are no tracks apart.
     let kept = rest || tracks.len() == 1;
+    let (now, starts) = if clipping {
+        ("In the clip's sound now, and on its own track in clips.", "In the recording, its own track starts once")
+    } else {
+        ("In the clip's sound now.", "Its own track starts once")
+    };
     match (source.own_track, kept) {
-        (true, true) => Some((format!("In the clip's sound now. Its own track starts once {again}."), false)),
-        (true, false) => Some((format!("In the clip's sound now. Its own track starts once {again}; until then, changing track volumes in the editor leaves it out."), true)),
+        (true, true) => Some((format!("{now} {starts} {again}."), false)),
+        (true, false) => Some((format!("{now} {starts} {again}; until then, changing track volumes in the editor leaves it out{of}."), true)),
         (false, true) => None,
-        (false, false) => Some((format!("In the clip's sound now, but until {again}, changing track volumes in the editor leaves it out."), true)),
+        (false, false) => Some((format!("In the clip's sound now, but until {again}, changing track volumes in the editor leaves it out{of}."), true)),
     }
 }
 
@@ -2883,25 +2900,57 @@ mod tests {
         assert_eq!(note(doing(true, true, true)), Some((all.to_owned(), true)));
     }
 
+    /// Clips have the tracks there are when they're saved: a source added
+    /// while clipping is all there, on its own track or in the rest's.
     #[test]
-    fn a_source_added_while_clipping_says_what_it_waits_for() {
-        let clipping = doing(true, false, false);
+    fn a_source_added_while_clipping_is_all_there() {
+        let with_rest = [started("mic", true, true), started("desktop", true, false)];
+        let own_tracks = [started("mic", true, true)];
+        for started in [&with_rest[..], &own_tracks[..]] {
+            for (in_mix, own_track) in [(true, true), (true, false), (false, true)] {
+                assert_eq!(added_source_note(doing(true, false, false), started, &added(in_mix, own_track)), None);
+                assert_eq!(added_source_note(doing(true, false, true), started, &added(in_mix, own_track)), None);
+            }
+        }
+    }
+
+    /// A recording's tracks are the ones it started with: a source added
+    /// while recording waits for the next start for its own.
+    #[test]
+    fn a_source_added_while_recording_says_what_it_waits_for() {
+        let recording = doing(false, true, false);
         // A mic on its own track and the desktop in the mix alone: the rest
         // track keeps a source added in the mix.
         let with_rest = [started("mic", true, true), started("desktop", true, false)];
-        assert_eq!(added_source_note(clipping, &with_rest, &added(true, false)), None);
-        let (text, warn) = added_source_note(clipping, &with_rest, &added(true, true)).unwrap();
-        assert!(!warn && text.ends_with("Its own track starts once you stop clipping and start again."), "{text}");
+        assert_eq!(added_source_note(recording, &with_rest, &added(true, false)), None);
+        let (text, warn) = added_source_note(recording, &with_rest, &added(true, true)).unwrap();
+        assert!(!warn && text.ends_with("Its own track starts once you stop recording and start again."), "{text}");
         // Every source on its own track: none keeps it, so the editor's
         // track volumes leave it out.
         let own_tracks = [started("mic", true, true)];
-        let (text, warn) = added_source_note(clipping, &own_tracks, &added(true, false)).unwrap();
+        let (text, warn) = added_source_note(recording, &own_tracks, &added(true, false)).unwrap();
         assert!(warn && text.ends_with("changing track volumes in the editor leaves it out."), "{text}");
         // Out of the mix: only its own track takes it, once the capture
         // starts again.
-        let note = added_source_note(doing(true, false, true), &own_tracks, &added(false, true));
-        let wait = "Not recorded until you stop clipping and streaming and start again: its own track starts then.";
+        let note = added_source_note(doing(false, true, true), &own_tracks, &added(false, true));
+        let wait = "Not recorded until you stop recording and streaming and start again: its own track starts then.";
         assert_eq!(note, Some((wait.to_owned(), true)));
+    }
+
+    /// Clipping and recording: clips have it all, what's said is of the
+    /// recording.
+    #[test]
+    fn a_source_added_while_clipping_and_recording_says_what_the_recording_waits_for() {
+        let both = doing(true, true, false);
+        let with_rest = [started("mic", true, true), started("desktop", true, false)];
+        let (text, warn) = added_source_note(both, &with_rest, &added(true, true)).unwrap();
+        let said = "In the clip's sound now, and on its own track in clips. In the recording, its own track starts once you stop clipping and recording and start again.";
+        assert_eq!((text.as_str(), warn), (said, false));
+        let own_tracks = [started("mic", true, true)];
+        let (text, warn) = added_source_note(both, &own_tracks, &added(true, false)).unwrap();
+        assert!(warn && text.ends_with("changing track volumes in the editor leaves it out of the recording."), "{text}");
+        let (text, _) = added_source_note(both, &own_tracks, &added(false, true)).unwrap();
+        assert!(text.starts_with("On its own track in clips now. Not in the recording until"), "{text}");
     }
 
     /// `held` dragged in the layers from the middle of its row to `to`

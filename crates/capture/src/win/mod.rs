@@ -63,12 +63,12 @@ pub fn av1_decode_available() -> bool {
     direct::av1_decode_available()
 }
 
-use crate::mixer::{self, Clock, LiveAudio, MixChange, MixInput};
+use crate::mixer::{self, Clock, LiveAudio, MixChange, MixInput, OwnTrack, TrackBlock, TrackTx};
 use crate::mp4mux::Spec;
 use crate::outputs::{Capture, Outputs};
-use crate::sources::{AudioCapture, AudioSource, mix_inputs, track_layout};
+use crate::sources::{AudioCapture, AudioSource, CaptureTracks, mix_inputs, sort_tracks, start_tracks};
 use crate::stream::StreamSettings;
-use crate::writer::{self, Media, Writer};
+use crate::writer::{self, NewTrack, TrackSound, Writer};
 use crate::{BlendShape, EncodeSettings, Mode, Recorder, Running, VideoSource, eprintln_later};
 use aac::AacEncoder;
 use crate::mp4file::Layout;
@@ -195,6 +195,8 @@ struct Session {
     mix_changes: Option<Sender<MixChange>>,
     /// AAC encoder threads, one per track; they end when the mixer drops its senders.
     encoders: Vec<JoinHandle<()>>,
+    /// Which sources have a track of their own: one added gets one.
+    tracks: CaptureTracks,
     writer_tx: Sender<writer::Command>,
     writer: Option<Writer>,
     /// Frames a second, and the frame's size.
@@ -390,12 +392,12 @@ impl Session {
         let (width, height) = s.size.of(canvas_w, canvas_h);
         let clock = Arc::new(Clock::default());
 
-        let (titles, comment, has_rest) = track_layout(&s.sources);
+        let (titles, roles): (Vec<String>, Vec<writer::Role>) = start_tracks(&s.sources).into_iter().unzip();
         let aac: Vec<AacEncoder> = titles.iter().map(|_| AacEncoder::new(AUDIO_BITRATE)).collect::<Result<_>>()?;
         let layout = Layout {
-            spec: Spec { width, height, fps: s.fps, audio_titles: titles, audio_bitrate: AUDIO_BITRATE, comment, mov, reorder: 0 },
+            spec: Spec { width, height, fps: s.fps, audio_titles: titles, audio_bitrate: AUDIO_BITRATE, comment: String::new(), mov, reorder: 0 },
         };
-        let writer = Writer::new(layout, s.fps);
+        let writer = Writer::new(layout, roles.clone(), s.fps);
         let writer_tx = writer.tx.clone();
 
         let mut session = Self {
@@ -407,6 +409,7 @@ impl Session {
             mixer: None,
             mix_changes: None,
             encoders: Vec::new(),
+            tracks: CaptureTracks::new(&s.sources, roles.len()),
             writer_tx,
             writer: Some(writer),
             fps: s.fps,
@@ -420,15 +423,13 @@ impl Session {
             // each own track, the rest.
             let mut pcm_senders = Vec::new();
             for (track, enc) in aac.into_iter().enumerate() {
-                let (tx, rx) = mpsc::channel::<Vec<f32>>();
+                let (tx, rx) = mpsc::channel::<TrackBlock>();
                 pcm_senders.push(tx);
                 session.encoders.push(spawn_aac(track, enc, rx, session.writer_tx.clone()));
             }
-            let mut tracks = pcm_senders.into_iter();
-            let mix_track = tracks.next();
+            let (sums, mut own) = sort_tracks(&roles, pcm_senders);
             let audio = AudioCapture::start(&s.sources, live, clock.clone())?;
-            let inputs = mix_inputs(&s.sources, &audio.feeds, live, |_| tracks.next());
-            let rest_track = if has_rest { tracks.next() } else { None };
+            let inputs = mix_inputs(&s.sources, &audio.feeds, live, |_| own.next());
             session.audio = Some(audio);
             let stop = Arc::new(AtomicBool::new(false));
             let (mix_changes, changes) = mpsc::channel();
@@ -436,8 +437,7 @@ impl Session {
             let mixer = mixer::spawn_changing_mixer(
                 inputs,
                 changes,
-                mix_track,
-                rest_track,
+                sums,
                 live.clone(),
                 clock.clone(),
                 host_now,
@@ -605,8 +605,20 @@ impl Session {
             let _ = changes.send(MixChange::Remove(source.id));
         }
         for (source, feed) in added {
-            eprintln!("audio source \"{}\": added while capturing, into the mix", source.name);
-            let input = MixInput { channel: live.channel(&source.id), id: source.id, feed, in_mix: source.in_mix, track: None };
+            let track = self.tracks.new_track(&source).and_then(|(index, role)| match start_track(index, role, &source, &self.writer_tx) {
+                Ok((tx, encoder)) => {
+                    self.encoders.push(encoder);
+                    Some(OwnTrack { tx, late: true })
+                }
+                Err(e) => {
+                    eprintln!("audio source \"{}\": its own track couldn't start: {e:#}", source.name);
+                    self.tracks.not_started(&source);
+                    None
+                }
+            });
+            let into = if track.is_some() { "into the mix and a track of its own" } else { "into the mix" };
+            eprintln!("audio source \"{}\": added while capturing, {into}", source.name);
+            let input = MixInput { channel: live.channel(&source.id), id: source.id, feed, in_mix: source.in_mix, track };
             let _ = changes.send(MixChange::Add(input));
         }
         true
@@ -1626,12 +1638,14 @@ impl Video {
 }
 
 /// AAC-encode one track's PCM and pass the packets to the writer.
-fn spawn_aac(track: usize, mut enc: AacEncoder, rx: mpsc::Receiver<Vec<f32>>, out: Sender<writer::Command>) -> JoinHandle<()> {
+fn spawn_aac(track: usize, mut enc: AacEncoder, rx: mpsc::Receiver<TrackBlock>, out: Sender<writer::Command>) -> JoinHandle<()> {
     thread::spawn(move || {
         system::com_init();
-        while let Ok(pcm) = rx.recv() {
-            for packet in enc.push(&pcm) {
-                if out.send(writer::Command::Media(Media::Audio { track, packet })).is_err() {
+        let mut sound = TrackSound::default();
+        while let Ok(block) = rx.recv() {
+            sound.took(&block);
+            for packet in enc.push(&block.pcm) {
+                if out.send(writer::Command::Media(sound.media(track, packet))).is_err() {
                     return;
                 }
             }
@@ -1639,9 +1653,19 @@ fn spawn_aac(track: usize, mut enc: AacEncoder, rx: mpsc::Receiver<Vec<f32>>, ou
         // The mixer is done: what the encoder still holds is the last ~50 ms
         // of the recording.
         for packet in enc.finish() {
-            let _ = out.send(writer::Command::Media(Media::Audio { track, packet }));
+            let _ = out.send(writer::Command::Media(sound.media(track, packet)));
         }
     })
+}
+
+/// Start audio track `index` (`role`) for `source`, added while capturing:
+/// its encoder, and the writer told of it. Its sound goes to what's
+/// returned.
+fn start_track(index: usize, role: writer::Role, source: &AudioSource, out: &Sender<writer::Command>) -> Result<(TrackTx, JoinHandle<()>)> {
+    let enc = AacEncoder::new(AUDIO_BITRATE)?;
+    out.send(writer::Command::AddTrack(NewTrack { title: source.name.clone(), role, format: crate::mp4file::TrackFormat })).map_err(|_| anyhow::anyhow!("the writer has stopped"))?;
+    let (tx, rx) = mpsc::channel();
+    Ok((tx, spawn_aac(index, enc, rx, out.clone())))
 }
 
 // ---------------------------------------------------------------------------
