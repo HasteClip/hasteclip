@@ -476,12 +476,20 @@ pub enum Visual {
     /// One app's main window, by executable. With `sound`, the app's sound
     /// is in the clip too: an app source in the sound's list (see
     /// `RecordSettings::sync_window_sounds`). Off in layers from before it
-    /// could be, so nothing changes under them; on in new ones.
+    /// could be, so nothing changes under them; on in new ones. With
+    /// `game_capture`, a game in it that Windows' own capture can't record
+    /// properly is recorded through game capture, as the screen's is (see
+    /// `ScreenCfg::game_capture`): on, in layers from before it could be too
+    /// (it changes only what Windows' capture records frozen or without a
+    /// cursor), unless game capture was off in Settings then (see
+    /// `RecordSettings::upgrade_game_capture`). Windows only.
     Window {
         app: String,
         name: String,
         #[serde(default)]
         sound: bool,
+        #[serde(default = "yes")]
+        game_capture: bool,
     },
     /// An image file (its transparency kept).
     Image { path: PathBuf },
@@ -2184,12 +2192,21 @@ impl RecordSettings {
     }
 
     /// Game capture turned off in Settings, from before it was the screen's
-    /// own, stays off: on the screen of every preset.
+    /// own, stays off: on the screen of every preset, and on their Window
+    /// sources (which didn't have it then).
     fn upgrade_game_capture(&mut self) {
         if self.game_capture.take() == Some(false) {
-            self.screen.game_capture = false;
+            let off = |screen: &mut ScreenCfg, visuals: &mut [VisualCfg]| {
+                screen.game_capture = false;
+                for v in visuals {
+                    if let Visual::Window { game_capture, .. } = &mut v.visual {
+                        *game_capture = false;
+                    }
+                }
+            };
+            off(&mut self.screen, &mut self.visuals);
             for s in self.presets.iter_mut().filter_map(|p| p.setup.as_deref_mut()) {
-                s.screen.game_capture = false;
+                off(&mut s.screen, &mut s.visuals);
             }
         }
     }
@@ -2891,7 +2908,7 @@ impl RecordSettings {
             .visuals
             .iter()
             .filter_map(|v| match &v.visual {
-                Visual::Window { app, name, sound: true } if can_hear(app) => Some((v.key, app.clone(), name.clone(), v.title.clone().unwrap_or_else(|| name.clone()))),
+                Visual::Window { app, name, sound: true, .. } if can_hear(app) => Some((v.key, app.clone(), name.clone(), v.title.clone().unwrap_or_else(|| name.clone()))),
                 _ => None,
             })
             .collect();
@@ -4099,6 +4116,53 @@ mod tests {
             assert!(RecordSettings::from_saved(Some(saved.as_bytes())).screen.game_capture, "{saved}");
         }
     }
+
+    /// A Window source has game capture on: a new one, and one from before
+    /// it could have it (it changes only what Windows' capture records
+    /// frozen or without a cursor). Unless game capture was off in Settings
+    /// then: it stays off on Window sources too, in every preset. Turned
+    /// off, it's saved off.
+    #[test]
+    fn a_window_sources_game_capture() {
+        let game_capture = |s: &[VisualCfg]| s.iter().find_map(|v| if let Visual::Window { game_capture, .. } = v.visual { Some(game_capture) } else { None });
+        let old: Visual = serde_json::from_str(r#"{"type": "window", "app": "osu!.exe", "name": "osu!", "sound": true}"#).unwrap();
+        assert!(matches!(old, Visual::Window { game_capture: true, .. }), "one from before has it on");
+
+        let window = r#"{"key": 7, "type": "window", "app": "osu!.exe", "name": "osu!", "sound": true}"#;
+        let saved = |settings_wide: &str| {
+            format!(
+                r#"{{
+                    {settings_wide}
+                    "visuals": [{window}],
+                    "presets": [
+                        {{"id": 1, "name": "Default"}},
+                        {{"id": 2, "name": "Stream", "setup": {{"visuals": [{window}]}}}}
+                    ],
+                    "active_preset": 1
+                }}"#
+            )
+        };
+        let in_preset = |s: &RecordSettings| s.presets.iter().find(|p| p.id == 2).and_then(|p| p.setup.as_deref()).and_then(|p| game_capture(&p.visuals));
+        for settings_wide in ["", r#""game_capture": true,"#] {
+            let s = RecordSettings::from_saved(Some(saved(settings_wide).as_bytes()));
+            assert_eq!(game_capture(&s.visuals), Some(true), "{settings_wide}");
+            assert_eq!(in_preset(&s), Some(true), "{settings_wide}");
+        }
+        let s = RecordSettings::from_saved(Some(saved(r#""game_capture": false,"#).as_bytes()));
+        assert_eq!(game_capture(&s.visuals), Some(false), "off in Settings then: off on it too");
+        assert_eq!(in_preset(&s), Some(false), "and on the preset kept aside");
+        let again = RecordSettings::from_saved(Some(s.to_json().as_bytes()));
+        assert_eq!((game_capture(&again.visuals), in_preset(&again)), (Some(false), Some(false)), "saved off");
+
+        // Turned back on, it stays on.
+        let mut on = again;
+        for v in &mut on.visuals {
+            if let Visual::Window { game_capture, .. } = &mut v.visual {
+                *game_capture = true;
+            }
+        }
+        assert_eq!(game_capture(&RecordSettings::from_saved(Some(on.to_json().as_bytes())).visuals), Some(true));
+    }
 }
 
 #[cfg(test)]
@@ -4686,7 +4750,7 @@ mod scene_tests {
     }
 
     fn window(s: &mut RecordSettings, key: u64, app: &str, name: &str, sound: bool) {
-        s.visuals.push(VisualCfg::new(key, Visual::Window { app: app.into(), name: name.into(), sound }));
+        s.visuals.push(VisualCfg::new(key, Visual::Window { app: app.into(), name: name.into(), sound, game_capture: true }));
         s.layer_order.insert(0, LayerKey::Visual(key));
     }
 
@@ -4724,16 +4788,16 @@ mod scene_tests {
         // Switched to another app: the same source (its volume kept), on that app.
         s.audio_sources.last_mut().unwrap().volume_db = -6.0;
         s.visual_mut(5).unwrap().title = None;
-        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: true });
+        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: true, game_capture: true });
         s.sync_window_sounds(|_| true);
         assert_eq!(app_sources(&s), vec![("discord.exe".to_owned(), "Discord".to_owned(), Some(5))]);
         let a = s.audio_sources.last().unwrap();
         assert_eq!((a.id.clone(), a.volume_db, a.kind.clone()), (id, -6.0, SourceKind::App { bundle_id: "discord.exe".into(), app_name: "Discord".into() }));
         // Its sound off, then on again; then the layer gone.
-        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: false });
+        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: false, game_capture: true });
         s.sync_window_sounds(|_| true);
         assert!(app_sources(&s).is_empty(), "its sound off");
-        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: true });
+        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: true, game_capture: true });
         s.sync_window_sounds(|_| true);
         assert_eq!(app_sources(&s).len(), 1);
         assert!(s.remove_from_scene(LayerKey::Visual(5)));
@@ -4759,7 +4823,7 @@ mod scene_tests {
         window(&mut s, 6, "discord.exe", "Discord", true);
         s.sync_window_sounds(|_| true);
         assert_eq!(app_sources(&s).len(), 2);
-        set_window(&mut s, 6, Visual::Window { app: "GAME.EXE".into(), name: "Game".into(), sound: true });
+        set_window(&mut s, 6, Visual::Window { app: "GAME.EXE".into(), name: "Game".into(), sound: true, game_capture: true });
         s.sync_window_sounds(|_| true);
         assert_eq!(app_sources(&s), vec![("game.exe".to_owned(), "Game sound".to_owned(), None)]);
         assert!(s.remove_from_scene(LayerKey::Visual(5)));

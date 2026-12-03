@@ -1373,7 +1373,7 @@ impl App {
                     placement.hidden |= out;
                     let source = match &d.visual {
                         Visual::Display { id, .. } => LayerSource::Display { id: id.clone(), placement },
-                        Visual::Window { app, .. } => LayerSource::Window { app: app.clone(), placement },
+                        Visual::Window { app, game_capture, .. } => LayerSource::Window { app: app.clone(), placement, hook: capture::GameHook { auto: *game_capture } },
                         Visual::Colour { rgba } => LayerSource::Colour { rgba: *rgba, placement },
                         Visual::Browser { url, width, height, css, .. } if capture::layers::BROWSER && url.len() > "https://".len() => LayerSource::Browser { url: url.clone(), width: *width, height: *height, css: css.clone(), placement },
                         Visual::Browser { .. } => continue,
@@ -3568,7 +3568,7 @@ mod state_tests {
         let mut display = VisualCfg::new(3, Visual::Display { id: "D1".into(), name: "D1".into() });
         display.title = Some("Left monitor".into());
         s.visuals.push(display);
-        s.visuals.push(VisualCfg::new(4, Visual::Window { app: "game.exe".into(), name: "Game".into(), sound: false }));
+        s.visuals.push(VisualCfg::new(4, Visual::Window { app: "game.exe".into(), name: "Game".into(), sound: false, game_capture: true }));
         // A scene without the screen: the Display source of the display
         // recorded is drawn from its capture.
         s.layer_order = vec![LayerKey::Visual(4), LayerKey::Visual(3)];

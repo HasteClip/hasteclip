@@ -38,8 +38,11 @@ pub enum LayerSource {
     Display { id: String, placement: ScreenPlacement },
     /// One app's window (its main one, by executable: `list_windowed_apps`),
     /// its inside without the title bar and borders, placed as a display is.
-    /// While it isn't open, nothing; minimized, its last picture.
-    Window { app: String, placement: ScreenPlacement },
+    /// While it isn't open, nothing; minimized, its last picture. A game in
+    /// it that needs the game capture hook is recorded through it, as `hook`
+    /// says (Windows; see [`crate::GameHook`]), and changing `hook` applies
+    /// at once.
+    Window { app: String, placement: ScreenPlacement, hook: crate::GameHook },
     /// A picture (an image file, words drawn by the app), blended over
     /// what's under it by its alpha, placed as a display is.
     Picture { picture: Picture, placement: ScreenPlacement },

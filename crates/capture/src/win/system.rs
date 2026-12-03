@@ -608,6 +608,12 @@ pub fn foreground_app_path() -> Option<(String, std::path::PathBuf)> {
     }
 }
 
+/// The window in focus, if one is.
+pub(crate) fn foreground_window() -> Option<HWND> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.is_invalid()).then_some(hwnd)
+}
+
 pub(crate) fn foreground_app() -> Option<Foreground> {
     unsafe {
         let hwnd = GetForegroundWindow();

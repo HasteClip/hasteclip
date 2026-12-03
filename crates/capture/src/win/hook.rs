@@ -111,6 +111,14 @@ impl Plan {
         matches!(self, Plan::Watch | Plan::Blocked { .. })
     }
 
+    /// Why the hook can't be used on this game, if it can't.
+    pub(crate) fn blocked(&self) -> Option<crate::HookBlocked> {
+        match self {
+            Plan::Blocked { why, .. } => Some(why.clone()),
+            _ => None,
+        }
+    }
+
     /// Whether the hook's for this game: it's known to need it, or it's
     /// watched and its pictures stopped reaching the capture (`unseen`).
     pub(crate) fn hooks(&self, unseen: bool) -> bool {

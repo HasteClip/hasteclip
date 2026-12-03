@@ -797,7 +797,7 @@ impl App {
                         for app in self.windowed_apps.clone() {
                             let tex = self.app_icons.get(ui.ctx(), &app.id).map(|t| t.id());
                             if Item::new(app.name.clone()).image(tex).show(ui).clicked() {
-                                added = Some(crate::canvas_ui::Layer::Visual(self.add_visual(Visual::Window { app: app.id, name: app.name, sound: true })));
+                                added = Some(crate::canvas_ui::Layer::Visual(self.add_visual(Visual::Window { app: app.id, name: app.name, sound: true, game_capture: true })));
                             }
                         }
                     });
