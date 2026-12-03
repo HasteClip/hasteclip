@@ -19,3 +19,10 @@ Please don't:
 
 If you fork HasteClip, give it your own name and icon. Questions: open an
 issue on https://github.com/hasteclip/hasteclip.
+
+## GitHub's mark
+
+The GitHub mark in the app (`crates/app/assets/github-invertocat.png`, from
+GitHub's own logo files) belongs to GitHub and isn't covered by the GPL
+either. HasteClip uses it only as GitHub's logo guidelines allow: on the
+button that links to HasteClip's page on GitHub.

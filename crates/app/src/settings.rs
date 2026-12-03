@@ -1722,6 +1722,9 @@ pub struct RecordSettings {
     pub player_muted: bool,
     /// The library's order.
     pub library_sort: LibrarySort,
+    /// Asking for a star on GitHub: what's counted, and whether it was
+    /// answered (see `star.rs`).
+    pub star: crate::star::Ask,
     /// Pre-sources audio list; migrated into `audio_sources` on load.
     #[serde(skip_serializing)]
     audio_tracks: Option<Vec<LegacyAudioTrack>>,
@@ -1802,6 +1805,7 @@ impl Default for RecordSettings {
             editor_snap: false,
             player_volume: 1.0,
             player_muted: false,
+            star: Default::default(),
             audio_tracks: None,
         }
     }
