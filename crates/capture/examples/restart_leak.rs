@@ -20,7 +20,7 @@ fn main() -> anyhow::Result<()> {
         codec: capture::VideoCodec::H264,
         encoder: capture::EncoderMode::Auto,
         replay_seconds: 30,
-        video: capture::VideoSource::Screen { id: String::new(), hook: capture::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() },
+        video: capture::VideoSource::Screen { id: String::new(), hook: capture::GameHook { auto: false }, method: Default::default() },
         away_screen: None,
         webcam: None,
         layers: capture::layers::main_only(),

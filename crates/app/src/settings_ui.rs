@@ -129,7 +129,7 @@ fn group_matches(name: &str, f: &Filter) -> bool {
         "Video" => f.shows(RESOLUTION_WORDS) || f.shows(SHAPE_WORDS),
         "Motion" => f.shows(FPS_WORDS) || capture::frame_blending() && f.shows(BLEND_WORDS),
         "File" => f.shows(CODEC_WORDS) || f.shows(QUALITY_WORDS) || f.shows(ENCODER_WORDS) || f.shows(FORMAT_WORDS),
-        "Capture" => capture::game_hook_available() && f.shows(GAME_CAPTURE_WORDS) || SCREEN_CAPTURE && f.shows(SCREEN_CAPTURE_WORDS),
+        "Capture" => SCREEN_CAPTURE && f.shows(SCREEN_CAPTURE_WORDS),
         "Streaming" => capture::STREAMING && f.shows(STREAM_WORDS),
         "Clips" => f.shows(&["clips folder", "location", "directory", "folder per game", "name clips after what happened", "game events", "osu", "names", "delete", "trash", "permanently", "output", "titles", "recycle"]),
         "Screenshots" => capture::SCREENSHOTS && f.shows(&["screenshots", "take a screenshot", "shortcut", "hotkey", "format", "png", "jpg", "jpeg", "copy", "clipboard", "paste", "keyboard"]),
@@ -596,21 +596,12 @@ impl App {
         self.say_locked(locked_click, lock);
     }
 
-    /// How the picture's captured (Windows): game capture, for games
-    /// Windows' own capture can't record properly, and the screen's way.
+    /// How the screen's captured (Windows). Game capture is the Screen
+    /// source's own (its settings, on the Sources page).
     fn capture_group(&mut self, ui: &mut egui::Ui, f: &Filter) {
         let lock = self.lock();
         let mut locked_click = false;
         ui_kit::list(ui, "video_capture", |l| {
-            if capture::game_hook_available() && f.shows(GAME_CAPTURE_WORDS) {
-                let (_, c) = l.row(Row::new("Game capture").tip("Game capture", "For games Windows can't record properly, like exclusive fullscreen games that record frozen, or that lose their cursor. Uses OBS Studio's game capture, only where it's needed.").note("For games that record frozen or without a cursor").locked(lock.clone()), |ui| ui_kit::switch(ui, &mut self.settings.game_capture));
-                locked_click |= c;
-                let on = self.settings.game_capture;
-                l.well("game_capture_well", on, |l| {
-                    let (_, c) = l.row(Row::new("Also on these games with anti-cheat").tip("Games with anti-cheat", "Game capture leaves games with anti-cheat alone unless you add them here. Anti-cheat can close the game, or flag your account, when game capture is loaded into it.").kid().locked(lock.clone()), |ui| self.anticheat_list(ui));
-                    locked_click |= c;
-                });
-            }
             if SCREEN_CAPTURE && f.shows(SCREEN_CAPTURE_WORDS) {
                 let apps = matches!(self.settings.capture, settings::CaptureTarget::Apps { .. });
                 let (note, warn) = screen_capture_note(self.settings.screen_capture, apps, capture::screen_capture_in_use(), capture::screen_capture_auto_duplicates());
@@ -1348,52 +1339,6 @@ impl App {
         }
     }
 
-    /// The games with anti-cheat game capture may be used on anyway: tags,
-    /// and Add.
-    fn anticheat_list(&mut self, ui: &mut egui::Ui) {
-        let p = theme::pal(ui);
-        let add = Btn::ghost("Add").with_icon(icon::PLUS).small().id("anticheat_add").show(ui);
-        if add.clicked() {
-            self.anticheat_apps = capture::running_anticheat_apps();
-        }
-        ui_kit::menu_popup(&add, false, 260.0, |ui| {
-            ui_kit::menu_head(ui, "Open games with anti-cheat");
-            let mut any = false;
-            for (app, ac) in self.anticheat_apps.clone() {
-                if self.settings.game_capture_allowed.iter().any(|g| g.id.eq_ignore_ascii_case(&app.id)) {
-                    continue;
-                }
-                any = true;
-                if Item::new(app.name.clone()).value(ac.clone()).tip(app.id.clone()).show(ui).clicked() {
-                    self.settings.game_capture_allowed.push(settings::AllowedGame { id: app.id, name: app.name, anticheat: ac });
-                }
-            }
-            if !any {
-                ui_kit::menu_head(ui, "No other game with anti-cheat is open. Start the game, then add it here.");
-            }
-        });
-        let mut remove = None;
-        for (i, game) in self.settings.game_capture_allowed.iter().enumerate().rev() {
-            // A tag: its name and an ×.
-            let g = ui.painter().layout_no_wrap(game.name.clone(), theme::font(12.5, W::Medium), p.text);
-            let (r, _) = ui.allocate_exact_size(egui::vec2(g.size().x + 9.0 + 22.0, 24.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, 12, p.control);
-            ui.painter().galley(egui::pos2(r.left() + 9.0, r.center().y - g.size().y / 2.0), g, p.text);
-            let x = egui::Rect::from_center_size(egui::pos2(r.right() - 12.0, r.center().y), egui::vec2(18.0, 18.0));
-            let xr = ui.interact(x, egui::Id::new(("allow_rm", i)), egui::Sense::click());
-            if xr.hovered() {
-                ui.painter().circle_filled(x.center(), 9.0, p.control_h);
-            }
-            ui.painter().text(x.center(), egui::Align2::CENTER_CENTER, icon::X, egui::FontId::proportional(11.0), if xr.hovered() { p.text } else { p.text3 });
-            if xr.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("No game capture on {} again ({})", game.name, game.anticheat)).clicked() {
-                remove = Some(i);
-            }
-        }
-        if let Some(i) = remove {
-            self.settings.game_capture_allowed.remove(i);
-        }
-    }
-
     /// What's wrong with a shortcut, if anything.
     fn shortcut_problem(&self, action: ShortcutAction) -> Option<String> {
         let listening = self.recording_shortcut.map(|(a, _)| a) == Some(action);
@@ -1889,8 +1834,6 @@ const STREAM_WORDS: &[&str] = &["streaming", "go live", "live", "twitch", "youtu
 const ENCODER_WORDS: &[&str] = &["encoder", "hardware", "software", "gpu"];
 /// What finds File format in the search.
 const FORMAT_WORDS: &[&str] = &["file format", "mp4", "mov", "container"];
-/// What finds Game capture in the search.
-const GAME_CAPTURE_WORDS: &[&str] = &["game capture", "anti-cheat", "anticheat", "obs", "fullscreen"];
 /// What finds Pause while Steam records in the search.
 const STEAM_WORDS: &[&str] = &["pause while steam records", "steam", "game recording", "background recording"];
 const STEAM_TIP: &str = "While Steam's own Game Recording is recording a game, HasteClip stops clipping, so the game isn't recorded twice. When Steam stops, clipping starts again, if it was on. Start clipping yourself to clip anyway: it stays on until Steam's next recording. Recording and going live aren't paused.";

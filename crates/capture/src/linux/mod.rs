@@ -1537,7 +1537,7 @@ mod tests {
         let settings = EncodeSettings {
             output_dir: dir.clone(), container_ext: "mp4".into(), fps: 30, blend_samples: 1, blend_shape: Default::default(), video_bitrate_kbps: 4000,
             size: crate::VideoSize { short_side: Some(480), ..Default::default() }, codec: crate::VideoCodec::H264, encoder: crate::EncoderMode::Software, replay_seconds: 10,
-            video: VideoSource::Screen { id: screen.id, hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() },
+            video: VideoSource::Screen { id: screen.id, hook: crate::GameHook { auto: false }, method: Default::default() },
             away_screen: None, webcam: None, layers: crate::layers::main_only(), screen: Arc::new(Mutex::new(crate::ScreenPlacement::whole(crate::Framing::Fit))),
             sources: vec![desktop.clone(), app.clone()], stream: None,
         };
@@ -1572,7 +1572,7 @@ mod tests {
         // Konsole: one program that isn't otherwise running, so closing it leaves none.
         let mut term = std::process::Command::new("konsole").args(["--separate", "-e", "sh", "-c", "while true; do date +%T.%N; sleep 0.02; done"]).spawn().expect("konsole");
         thread::sleep(Duration::from_millis(1500));
-        let video = VideoSource::Apps { ids: vec!["konsole".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false, allowed: Vec::new() } };
+        let video = VideoSource::Apps { ids: vec!["konsole".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false } };
         let feed = Feed::open(&video, None).unwrap();
         let t = Instant::now();
         while feed.app().is_none() && t.elapsed() < Duration::from_secs(3) {
@@ -1600,7 +1600,7 @@ mod tests {
     #[ignore = "records the screen: cargo test -p capture records_the_screen -- --ignored"]
     fn records_the_screen() {
         let screen = list_screens().into_iter().next().expect("a screen");
-        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() };
+        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false }, method: Default::default() };
         let dir = std::env::temp_dir().join("hc-record-test");
         let _ = std::fs::remove_dir_all(&dir);
         let settings = EncodeSettings {
@@ -1683,7 +1683,7 @@ mod tests {
         thread::sleep(Duration::from_millis(1500));
         let listed = list_windowed_apps();
         eprintln!("apps: {:?}", listed.iter().map(|d| format!("{} = {}", d.id, d.name)).collect::<Vec<_>>());
-        let video = VideoSource::Apps { ids: vec!["vkcube".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false, allowed: Vec::new() } };
+        let video = VideoSource::Apps { ids: vec!["vkcube".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false } };
         let feed = Feed::open(&video, None).unwrap();
         let t = Instant::now();
         while feed.app().is_none() && t.elapsed() < Duration::from_secs(3) {
@@ -1719,7 +1719,7 @@ mod tests {
     fn records_a_wlr_window() {
         let listed = list_windowed_apps();
         eprintln!("apps: {:?}", listed.iter().map(|d| format!("{} = {}", d.id, d.name)).collect::<Vec<_>>());
-        let video = VideoSource::Apps { ids: vec!["foot".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false, allowed: Vec::new() } };
+        let video = VideoSource::Apps { ids: vec!["foot".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false } };
         let feed = Feed::open(&video, None).unwrap();
         let t = Instant::now();
         while feed.app().is_none() && t.elapsed() < Duration::from_secs(3) {
@@ -1747,7 +1747,7 @@ mod tests {
     #[ignore = "captures the screen: cargo test -p capture screenshot_of_the_screen -- --ignored"]
     fn screenshot_of_the_screen() {
         let screen = list_screens().into_iter().next().expect("a screen");
-        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() };
+        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false }, method: Default::default() };
         let mut rec = LinuxRecorder::new(Arc::new(LiveAudio::default()));
         let t = Instant::now();
         let img = rec.screenshot(&video).unwrap().finish().unwrap();

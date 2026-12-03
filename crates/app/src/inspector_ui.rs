@@ -492,6 +492,14 @@ impl App {
                     }
                 }
             }
+            // How games in it are recorded (Windows): game capture where
+            // Windows' own capture can't, or Windows' only. Changes right
+            // away, while capturing too.
+            if capture::game_hook_available() {
+                let now = capture::game_capture_now();
+                let (note, warn) = game_capture_note(self.settings.screen.game_capture, apps_mode, now.as_ref());
+                l.row(Row::new("Game capture").note(note).warn(warn), |ui| ui_kit::switch(ui, &mut self.settings.screen.game_capture));
+            }
             // How the video puts it in, while it isn't placed by hand.
             let now = self.settings.screen.placed.is_none().then_some(self.settings.framing);
             let note = if now.is_none() { "Placed by hand: pick one to fill the video again" } else { "" };
@@ -1063,4 +1071,49 @@ fn font_menu(ui: &mut egui::Ui, families: Option<&Vec<crate::fonts::Family>>, fo
             ui_kit::menu_head(ui, "No font by that name.");
         }
     });
+}
+
+/// What the Screen source's Game capture row says under it, as the other
+/// sources' switches do: what game capture is doing for the game it
+/// follows (recording it, without what other apps draw over it, or why it
+/// can't where the game needs it), else what it's for, and what off records.
+/// True: a warning.
+fn game_capture_note(on: bool, apps: bool, now: Option<&capture::GameCaptureNow>) -> (String, bool) {
+    use capture::HookBlocked::*;
+    if !on {
+        let what = if apps { "Off: each game's window as Windows records it" } else { "Off: the display as you see it, overlays from other apps included" };
+        return (what.into(), false);
+    }
+    let Some(now) = now else { return ("For games that record frozen or without a cursor".into(), false) };
+    let game = &now.game;
+    match &now.blocked {
+        None => (format!("Recording {game} through game capture: overlays from other apps aren't in it"), false),
+        Some(NotAllowed) => (format!("{game} doesn't allow game capture"), true),
+        Some(Administrator) => (format!("{game} runs as administrator: game capture can't get in"), true),
+        Some(KeptOut { anticheat: Some(ac) }) => (format!("{ac} keeps game capture out of {game}"), true),
+        Some(KeptOut { anticheat: None }) => (format!("Game capture can't get into {game}"), true),
+    }
+}
+
+#[cfg(test)]
+mod game_capture_tests {
+    use super::*;
+
+    /// The Game capture row's note: what it does now while it follows a
+    /// game, what it's for otherwise, and what off records; only a game it
+    /// can't record is a warning.
+    #[test]
+    fn notes() {
+        let now = |blocked| capture::GameCaptureNow { game: "VALORANT".into(), blocked };
+        let note = |on, apps, n: Option<capture::GameCaptureNow>| game_capture_note(on, apps, n.as_ref());
+        assert_eq!(note(true, false, None), ("For games that record frozen or without a cursor".into(), false));
+        assert_eq!(note(true, false, Some(now(None))), ("Recording VALORANT through game capture: overlays from other apps aren't in it".into(), false));
+        assert_eq!(note(true, true, Some(now(Some(capture::HookBlocked::KeptOut { anticheat: Some("Vanguard".into()) })))), ("Vanguard keeps game capture out of VALORANT".into(), true));
+        assert_eq!(note(true, false, Some(now(Some(capture::HookBlocked::KeptOut { anticheat: None })))).0, "Game capture can't get into VALORANT");
+        assert_eq!(note(true, false, Some(now(Some(capture::HookBlocked::Administrator)))).0, "VALORANT runs as administrator: game capture can't get in");
+        assert_eq!(note(true, false, Some(now(Some(capture::HookBlocked::NotAllowed)))).0, "VALORANT doesn't allow game capture");
+        // Off: whatever it was doing a moment ago.
+        assert_eq!(note(false, false, Some(now(None))), ("Off: the display as you see it, overlays from other apps included".into(), false));
+        assert_eq!(note(false, true, None).0, "Off: each game's window as Windows records it");
+    }
 }

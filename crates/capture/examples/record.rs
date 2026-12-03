@@ -4,8 +4,8 @@
 //! sources), `app:<bundle id or exe>`. Append `@mix`, `@track` to limit where it
 //! goes (default both). Env: REPLAY=1, SECS=n, EXT=mov, HEIGHT=n (0 = native),
 //! FPS=n, BLEND=n (looks per frame), SOFT=1 (blended softly), SHAPE=16:9[:fill|fit|stretch] (fill unless said), SOFTWARE=1, LIST=1 (list the inputs), SWITCH_MIC=<device> (the first source, a mic, switches to it halfway), SCREEN=<id>, METHOD=dupl|wgc (how the screen is captured, Windows), WEBCAM=<id|1>, WEBCAM_FORMAT=WxH, APP=<exe>[,<exe>…] (record those apps' windows,
-//! following focus), HOOK=0 (never the game capture hook), ALLOW=<exe>[,…]
-//! (games with anti-cheat it may be used on), HASTECLIP_FORCE_HOOK=<exe>[,…] (always, for testing).
+//! following focus), HOOK=0 (never the game capture hook), HASTECLIP_FORCE_HOOK=<exe>[,…]
+//! (always, for testing).
 use capture::sources::{AudioSource, SourceKind};
 use capture::{EncodeSettings, Mode, mixer::LiveAudio};
 
@@ -81,12 +81,8 @@ default: {:?}", d.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), d.default_
         },
         replay_seconds: 5,
         video: {
-            // HOOK=0: never the game capture hook. ALLOW=<exe>[,…]: games
-            // with anti-cheat it may be used on.
-            let hook = capture::GameHook {
-                auto: env("HOOK").is_none_or(|v| v != "0"),
-                allowed: env("ALLOW").map(|a| a.split(',').map(str::to_owned).collect()).unwrap_or_default(),
-            };
+            // HOOK=0: never the game capture hook.
+            let hook = capture::GameHook { auto: env("HOOK").is_none_or(|v| v != "0") };
             match env("APP") {
                 Some(ids) => capture::VideoSource::Apps {
                     ids: ids.split(',').map(str::to_owned).collect(),

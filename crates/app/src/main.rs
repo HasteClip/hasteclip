@@ -609,9 +609,6 @@ struct App {
     /// Whether a window layer's app's sound can be recorded
     /// (`capture::window_sound`), by app: asked once each.
     pub(crate) window_sound: std::collections::HashMap<String, bool>,
-    /// Running games with anti-cheat, for adding to game capture's allowed
-    /// list (looked up when its menu opens).
-    pub(crate) anticheat_apps: Vec<(capture::Device, String)>,
     /// What the running capture records, to send it list changes live.
     capturing_video: Option<capture::VideoSource>,
     /// The audio sources the running capture has: those it started with,
@@ -948,7 +945,6 @@ impl App {
             frame_size: None,
             windowed_apps: Vec::new(),
             window_sound: std::collections::HashMap::new(),
-            anticheat_apps: Vec::new(),
             capturing_video: None,
             capturing_sources: Vec::new(),
             started_sources: Vec::new(),
@@ -1532,13 +1528,9 @@ impl App {
         }
     }
 
-    /// When to use the game capture hook: the setting, and the games with
-    /// anti-cheat it's allowed on.
+    /// When to use the game capture hook: the screen's Game capture switch.
     fn game_hook(&self) -> capture::GameHook {
-        capture::GameHook {
-            auto: self.settings.game_capture,
-            allowed: self.settings.game_capture_allowed.iter().map(|g| g.id.clone()).collect(),
-        }
+        capture::GameHook { auto: self.settings.screen.game_capture }
     }
 
     /// The enabled audio sources, resolved for the capture backend ("default"
