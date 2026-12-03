@@ -66,6 +66,11 @@ struct App {
     id: String,
     /// For people: the name it gives itself.
     name: String,
+    /// The program its process runs, as a window layer names it
+    /// (`super::focus::program_of`): for Wine and Proton the Windows
+    /// program, whatever name its sound goes by (`wine64-preloader`, or the
+    /// game's product name).
+    program: Option<String>,
 }
 
 impl App {
@@ -77,11 +82,13 @@ impl App {
             b.contains("wine") || b.contains("preloader") || b == "pressure-vessel-adverb" || b == "python3"
         });
         let id = if hosted { name.or(binary)? } else { binary? };
-        Some(Self { id: id.to_owned(), name: name.unwrap_or(id).to_owned() })
+        let pid = props.get(*pw::keys::APP_PROCESS_ID).and_then(|p| p.parse().ok());
+        let program = pid.and_then(super::focus::program_of).and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
+        Some(Self { id: id.to_owned(), name: name.unwrap_or(id).to_owned(), program })
     }
 
     fn is(&self, id: &str) -> bool {
-        self.id.eq_ignore_ascii_case(id) || self.name.eq_ignore_ascii_case(id)
+        self.id.eq_ignore_ascii_case(id) || self.name.eq_ignore_ascii_case(id) || self.program.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(id))
     }
 }
 
@@ -146,6 +153,38 @@ impl Graph {
         let own = std::process::id();
         self.nodes.iter().filter(move |(_, n)| n.class == PLAYBACK && n.pid != Some(own)).map(|(id, n)| (*id, n))
     }
+}
+
+/// Playback streams' nodes, bound, with what listens to their info: the
+/// registry gives a stream only its `application.name`, and what the
+/// program is (its process, its binary) is in the node's own properties.
+type Streams = Rc<RefCell<HashMap<u32, (pw::node::Node, pw::node::NodeListener)>>>;
+
+/// A playback stream that's come up: its node bound, so its properties
+/// fill in its program (`App::of`) and process once PipeWire sends them.
+fn watch_stream(reg: &pw::registry::RegistryWeak, global: &pw::registry::GlobalObject<&spa::utils::dict::DictRef>, graph: &Rc<RefCell<Graph>>, streams: &Streams) {
+    if global.type_ != ObjectType::Node || global.props.and_then(|p| p.get(*pw::keys::MEDIA_CLASS)) != Some(PLAYBACK) {
+        return;
+    }
+    let Some(reg) = reg.upgrade() else { return };
+    let Ok(node) = reg.bind::<pw::node::Node, _>(global) else { return };
+    let (graph, id) = (graph.clone(), global.id);
+    let listener = node
+        .add_listener_local()
+        .info(move |info| {
+            let Some(props) = info.props() else { return };
+            let (app, pid) = (App::of(props), props.get(*pw::keys::APP_PROCESS_ID).and_then(|p| p.parse().ok()));
+            let mut g = graph.borrow_mut();
+            let Some(n) = g.nodes.get_mut(&id) else { return };
+            let changed = (app.is_some() && n.app != app) || (pid.is_some() && n.pid != pid);
+            if changed {
+                n.app = app.or(n.app.take());
+                n.pid = pid.or(n.pid);
+                g.changed = true;
+            }
+        })
+        .register();
+    streams.borrow_mut().insert(id, (node, listener));
 }
 
 /// The one of our two channels (0 = left, 1 = right) each of a stream's
@@ -267,12 +306,20 @@ fn run(sources: Vec<(AudioSource, Arc<SourceFeed>, Arc<Channel>)>, ready: &mpsc:
     let registry = core.get_registry_rc()?;
 
     let graph = Rc::new(RefCell::new(Graph::default()));
+    let streams: Streams = Rc::default();
     let _registry_listener = {
-        let (g1, g2) = (graph.clone(), graph.clone());
+        let (g1, g2, reg) = (graph.clone(), graph.clone(), registry.downgrade());
+        let (s1, s2) = (streams.clone(), streams.clone());
         registry
             .add_listener_local()
-            .global(move |global| g1.borrow_mut().add(global))
-            .global_remove(move |id| g2.borrow_mut().remove(id))
+            .global(move |global| {
+                g1.borrow_mut().add(global);
+                watch_stream(&reg, global, &g1, &s1);
+            })
+            .global_remove(move |id| {
+                s2.borrow_mut().remove(&id);
+                g2.borrow_mut().remove(id);
+            })
             .register()
     };
 
@@ -648,8 +695,9 @@ fn snapshot() -> Result<Graph> {
     let graph = Rc::new(RefCell::new(Graph::default()));
     // The "default" metadata says which devices are the defaults.
     let metadata: Rc<RefCell<Option<(pw::metadata::Metadata, pw::metadata::MetadataListener)>>> = Rc::new(RefCell::new(None));
+    let streams: Streams = Rc::default();
     let _listener = {
-        let (g1, meta, reg) = (graph.clone(), metadata.clone(), registry.downgrade());
+        let (g1, meta, reg, s1) = (graph.clone(), metadata.clone(), registry.downgrade(), streams.clone());
         registry
             .add_listener_local()
             .global(move |global| {
@@ -675,14 +723,17 @@ fn snapshot() -> Result<Graph> {
                     *meta.borrow_mut() = Some((m, listener));
                 } else {
                     g1.borrow_mut().add(global);
+                    watch_stream(&reg, global, &g1, &s1);
                 }
             })
             .register()
     };
-    // Once for the registry, once more for the metadata it led to.
+    // Once for the registry, once more for the metadata and streams' info
+    // it led to.
     roundtrip(&mainloop, &core)?;
     roundtrip(&mainloop, &core)?;
     // The listeners still hold the graph: take what it found.
+    streams.borrow_mut().clear();
     Ok(std::mem::take(&mut *graph.borrow_mut()))
 }
 
@@ -824,7 +875,7 @@ mod tests {
     }
 
     fn app(id: &str, name: &str) -> App {
-        App { id: id.into(), name: name.into() }
+        App { id: id.into(), name: name.into(), program: None }
     }
 
     /// A desktop leaves out the programs it's told to, by file or own name
@@ -838,6 +889,17 @@ mod tests {
         assert!(!desktop_wants(&eq, false, &none, &["EasyEffects".to_owned()]));
         assert!(!desktop_wants(&discord, true, &["discord".to_owned()], &none));
         assert!(desktop_wants(&discord, false, &["discord".to_owned()], &none));
+    }
+
+    /// A Wine or Proton game's sound is its app source's (and left out of
+    /// the desktop's) by the program its process runs, as its window is
+    /// named, whatever its stream calls itself.
+    #[test]
+    fn a_hosted_programs_sound_is_found_by_its_process() {
+        let game = App { program: Some("Game.exe".into()), ..app("wine64-preloader", "wine64-preloader") };
+        assert!(game.is("game.exe"));
+        assert!(!desktop_wants(&game, true, &["GAME.EXE".to_owned()], &[]));
+        assert!(!app("wine64-preloader", "osu!").is("osu!.exe"));
     }
 
     /// The programs a desktop records: once each, by name, in name order.

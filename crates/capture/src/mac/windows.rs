@@ -163,6 +163,17 @@ pub fn list_windowed_apps() -> Vec<Device> {
     apps
 }
 
+/// Whether `id` (a window layer's app, as [`list_windowed_apps`] names it)
+/// is an app bundle's id: its sound can be recorded then, as an app source
+/// is found by bundle id. A program with no bundle (a game run from a
+/// folder) is named by its executable, and its sound can't be told apart.
+pub fn is_bundle_id(id: &str) -> bool {
+    use objc2_foundation::NSString;
+    let ws = NSWorkspace::sharedWorkspace();
+    ws.runningApplications().iter().any(|a| a.bundleIdentifier().is_some_and(|b| b.to_string() == id))
+        || ws.URLForApplicationWithBundleIdentifier(&NSString::from_str(id)).is_some()
+}
+
 /// The app in front's id.
 pub fn foreground_exe() -> Option<String> {
     frontmost().map(|(_, id)| id)
