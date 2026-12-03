@@ -1570,6 +1570,8 @@ impl App {
                     fresh.save_sound.custom = std::mem::take(&mut self.settings.save_sound.custom);
                     fresh.library_sort = self.settings.library_sort;
                     fresh.stream.destinations = std::mem::take(&mut self.settings.stream.destinations);
+                    // Not a setting: a star asked for and answered stays answered.
+                    fresh.star = std::mem::take(&mut self.settings.star);
                     self.settings = fresh;
                     self.confirm_reset = false;
                     ui.ctx().set_theme(self.settings.theme.preference());

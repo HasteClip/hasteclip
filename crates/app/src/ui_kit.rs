@@ -487,6 +487,9 @@ pub enum Kind {
 pub struct Btn<'a> {
     kind: Kind,
     icon: Option<&'a str>,
+    /// A picture in the icon's place, this many points: a mark that's shown
+    /// as its maker draws it (GitHub's), in its own colours.
+    image: Option<(egui::TextureId, Vec2)>,
     /// The icon is from the filled set (`egui_phosphor::fill`), so it's drawn in that family.
     filled: bool,
     label: String,
@@ -510,6 +513,7 @@ impl<'a> Btn<'a> {
         Self {
             kind,
             icon: None,
+            image: None,
             filled: false,
             label: label.into(),
             trail: None,
@@ -551,6 +555,13 @@ impl<'a> Btn<'a> {
     }
     pub fn with_icon(mut self, icon: &'a str) -> Self {
         self.icon = Some(icon);
+        self
+    }
+    /// A picture in the icon's place, `size` points: drawn as it is (its
+    /// own colours, not the label's), faded only while the button can't be
+    /// used.
+    pub fn with_image(mut self, tex: egui::TextureId, size: Vec2) -> Self {
+        self.image = Some((tex, size));
         self
     }
     pub fn filled(mut self) -> Self {
@@ -608,6 +619,12 @@ impl<'a> Btn<'a> {
         if self.locked.is_some() { Some(icon::LOCK_SIMPLE) } else { self.icon }
     }
 
+    /// Its picture as drawn: none while it's locked (the lock shows), nor
+    /// beside an icon.
+    fn shown_image(&self) -> Option<(egui::TextureId, Vec2)> {
+        self.image.filter(|_| self.shown_icon().is_none())
+    }
+
     /// How wide it's drawn this frame (its width eases to fit its words).
     /// Needs an [`Btn::id`] to match what [`Btn::show`] draws.
     pub fn width(&self, ui: &egui::Ui) -> f32 {
@@ -624,7 +641,7 @@ impl<'a> Btn<'a> {
         let icon_size = if self.small { 14.0 } else { 15.5 };
         let text_w = |t: &str, f: FontId| ui.painter().layout_no_wrap(t.to_owned(), f, Color32::PLACEHOLDER).size().x;
         let label_w = (!self.label.is_empty()).then(|| text_w(&self.label, theme::font(size, W::Medium)));
-        let icon_w = self.shown_icon().map(|i| text_w(i, self.icon_font(icon_size)));
+        let icon_w = self.shown_icon().map(|i| text_w(i, self.icon_font(icon_size))).or(self.shown_image().map(|(_, s)| s.x));
         let trail_w = self.trail.map(|i| text_w(i, FontId::proportional(icon_size - 1.5)));
         let keys_w = self.keys.as_ref().map(|k| key_hint_width(ui, k, 11.0));
         let only_icon = label_w.is_none() && trail_w.is_none() && keys_w.is_none();
@@ -634,7 +651,7 @@ impl<'a> Btn<'a> {
         if only_icon {
             return h;
         }
-        let pad_l = if self.shown_icon().is_some() { 10.0 } else if self.small { 9.0 } else { 12.0 };
+        let pad_l = if icon_w.is_some() { 10.0 } else if self.small { 9.0 } else { 12.0 };
         let pad_r = if self.keys.is_some() || self.trail.is_some() { 8.0 } else if self.small { 9.0 } else { 12.0 };
         let parts: Vec<f32> = [icon_w, label_w, trail_w, keys_w].into_iter().flatten().collect();
         let content = parts.iter().sum::<f32>() + 7.0 * (parts.len().max(1) - 1) as f32;
@@ -649,15 +666,17 @@ impl<'a> Btn<'a> {
         let icon_size = if self.small { 14.0 } else { 15.5 };
         let galley = (!self.label.is_empty()).then(|| ui.painter().layout_no_wrap(self.label.clone(), font.clone(), Color32::PLACEHOLDER));
         let icon_g = self.shown_icon().map(|i| ui.painter().layout_no_wrap(i.to_owned(), self.icon_font(icon_size), Color32::PLACEHOLDER));
+        let image = self.shown_image();
+        let icon_w = icon_g.as_ref().map(|g| g.size().x).or(image.map(|(_, s)| s.x));
         let trail_g = self.trail.map(|i| ui.painter().layout_no_wrap(i.to_owned(), FontId::proportional(icon_size - 1.5), Color32::PLACEHOLDER));
         let keys_w = self.keys.as_ref().map_or(0.0, |k| key_hint_width(ui, k, 11.0));
         let gap = 7.0;
         let only_icon = galley.is_none() && trail_g.is_none() && self.keys.is_none();
-        let pad_l = if only_icon { 0.0 } else if self.shown_icon().is_some() { 10.0 } else if self.small { 9.0 } else { 12.0 };
+        let pad_l = if only_icon { 0.0 } else if icon_w.is_some() { 10.0 } else if self.small { 9.0 } else { 12.0 };
         let pad_r = if only_icon { 0.0 } else if self.keys.is_some() || self.trail.is_some() { 8.0 } else if self.small { 9.0 } else { 12.0 };
         let mut content = 0.0;
         let mut parts = 0;
-        for w in [icon_g.as_ref().map(|g| g.size().x), galley.as_ref().map(|g| g.size().x), trail_g.as_ref().map(|g| g.size().x), (keys_w > 0.0).then_some(keys_w)].into_iter().flatten() {
+        for w in [icon_w, galley.as_ref().map(|g| g.size().x), trail_g.as_ref().map(|g| g.size().x), (keys_w > 0.0).then_some(keys_w)].into_iter().flatten() {
             content += w;
             parts += 1;
         }
@@ -692,11 +711,18 @@ impl<'a> Btn<'a> {
             let painter = ui.painter_at(rect);
             // Centred: in the button's width as it is (a minimum width, or
             // one still catching up with new words).
-            let mut x = if only_icon { rect.center().x - icon_g.as_ref().map_or(0.0, |g| g.size().x) / 2.0 } else { rect.center().x - (pad_l + content + pad_r) / 2.0 + pad_l };
+            let mut x = if only_icon { rect.center().x - icon_w.unwrap_or(0.0) / 2.0 } else { rect.center().x - (pad_l + content + pad_r) / 2.0 + pad_l };
             let cy = rect.center().y;
             if let Some(g) = icon_g {
                 painter.galley(Pos2::new(x, cy - g.size().y / 2.0), g.clone(), fg);
                 x += g.size().x + gap;
+            } else if let Some((tex, size)) = image {
+                // On whole pixels, so a picture made for this size stays sharp.
+                use egui::emath::GuiRounding as _;
+                let at = Rect::from_min_size(Pos2::new(x, cy - size.y / 2.0), size).round_to_pixels(painter.pixels_per_point());
+                let tint = if usable { Color32::WHITE } else { theme::fade(Color32::WHITE, 0.38) };
+                painter.image(tex, at, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
+                x += size.x + gap;
             }
             if let Some(g) = galley {
                 painter.galley(Pos2::new(x, cy - g.size().y / 2.0), g.clone(), fg);

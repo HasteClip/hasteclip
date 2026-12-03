@@ -86,6 +86,7 @@ mod shell;
 mod shortcuts;
 mod sound;
 mod sources_ui;
+mod star;
 mod store;
 mod thumbs;
 mod tray;
@@ -768,6 +769,8 @@ struct App {
     /// The frame it went to the tray in: a later one drawn while it's used
     /// says it's out (see `ui`).
     tray_frame: u64,
+    /// The card asking for a star, on this visit to the library (`star`).
+    star_visit: star::Visit,
     /// Until when the renderer's settled while out of sight, after the
     /// player or the editor let go of decoders (see `keep_open`).
     settle_until: Option<Instant>,
@@ -1030,6 +1033,7 @@ impl App {
             to_front: false,
             unused_since: None,
             tray_frame: 0,
+            star_visit: Default::default(),
             settle_until: None,
             quitting: false,
             close_dialog: false,
@@ -1054,6 +1058,15 @@ impl App {
             app.settings.autostart_pending = !autostart::new_install();
             app.saved_settings = app.settings.to_json();
             RecordSettings::save_json(&app.saved_settings);
+        }
+        // The week before a star is asked for counts from the first launch
+        // (see `star`).
+        let today = chrono::Local::now().date_naive();
+        app.settings.star.running(today);
+        // Dev aid: `HASTECLIP_OPEN_STAR=1` opens with the star card due, to
+        // check it (and, like every `HASTECLIP_OPEN_*`, never saves).
+        if std::env::var_os("HASTECLIP_OPEN_STAR").is_some() {
+            app.settings.star = star::Ask::due_now(today);
         }
         // Dev aid: `HASTECLIP_OPEN_EDITOR=<clip>` opens the editor at launch, so the
         // editor can be checked without clicking through the library.
@@ -2523,6 +2536,12 @@ impl App {
         }
     }
 
+    /// Whether [`App::permission_banner`] has something to say.
+    pub(crate) fn notice_up(&self) -> bool {
+        let screen = cfg!(target_os = "macos") && self.permission == capture::Permission::Denied;
+        matches!(self.ffmpeg_problem.get(), Some(Some(_))) || screen
+    }
+
     /// Above the library: what stops HasteClip from clipping, if anything
     /// (ffmpeg missing; on macOS, Screen Recording not allowed).
     fn permission_banner(&mut self, ui: &mut egui::Ui) {
@@ -3439,6 +3458,7 @@ impl App {
                     self.refresh_clips();
                     let title = self.clips.iter().find(|c| c.path == path).map(|c| c.title()).unwrap_or_else(|| file_stem(&path));
                     self.toast_action(egui_phosphor::regular::CHECK_CIRCLE, format!("Saved {title}"), "Play", shell::ToastAction::Show(path.clone()));
+                    self.settings.star.saved_one();
                     // Showing another game's clips: show this one too.
                     self.library_filter.reveal(&self.clips, &self.collections, &self.links, &path);
                 }
@@ -3448,6 +3468,7 @@ impl App {
                     self.refresh_clips();
                     let copied = if copied { " and copied" } else { "" };
                     self.toast_action(egui_phosphor::regular::CAMERA, format!("Screenshot saved{copied}"), "View", shell::ToastAction::Show(path.clone()));
+                    self.settings.star.saved_one();
                     self.library_filter.reveal(&self.clips, &self.collections, &self.links, &path);
                     if self.library_kind == library::ShowKind::Clips {
                         self.library_kind = library::ShowKind::All;
