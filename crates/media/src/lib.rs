@@ -59,7 +59,12 @@ pub fn ffmpeg() -> Command {
 /// An `ffmpeg` for background work (scrub frames, thumbnails): at lower CPU
 /// priority, so playback and the game always come first.
 pub fn ffmpeg_background() -> Command {
-    let mut cmd = tool("ffmpeg");
+    in_background(tool("ffmpeg"))
+}
+
+/// `cmd` at lower CPU priority.
+#[allow(unused_mut)]
+fn in_background(mut cmd: Command) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -70,9 +75,15 @@ pub fn ffmpeg_background() -> Command {
     #[cfg(unix)]
     {
         // `nice` in front of it: the same, without unsafe pre-exec hooks.
-        let program = cmd.get_program().to_owned();
+        // What it runs with (see `tool`) goes along.
         let mut niced = Command::new("nice");
-        niced.args(["-n", "10"]).arg(program);
+        niced.args(["-n", "10"]).arg(cmd.get_program());
+        for (key, value) in cmd.get_envs() {
+            match value {
+                Some(value) => niced.env(key, value),
+                None => niced.env_remove(key),
+            };
+        }
         cmd = niced;
     }
     cmd
@@ -91,15 +102,45 @@ pub fn tool(name: &str) -> Command {
         .ok()
         .and_then(|exe| Some(exe.parent()?.join(name).with_extension(std::env::consts::EXE_EXTENSION)))
         .filter(|p| p.is_file());
+    command(bundled.as_deref().unwrap_or(Path::new(name)), bundled.is_some())
+}
+
+/// A command for `program`, shipped with the app (`bundled`) or not.
+fn command(program: &Path, bundled: bool) -> Command {
     #[allow(unused_mut)]
-    let mut cmd = Command::new(bundled.as_deref().unwrap_or(Path::new(name)));
+    let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(target_os = "macos")]
+    if bundled {
+        trust_system_certificates(&mut cmd);
+    }
+    let _ = bundled;
     cmd
+}
+
+/// Where macOS keeps the certificates it trusts as one file (what its own
+/// `curl` and `openssl` read).
+#[cfg(target_os = "macos")]
+const MAC_CERTIFICATES: &str = "/etc/ssl/cert.pem";
+
+/// The ffmpeg shipped with the Mac app is a static build: its OpenSSL looks
+/// for the certificates it trusts where it was built
+/// (`/Volumes/ffmpeg_arm64/…`), which no Mac has, so it trusted no https
+/// address. A clip played from the cloud failed ("couldn't read this video")
+/// until its copy had come down. It's pointed at the system's; a choice of
+/// the user's own (`SSL_CERT_FILE` set) stays. Windows' build checks with
+/// Windows' own certificates (GnuTLS), and Linux's looks in /etc/ssl, where
+/// distributions keep them.
+#[cfg(target_os = "macos")]
+fn trust_system_certificates(cmd: &mut Command) {
+    if std::env::var_os("SSL_CERT_FILE").is_none() && Path::new(MAC_CERTIFICATES).is_file() {
+        cmd.env("SSL_CERT_FILE", MAC_CERTIFICATES);
+    }
 }
 
 /// Video codec of a probed clip.
@@ -2110,6 +2151,29 @@ pub fn from_db(db: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    /// The ffmpeg shipped with the Mac app reads https addresses (a clip
+    /// played from the cloud) trusting the system's certificates, in the
+    /// background too; one from elsewhere is left to its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_shipped_ffmpeg_trusts_the_macs_certificates() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+        fn certificates(cmd: &std::process::Command) -> Option<&OsStr> {
+            cmd.get_envs().find(|(key, _)| *key == "SSL_CERT_FILE").and_then(|(_, value)| value)
+        }
+        let system = Some(OsStr::new(super::MAC_CERTIFICATES));
+        // A choice of one's own stays (nothing's set then).
+        if std::env::var_os("SSL_CERT_FILE").is_none() {
+            assert!(Path::new(super::MAC_CERTIFICATES).is_file());
+            assert_eq!(certificates(&super::command(Path::new("ffprobe"), true)), system);
+            let background = super::in_background(super::command(Path::new("ffmpeg"), true));
+            assert_eq!(background.get_program(), "nice");
+            assert_eq!(certificates(&background), system);
+        }
+        assert_eq!(certificates(&super::command(Path::new("ffprobe"), false)), None);
+    }
+
     #[test]
     fn a_sound_is_summarised_as_it_decodes() {
         // A second of a tone at half the full scale (both sides: a clip's
