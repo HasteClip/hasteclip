@@ -605,6 +605,9 @@ struct App {
     /// Apps with a window, for the games-and-apps list: to add, and to show
     /// which are open. Refreshed while the Sources page shows.
     pub(crate) windowed_apps: Vec<capture::Device>,
+    /// Whether a window layer's app's sound can be recorded
+    /// (`capture::window_sound`), by app: asked once each.
+    pub(crate) window_sound: std::collections::HashMap<String, bool>,
     /// Running games with anti-cheat, for adding to game capture's allowed
     /// list (looked up when its menu opens).
     pub(crate) anticheat_apps: Vec<(capture::Device, String)>,
@@ -941,6 +944,7 @@ impl App {
             screens: capture::list_screens(),
             frame_size: None,
             windowed_apps: Vec::new(),
+            window_sound: std::collections::HashMap::new(),
             anticheat_apps: Vec::new(),
             capturing_video: None,
             capturing_sources: Vec::new(),
@@ -1131,7 +1135,7 @@ impl App {
             proxy::prebuild(&app.ctx(), &clip);
         }
         // `HASTECLIP_OPEN_SOURCES=1` opens on the Sources page; naming
-        // sources (`=screen,webcam`) opens their cards too, `crop` the crop's page.
+        // sources (`=screen,webcam`, `window`: the first window layer's) opens their cards too, `crop` the crop's page.
         let open_sources = std::env::var_os("HASTECLIP_OPEN_SOURCES").is_some();
         if let Some(v) = std::env::var_os("HASTECLIP_OPEN_SOURCES") {
             app.page = Page::Sources;
@@ -2093,6 +2097,7 @@ impl App {
         self.watch_stream();
         self.refit_boxes();
         self.sync_video_sounds();
+        self.sync_window_sounds();
         // A locked button clicked anywhere: why, in a toast, as a locked
         // setting says it.
         if let Some(why) = ui_kit::take_locked_click(ctx) {
@@ -3550,7 +3555,7 @@ mod state_tests {
         let mut display = VisualCfg::new(3, Visual::Display { id: "D1".into(), name: "D1".into() });
         display.title = Some("Left monitor".into());
         s.visuals.push(display);
-        s.visuals.push(VisualCfg::new(4, Visual::Window { app: "game.exe".into(), name: "Game".into() }));
+        s.visuals.push(VisualCfg::new(4, Visual::Window { app: "game.exe".into(), name: "Game".into(), sound: false }));
         // A scene without the screen: the Display source of the display
         // recorded is drawn from its capture.
         s.layer_order = vec![LayerKey::Visual(4), LayerKey::Visual(3)];

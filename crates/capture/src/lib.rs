@@ -957,6 +957,30 @@ pub fn list_windowed_apps() -> Vec<Device> {
     }
 }
 
+/// Whether a window layer's app's sound ([`list_windowed_apps`]'s id) can
+/// be recorded as an app source ([`sources::SourceKind::App`], the same id).
+/// On Windows both are its executable, and on Linux its program's file name
+/// (PipeWire's streams are matched to it by their process, else the name
+/// they give). On macOS only an app with a bundle: a program run from a
+/// folder has no bundle id for its sound to be found by. Quick, but it
+/// asks the system on macOS: remember the answer.
+pub fn window_sound(app: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::windows::is_bundle_id(app)
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let _ = app;
+        true
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = app;
+        false
+    }
+}
+
 /// The icon of an app source's app ([`sources::SourceKind::App`]'s id: a
 /// bundle id on macOS, an executable on Windows, a program's file name on
 /// Linux), as `size`×`size` RGBA with straight alpha. `None` where there

@@ -121,6 +121,7 @@ pub(crate) fn open_dev(app: &mut App, names: &str) {
     use crate::inspector_ui::Editing;
     let webcam = app.settings.first_webcam().map(|w| w.key);
     let page = app.settings.visuals.iter().find(|v| matches!(v.visual, crate::settings::Visual::Browser { .. })).map(|v| v.key);
+    let window = app.settings.visuals.iter().find(|v| matches!(v.visual, crate::settings::Visual::Window { .. })).map(|v| v.key);
     for name in names.split(',').map(str::trim) {
         match name {
             "screen" => app.edit_layer(Layer::Screen),
@@ -131,6 +132,11 @@ pub(crate) fn open_dev(app: &mut App, names: &str) {
             }
             "page" => {
                 if let Some(k) = page {
+                    app.edit_layer(Layer::Visual(k));
+                }
+            }
+            "window" => {
+                if let Some(k) = window {
                     app.edit_layer(Layer::Visual(k));
                 }
             }
@@ -739,6 +745,8 @@ impl App {
             if capture::layers::MANY {
                 self.sources_view.add_displays = capture::list_screens();
                 self.windowed_apps = capture::list_windowed_apps();
+                // An app started since may be one whose sound can be.
+                self.window_sound.clear();
             }
         }
         let mut added: Option<crate::canvas_ui::Layer> = None;
@@ -789,7 +797,7 @@ impl App {
                         for app in self.windowed_apps.clone() {
                             let tex = self.app_icons.get(ui.ctx(), &app.id).map(|t| t.id());
                             if Item::new(app.name.clone()).image(tex).show(ui).clicked() {
-                                added = Some(crate::canvas_ui::Layer::Visual(self.add_visual(Visual::Window { app: app.id, name: app.name })));
+                                added = Some(crate::canvas_ui::Layer::Visual(self.add_visual(Visual::Window { app: app.id, name: app.name, sound: true })));
                             }
                         }
                     });
@@ -1087,6 +1095,10 @@ impl App {
                 {
                     *sound = false;
                 }
+                // An app's: window layers showing it, their sound off.
+                if let SourceKind::App { bundle_id, .. } = &s.kind {
+                    self.settings.window_sounds_off(bundle_id);
+                }
                 self.toast_icon(egui_phosphor::regular::TRASH, format!("Removed {}", s.name));
             }
             CardAction::Settings => self.sources_view.editing = Some(crate::inspector_ui::Editing::Sound(self.settings.audio_sources[i].id.clone())),
@@ -1148,7 +1160,7 @@ impl App {
                 }).collect();
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     for app in self.sources_view.apps.clone() {
-                        let already = taken.contains(&app.id);
+                        let already = taken.iter().any(|t| crate::settings::same_app(t, &app.id));
                         let tex = self.app_icons.get(ui.ctx(), &app.id).map(|t| t.id());
                         let item = Item::new(app.name.clone()).image(tex).enabled(!already);
                         let item = if already { item.tip("Already added") } else { item };
