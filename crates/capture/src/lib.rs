@@ -742,7 +742,8 @@ pub enum VideoSource {
 }
 
 /// When a game is recorded through the game capture hook (Windows) instead
-/// of Windows' own capture (whether recording games and apps or the screen), which can't see some games (exclusive fullscreen
+/// of Windows' own capture (whether recording games and apps, the screen, or
+/// a Window source's window), which can't see some games (exclusive fullscreen
 /// OpenGL records one frozen frame) and loses the cursor in others. The hook
 /// is OBS Studio's own, loaded into the game the way OBS loads it, which is
 /// what anti-cheat software knows and lets in. It's never used on a game
@@ -798,6 +799,21 @@ pub fn game_capture_now() -> Option<GameCaptureNow> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        None
+    }
+}
+
+/// What game capture is doing in a Window source's window of `app` (by
+/// executable, see [`layers::LayerSource::Window`]): `None` while no such
+/// window is captured, or while its game doesn't need game capture.
+pub fn window_game_capture_now(app: &str) -> Option<GameCaptureNow> {
+    #[cfg(target_os = "windows")]
+    {
+        win::window_game_capture_now(app)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
         None
     }
 }

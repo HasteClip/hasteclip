@@ -47,7 +47,7 @@ pub(crate) struct Feeds {
 enum Feed {
     Camera { device: String, format: Option<crate::webcam::Format>, layer: CameraLayer },
     Display { id: String, display: CaptureFeed },
-    Window { app: String, window: CaptureFeed },
+    Window { app: String, window: WindowFeed },
     Browser { url: String, size: (u32, u32), css: String, page: CaptureFeed },
     /// A picture or a colour, uploaded once.
     Still { of: Still, latest: Arc<Latest> },
@@ -70,7 +70,8 @@ impl Feed {
     fn latest(&self) -> &Arc<Latest> {
         match self {
             Feed::Camera { layer, .. } => &layer.latest,
-            Feed::Display { display: c, .. } | Feed::Window { window: c, .. } | Feed::Browser { page: c, .. } => &c.latest,
+            Feed::Display { display: c, .. } | Feed::Browser { page: c, .. } => &c.latest,
+            Feed::Window { window, .. } => &window.latest,
             Feed::Still { latest, .. } | Feed::Animated { latest, .. } => latest,
             Feed::Video { video, .. } => &video.latest,
         }
@@ -219,7 +220,7 @@ impl Feeds {
                         continue;
                     }
                 },
-                LayerSource::Window { app, .. } => match CaptureFeed::start(&self.gpu, Target::Window(app.clone()), self.rate.clone()) {
+                LayerSource::Window { app, hook, .. } => match WindowFeed::start(&self.gpu, app.clone(), hook.auto, self.rate.clone()) {
                     Ok(window) => Feed::Window { app: app.clone(), window },
                     Err(e) => {
                         eprintln!("window layer: {e:#}");
@@ -286,7 +287,8 @@ impl Feeds {
         }
         for (id, feed) in feeds.iter_mut() {
             // An animated picture's frame showing now, uploaded as it
-            // changes; a video told whether it shows (and how it plays).
+            // changes; a video told whether it shows (and how it plays); a
+            // window whether game capture is on for it.
             match feed {
                 Feed::Animated { of, latest, start, showing: Some(showing) } => {
                     let at = frame_at(&of.0, start.elapsed());
@@ -300,6 +302,11 @@ impl Feeds {
                 Feed::Video { video, .. } => {
                     if let Some(LayerSource::Video { looped, restart, placement, .. }) = layers.iter().find(|l| l.id == *id).map(|l| &l.source) {
                         video.set(!placement.hidden, *looped, *restart);
+                    }
+                }
+                Feed::Window { window, .. } => {
+                    if let Some(LayerSource::Window { hook, .. }) = layers.iter().find(|l| l.id == *id).map(|l| &l.source) {
+                        window.hook.store(hook.auto, Ordering::Relaxed);
                     }
                 }
                 _ => {}
@@ -557,17 +564,15 @@ fn put_rgba(latest: &Latest, frame: &crate::decode::Picture, bgra: &mut Vec<u8>)
     latest.upload_bgra(bgra.as_ptr(), frame.width * 4, frame.width, frame.height);
 }
 
-/// What a [`CaptureFeed`] captures: a display by id, an app's main window
-/// by executable.
+/// What a [`CaptureFeed`] captures: a display by id, or a web page's window.
 enum Target {
     Display(String),
-    Window(String),
     /// A web page's window, once it's up.
     Browser(super::browser::BrowserHost),
 }
 
-/// Another display's, or an app window's, capture: Windows' own, on a thread
-/// of its own that starts it (and again, every few seconds, while it isn't
+/// Another display's, or a web page's, capture: Windows' own, on a thread of
+/// its own that starts it (and again, every few seconds, while it isn't
 /// there or its capture stopped: a window closed, opened again) and keeps
 /// it until it's dropped.
 struct CaptureFeed {
@@ -589,7 +594,6 @@ impl CaptureFeed {
             let mut said = None::<String>;
             let name = match &target {
                 Target::Display(id) => format!("display layer {id}"),
-                Target::Window(app) => format!("window layer {app}"),
                 Target::Browser(_) => "browser layer".to_owned(),
             };
             while !stop2.load(Ordering::Relaxed) {
@@ -599,9 +603,6 @@ impl CaptureFeed {
                         .ok_or_else(|| anyhow::anyhow!("the display isn't connected"))
                         .and_then(|monitor| d3d::monitor_item(monitor).and_then(|item| d3d::Capture::start(&gpu, &item, &latest2, d3d::Of::Display(monitor), r)))
                         .map(|c| (c, None)),
-                    Target::Window(app) => system::find_app_window(app)
-                        .ok_or_else(|| anyhow::anyhow!("{app} isn't open"))
-                        .and_then(|hwnd| d3d::window_item(hwnd).and_then(|item| d3d::Capture::start(&gpu, &item, &latest2, d3d::Of::Window(hwnd), r)).map(|c| (c, Some(hwnd)))),
                     Target::Browser(host) => host
                         .window()
                         .ok_or_else(|| anyhow::anyhow!("the page isn't up yet"))
@@ -647,6 +648,44 @@ impl CaptureFeed {
 }
 
 impl Drop for CaptureFeed {
+    /// Its thread stops the capture by itself.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// An app window's capture for a Window source, on a thread of its own (see
+/// `super::follow_window`: Windows' own, or the game capture hook where a
+/// game needs it), until it's dropped.
+struct WindowFeed {
+    latest: Arc<Latest>,
+    stop: Arc<AtomicBool>,
+    /// The source's Game capture switch, taken up by the thread as it
+    /// changes (see [`Feeds::update`]).
+    hook: Arc<AtomicBool>,
+}
+
+impl WindowFeed {
+    /// `app`'s main window, by executable, with game capture on or off
+    /// (`hook`), at `rate` (packed [`CaptureRate`]): both can change while
+    /// it runs.
+    fn start(gpu: &Gpu, app: String, hook: bool, rate: Arc<AtomicU64>) -> anyhow::Result<Self> {
+        // Room for any display: a window fits in the biggest, one bigger is
+        // shrunk to fit.
+        let (w, h) = system::largest_display_box();
+        let latest = Latest::new(gpu, w, h)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let hook = Arc::new(AtomicBool::new(hook));
+        let (gpu, latest2, stop2, hook2) = (gpu.clone(), latest.clone(), stop.clone(), hook.clone());
+        thread::spawn(move || {
+            system::com_init();
+            super::follow_window(&gpu, &app, &hook2, &latest2, &rate, &stop2);
+        });
+        Ok(Self { latest, stop, hook })
+    }
+}
+
+impl Drop for WindowFeed {
     /// Its thread stops the capture by itself.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);

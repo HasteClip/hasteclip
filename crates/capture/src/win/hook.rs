@@ -111,6 +111,14 @@ impl Plan {
         matches!(self, Plan::Watch | Plan::Blocked { .. })
     }
 
+    /// Why the hook can't be used on this game, if it can't.
+    pub(crate) fn blocked(&self) -> Option<crate::HookBlocked> {
+        match self {
+            Plan::Blocked { why, .. } => Some(why.clone()),
+            _ => None,
+        }
+    }
+
     /// Whether the hook's for this game: it's known to need it, or it's
     /// watched and its pictures stopped reaching the capture (`unseen`).
     pub(crate) fn hooks(&self, unseen: bool) -> bool {
@@ -214,22 +222,38 @@ struct ShmemData {
 
 /// Where to hook D3D9 and DXGI in this Windows' system DLLs, as OBS's
 /// `get-graphics-offsets32/64.exe` say (they change with Windows updates, so
-/// asked once a run). OpenGL needs none.
+/// asked once a run, for 32- and 64-bit games each). OpenGL needs none.
+///
+/// The tool takes a while (here the 64-bit one half a second, the 32-bit one
+/// that osu! stable needs 1-3 s), and the hook can't be told to start till
+/// it has answered. So it's asked once: a capture that needs the answer
+/// while it's being asked waits for it rather than asking again. (Two
+/// sources starting on one game each ran the tool at once, and the one whose
+/// run was slower had its picture seconds after the other's.)
 fn offsets(is64: bool) -> GraphicsOffsets {
-    static CACHE: OnceLock<Mutex<[Option<GraphicsOffsets>; 2]>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(known) = cache.lock().unwrap()[is64 as usize] {
-        return known;
+    *OFFSETS[is64 as usize].get_or_init(|| {
+        files()
+            .and_then(|dir| {
+                let exe = dir.join(if is64 { "get-graphics-offsets64.exe" } else { "get-graphics-offsets32.exe" });
+                let out = crate::win::system::hidden_command(&exe).output().ok()?;
+                Some(parse_offsets(&String::from_utf8_lossy(&out.stdout)))
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// [`offsets`], once known, for 32-bit games and 64-bit ones.
+static OFFSETS: [OnceLock<GraphicsOffsets>; 2] = [OnceLock::new(), OnceLock::new()];
+
+/// Start asking for [`offsets`] in the background, unless they're known:
+/// asked while the hook loads into the game, they're there (or nearer) by
+/// the time it's ready for them.
+fn offsets_ahead(is64: bool) {
+    if OFFSETS[is64 as usize].get().is_none() {
+        let _ = thread::Builder::new().name("graphics offsets".into()).spawn(move || {
+            offsets(is64);
+        });
     }
-    let found = files()
-        .and_then(|dir| {
-            let exe = dir.join(if is64 { "get-graphics-offsets64.exe" } else { "get-graphics-offsets32.exe" });
-            let out = crate::win::system::hidden_command(&exe).output().ok()?;
-            Some(parse_offsets(&String::from_utf8_lossy(&out.stdout)))
-        })
-        .unwrap_or_default();
-    cache.lock().unwrap()[is64 as usize] = Some(found);
-    found
 }
 
 /// get-graphics-offsets' output: `[section]` then `key=0x…` lines.
@@ -427,6 +451,9 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureR
         unsafe { IsWow64Process(process.0, &mut wow) }.context("can't tell whether the game is 32- or 64-bit")?;
         !wow.as_bool()
     };
+    // Where the hook goes in the system's graphics DLLs: asked while it
+    // loads, not after (see `offsets`).
+    offsets_ahead(is64);
 
     // While this mutex exists the hook keeps capturing; it checks every few
     // seconds and stops by itself once it's gone (we closed, or crashed).

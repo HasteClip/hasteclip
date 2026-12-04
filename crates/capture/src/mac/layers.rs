@@ -1046,7 +1046,7 @@ mod tests {
             Layer { id: 3, source: LayerSource::Animation { animation: Animation(Arc::new(vec![(still(32, 32, [0, 0, 255, 255]), Duration::from_millis(100)), (still(32, 32, [0, 255, 255, 255]), Duration::from_millis(100))])), placement: at(0.5, 0.0) } },
             Layer { id: 4, source: LayerSource::Video { path: video.clone(), width: 320, height: 180, fps: 30.0, looped: true, restart: true, sound: Some("video".into()), placement: at(0.75, 0.0) } },
             Layer { id: 5, source: LayerSource::Display { id: screen.id.clone(), placement: at(0.0, 0.5) } },
-            Layer { id: 6, source: LayerSource::Window { app: front.clone(), placement: at(0.3, 0.5) } },
+            Layer { id: 6, source: LayerSource::Window { app: front.clone(), placement: at(0.3, 0.5), hook: crate::GameHook::default() } },
             Layer { id: 7, source: LayerSource::Camera { device: camera.id.clone(), format: None, placement: crate::webcam::Placement { x: 0.6, y: 0.5, w: 0.2, h: 0.2, crop: [0.0; 4], flip_h: false, flip_v: false, turns: 0, stretch: 1.0 } } },
         ];
         let settings = EncodeSettings {

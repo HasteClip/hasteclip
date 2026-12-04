@@ -895,12 +895,64 @@ enum WindowCapture {
 }
 
 impl WindowCapture {
+    /// Capture `window` into `latest` as `plan` says: through the hook, or
+    /// with Windows' capture (watched, as the plan has it).
+    fn start(gpu: &d3d::Gpu, window: windows::Win32::Foundation::HWND, plan: hook::Plan, latest: &Arc<d3d::Latest>, rate: d3d::CaptureRate) -> Result<Self> {
+        match plan {
+            hook::Plan::Hook => hook::HookCapture::start(gpu, window, latest, rate).map(WindowCapture::Hook),
+            p => d3d::window_item(window)
+                .and_then(|item| d3d::Capture::start(gpu, &item, latest, d3d::Of::Window(window), rate))
+                .map(|c| WindowCapture::Wgc(c, p)),
+        }
+    }
+
     fn is_closed(&self) -> bool {
         match self {
             WindowCapture::Wgc(c, _) => c.is_closed(),
             WindowCapture::Hook(h) => h.ended().is_some(),
         }
     }
+}
+
+/// How to capture game `app`'s window `window` now, and why (for the log):
+/// as game capture (`hook`) and the game have it (see [`hook::plan`]);
+/// through the hook from the start once Windows' capture froze on it
+/// (`frozen`); and not while the hook failed on the window lately, nor once
+/// the game kept it out each time it was tried (`failures`).
+fn window_plan(app: &str, window: windows::Win32::Foundation::HWND, hook: &crate::GameHook, frozen: bool, failures: &HookFailures) -> (hook::Plan, String) {
+    let (mut plan, mut why) = hook::plan(app, window, hook);
+    if plan == hook::Plan::Watch && frozen {
+        plan = hook::Plan::Hook;
+    }
+    if plan == hook::Plan::Hook {
+        if failures.given_up(system::launch_of(window)) || failures.given_up_on(window.0 as usize) {
+            plan = hook::Plan::Blocked { why: hook::kept_out(window), needed: true };
+            why = "it kept the hook out each time it was tried".into();
+        } else if failures.holds_off(window.0 as usize, Instant::now()) {
+            plan = hook::Plan::Wgc;
+            why = "the hook failed on this window".into();
+        }
+    }
+    (plan, why)
+}
+
+/// How busy a fullscreen game in focus keeps the graphics card drawing (in
+/// percent), if it draws while Windows' capture of its `window` (`capture`)
+/// has had nothing from it for [`FROZEN`]: Windows can't see it (exclusive
+/// fullscreen, see [`Sight`]). One that doesn't draw has nothing to see, and
+/// is looked at again later.
+fn unseen_drawing(sight: &mut Sight, gpu: &d3d::Gpu, gpu_use: &mut Option<gpu::GpuUse>, window: windows::Win32::Foundation::HWND, capture: &d3d::Capture) -> Option<f64> {
+    let percent = drawing(gpu_use, window)?;
+    let unseen = sight.unseen(gpu, (window.0 as usize, system::window_place(window)), Some(system::window_monitor(window)), capture.since_last_frame())?;
+    if unseen <= FROZEN {
+        return None;
+    }
+    if percent <= DRAWING {
+        // Nothing to see: it doesn't draw.
+        sight.look_later();
+        return None;
+    }
+    Some(percent)
 }
 
 /// Exclusive fullscreen: a fullscreen game in focus is drawing (on the
@@ -1135,6 +1187,15 @@ pub(crate) fn game_capture_now() -> Option<crate::GameCaptureNow> {
     GAME_NOW.lock().unwrap().as_ref().map(|(_, now)| now.clone())
 }
 
+/// What game capture is doing in Window sources' windows (see
+/// [`crate::window_game_capture_now`]): by the capture of the source that
+/// said so (its number), with the app it records.
+static WINDOW_GAME_NOW: std::sync::Mutex<Vec<(u64, String, crate::GameCaptureNow)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn window_game_capture_now(app: &str) -> Option<crate::GameCaptureNow> {
+    WINDOW_GAME_NOW.lock().unwrap().iter().rev().find(|(_, a, _)| a.eq_ignore_ascii_case(app)).map(|(_, _, now)| now.clone())
+}
+
 /// What a follower says game capture is doing for a game.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GameNow {
@@ -1148,15 +1209,24 @@ enum GameNow {
 }
 
 /// Says what one follower's game capture is doing (see [`GAME_NOW`]) when
-/// that changes, and takes it back when the follower stops.
+/// that changes, and takes it back when the follower stops. Or a Window
+/// source's capture's, for its app (see [`WINDOW_GAME_NOW`]).
 struct GameNowSayer {
     by: u64,
+    /// The app of the Window source it speaks for; none: the recording's
+    /// own picture's follower.
+    window: Option<String>,
     said: Option<(usize, GameNow)>,
 }
 
 impl GameNowSayer {
     fn new(by: u64) -> Self {
-        Self { by, said: None }
+        Self { by, window: None, said: None }
+    }
+
+    /// For a Window source recording `app`'s window.
+    fn for_window(by: u64, app: String) -> Self {
+        Self { by, window: Some(app), said: None }
     }
 
     fn say(&mut self, now: Option<(windows::Win32::Foundation::HWND, &str, GameNow)>) {
@@ -1174,6 +1244,12 @@ impl GameNowSayer {
                 GameNow::KeptOut => Some(hook::kept_out(h)),
             },
         });
+        if let Some(app) = &self.window {
+            let mut said = WINDOW_GAME_NOW.lock().unwrap();
+            said.retain(|(b, _, _)| *b != self.by);
+            said.extend(status.map(|s| (self.by, app.clone(), s)));
+            return;
+        }
         let mut slot = GAME_NOW.lock().unwrap();
         match status {
             Some(status) => *slot = Some((self.by, status)),
@@ -1185,9 +1261,163 @@ impl GameNowSayer {
 
 impl Drop for GameNowSayer {
     fn drop(&mut self) {
+        if self.window.is_some() {
+            WINDOW_GAME_NOW.lock().unwrap().retain(|(b, _, _)| *b != self.by);
+            return;
+        }
         let mut slot = GAME_NOW.lock().unwrap();
         if slot.as_ref().is_some_and(|(b, _)| *b == self.by) {
             *slot = None;
+        }
+    }
+}
+
+/// How long a Window source waits to look for its window again, while it
+/// isn't open or its capture couldn't start.
+const LOOK_FOR_WINDOW: Duration = Duration::from_secs(3);
+
+/// Record app `app`'s main window for a Window source, into `latest`, till
+/// `stop`: with Windows' capture, or through the game capture hook where a
+/// game needs it, by the rules games and apps keeps for the window it
+/// records (see [`Video::follow_apps`]), as the source's Game capture switch
+/// says (`hook`, taken up as it changes), at `rate` (a packed
+/// [`d3d::CaptureRate`], which can change too). While the window isn't open,
+/// nothing: it's looked for every few seconds. One closed, or hidden away,
+/// is looked for again at once: it may be another.
+fn follow_window(gpu: &d3d::Gpu, app: &str, hook: &AtomicBool, latest: &Arc<d3d::Latest>, rate: &std::sync::atomic::AtomicU64, stop: &AtomicBool) {
+    let name = format!("window layer {app}");
+    let mut said = GameNowSayer::for_window(NEXT_FOLLOWER.fetch_add(1, Ordering::Relaxed), app.to_owned());
+    let mut current: Option<(windows::Win32::Foundation::HWND, WindowCapture)> = None;
+    let mut hooking = hook.load(Ordering::Relaxed);
+    let mut at = d3d::CaptureRate::unpack(rate.load(Ordering::Relaxed));
+    // Windows the hook failed on: Windows' capture for them till it's tried
+    // again.
+    let mut hook_failures = HookFailures::default();
+    // Windows' capture froze on the app: hooked from then on.
+    let mut frozen = false;
+    let mut sight = Sight::default();
+    // What tells how busy the game keeps the graphics card, asked for the
+    // first time it's needed (a fullscreen game in focus, watched).
+    let mut gpu_use: Option<Option<gpu::GpuUse>> = None;
+    // When to look for the window next, and why it couldn't be recorded the
+    // last time (said once each time it's another reason).
+    let mut look_at = Instant::now();
+    let mut failed: Option<String> = None;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        // Game capture turned on or off: the window's capture is planned
+        // again.
+        let on = hook.load(Ordering::Relaxed);
+        if on != hooking {
+            hooking = on;
+            current = None;
+        }
+        // Frame blending changed: Windows' capture takes the new rate as it
+        // runs; the hook's starts again at it.
+        let r = d3d::CaptureRate::unpack(rate.load(Ordering::Relaxed));
+        if r != at {
+            at = r;
+            let again = match &current {
+                Some((_, WindowCapture::Wgc(c, _))) => {
+                    c.set_rate(r);
+                    false
+                }
+                Some((_, WindowCapture::Hook(_))) => true,
+                None => false,
+            };
+            if again {
+                current = None;
+            }
+        }
+        let focused = system::foreground_window();
+        hook_failures.focus(focused.map(|h| h.0 as usize), now, |w| system::window_alive(windows::Win32::Foundation::HWND(w as _)));
+        // The hook stopped on a window that's still open: Windows' capture
+        // for it instead.
+        if let Some((h, WindowCapture::Hook(hooked))) = &current
+            && let Some(end) = hooked.ended()
+        {
+            if system::window_alive(*h) {
+                let launch = system::launch_of(*h);
+                hook_failures.failed(h.0 as usize, now, launch, end.kept_out);
+                let next = if hook_failures.given_up(launch) { "till the game starts again: it keeps the hook out" } else { "till it's tried again" };
+                eprintln!("{name}: the game capture hook stopped ({}); recording it with Windows' capture {next}", end.why);
+            }
+            current = None;
+        }
+        // Time to try the hook again on a window it failed on: its Windows'
+        // capture makes way.
+        if let Some((h, WindowCapture::Wgc(..))) = &current
+            && hook_failures.due(h.0 as usize, now)
+        {
+            eprintln!("{name}: trying the game capture hook again");
+            current = None;
+        }
+        // Windows' capture of a fullscreen game in focus gets nothing from
+        // it: it can't see the game (exclusive fullscreen, see `Sight`). The
+        // hook can.
+        let mut unseen = None;
+        match &current {
+            Some((h, WindowCapture::Wgc(capture, plan)))
+                if plan.watches() && !frozen && focused == Some(*h) && !system::window_hidden(*h) && system::covers_display(*h) =>
+            {
+                let meter = gpu_use.get_or_insert_with(gpu_meter);
+                if let Some(percent) = unseen_drawing(&mut sight, gpu, meter, *h, capture) {
+                    unseen = Some((percent, plan.blocked()));
+                }
+            }
+            _ => sight = Sight::default(),
+        }
+        if let Some((percent, blocked)) = unseen {
+            frozen = true;
+            match blocked {
+                Some(why) => eprintln!("{name}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen, but game capture can't be used on it ({why:?}); it stays as Windows' capture has it"),
+                None => {
+                    eprintln!("{name}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; switching to the game capture hook");
+                    current = None;
+                }
+            }
+        }
+        // Its window closed (or hidden away: it may be another now), or its
+        // capture stopped: left out meanwhile, not its last picture, and
+        // looked for again at once.
+        if current.as_ref().is_some_and(|(h, c)| c.is_closed() || !system::window_alive(*h)) {
+            current = None;
+            latest.forget();
+            look_at = now;
+        }
+        if current.is_none() && now >= look_at {
+            let started = system::find_app_window(app).ok_or_else(|| anyhow::anyhow!("{app} isn't open")).and_then(|h| {
+                let (plan, why) = window_plan(app, h, &crate::GameHook { auto: hooking }, frozen, &hook_failures);
+                let with = if plan == hook::Plan::Hook { "the game capture hook" } else { "Windows' capture" };
+                WindowCapture::start(gpu, h, plan, latest, at).map(|c| (h, c, format!("recording it with {with} ({why})")))
+            });
+            match started {
+                Ok((h, capture, how)) => {
+                    eprintln!("{name}: {how}");
+                    failed = None;
+                    current = Some((h, capture));
+                }
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    if failed.as_ref() != Some(&why) {
+                        eprintln!("{name}: {why}");
+                        failed = Some(why);
+                    }
+                    // Left out meanwhile, not its last picture.
+                    latest.forget();
+                    look_at = now + LOOK_FOR_WINDOW;
+                }
+            }
+        }
+        // What game capture is doing for the window.
+        said.say(match &current {
+            Some((h, WindowCapture::Hook(_))) => Some((*h, app, GameNow::Hooked)),
+            Some((h, WindowCapture::Wgc(_, hook::Plan::Blocked { why, needed }))) if *needed || frozen => Some((*h, app, GameNow::Blocked(why.clone()))),
+            _ => None,
+        });
+        let until = Instant::now() + Video::RESCAN;
+        while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(20));
         }
     }
 }
@@ -1386,21 +1616,8 @@ impl Video {
                             && !system::window_hidden(*h)
                             && system::covers_display(*h) =>
                     {
-                        if let Some(percent) = drawing(&mut gpu_use, *h)
-                            && sight
-                                .unseen(&gpu, (h.0 as usize, system::window_place(*h)), Some(system::window_monitor(*h)), capture.since_last_frame())
-                                .is_some_and(|u| u > FROZEN)
-                        {
-                            if percent > DRAWING {
-                                let blocked = match plan {
-                                    hook::Plan::Blocked { why, .. } => Some(why.clone()),
-                                    _ => None,
-                                };
-                                unseen = Some((app.clone(), percent, blocked));
-                            } else {
-                                // Nothing to see: it doesn't draw.
-                                sight.look_later();
-                            }
+                        if let Some(percent) = unseen_drawing(&mut sight, &gpu, &mut gpu_use, *h, capture) {
+                            unseen = Some((app.clone(), percent, plan.blocked()));
                         }
                     }
                     _ => sight = Sight::default(),
@@ -1449,27 +1666,9 @@ impl Video {
                                 held = true;
                             }
                             Some((h, app)) => {
-                                let (mut plan, mut why) = hook::plan(&app, h, &config.hook);
-                                if plan == hook::Plan::Watch && frozen.contains(&app.to_lowercase()) {
-                                    plan = hook::Plan::Hook;
-                                }
-                                if plan == hook::Plan::Hook {
-                                    if hook_failures.given_up(system::launch_of(h)) || hook_failures.given_up_on(h.0 as usize) {
-                                        plan = hook::Plan::Blocked { why: hook::kept_out(h), needed: true };
-                                        why = "it kept the hook out each time it was tried".into();
-                                    } else if hook_failures.holds_off(h.0 as usize, Instant::now()) {
-                                        plan = hook::Plan::Wgc;
-                                        why = "the hook failed on this window".into();
-                                    }
-                                }
+                                let (plan, why) = window_plan(&app, h, &config.hook, frozen.contains(&app.to_lowercase()), &hook_failures);
                                 eprintln!("recording {app} with {} ({why})", if plan == hook::Plan::Hook { "the game capture hook" } else { "Windows' capture" });
-                                let started = match plan {
-                                    hook::Plan::Hook => hook::HookCapture::start(&gpu, h, &latest, rate).map(WindowCapture::Hook),
-                                    p => d3d::window_item(h)
-                                        .and_then(|item| d3d::Capture::start(&gpu, &item, &latest, d3d::Of::Window(h), rate))
-                                        .map(|c| WindowCapture::Wgc(c, p)),
-                                };
-                                match started {
+                                match WindowCapture::start(&gpu, h, plan, &latest, rate) {
                                     Ok(capture) => {
                                         latest.set_app(Some(app.clone()));
                                         active = Some(app.clone());

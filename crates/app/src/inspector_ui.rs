@@ -497,8 +497,9 @@ impl App {
             // away, while capturing too.
             if capture::game_hook_available() {
                 let now = capture::game_capture_now();
-                let (note, warn) = game_capture_note(self.settings.screen.game_capture, apps_mode, now.as_ref());
-                l.row(Row::new("Game capture").note(note).warn(warn), |ui| ui_kit::switch(ui, &mut self.settings.screen.game_capture));
+                let what = if apps_mode { Recorded::Apps } else { Recorded::Display };
+                let (note, warn) = game_capture_note(self.settings.screen.game_capture, what, now.as_ref());
+                l.row(Row::new("Game capture").tip("Game capture", GAME_CAPTURE_TIP).note(note).warn(warn), |ui| ui_kit::switch(ui, &mut self.settings.screen.game_capture));
             }
             // How the video puts it in, while it isn't placed by hand.
             let now = self.settings.screen.placed.is_none().then_some(self.settings.framing);
@@ -636,7 +637,7 @@ impl App {
                     });
                 });
             }
-            Visual::Window { app, name, sound } => {
+            Visual::Window { app, name, sound, game_capture } => {
                 l.row(Row::new("App").note("Its main window, without its title bar"), |ui| {
                     let r = ui_kit::select(ui, name, 170.0);
                     refresh_windows = r.clicked();
@@ -645,7 +646,7 @@ impl App {
                             for a in &windows {
                                 let tex = self.app_icons.get(ui.ctx(), &a.id).map(|t| t.id());
                                 if Item::new(a.name.clone()).image(tex).check(a.id == *app).show(ui).clicked() && a.id != *app {
-                                    set = Some(Visual::Window { app: a.id.clone(), name: a.name.clone(), sound: *sound });
+                                    set = Some(Visual::Window { app: a.id.clone(), name: a.name.clone(), sound: *sound, game_capture: *game_capture });
                                 }
                             }
                         });
@@ -669,9 +670,22 @@ impl App {
                 l.row(Row::new("Sound").note(note).locked(why), |ui| {
                     let mut on = *sound && hears;
                     if ui_kit::switch(ui, &mut on).changed() && hears {
-                        set = Some(Visual::Window { app: app.clone(), name: name.clone(), sound: on });
+                        set = Some(Visual::Window { app: app.clone(), name: name.clone(), sound: on, game_capture: *game_capture });
                     }
                 });
+                // How a game in it is recorded (Windows), as the screen's
+                // Game capture has it for the games it records. Changes right
+                // away, while capturing too.
+                if capture::game_hook_available() {
+                    let now = capture::window_game_capture_now(app);
+                    let (note, warn) = game_capture_note(*game_capture, Recorded::Window, now.as_ref());
+                    l.row(Row::new("Game capture").tip("Game capture", GAME_CAPTURE_TIP).note(note).warn(warn), |ui| {
+                        let mut on = *game_capture;
+                        if ui_kit::switch(ui, &mut on).changed() {
+                            set = Some(Visual::Window { app: app.clone(), name: name.clone(), sound: *sound, game_capture: on });
+                        }
+                    });
+                }
             }
             Visual::Image { path } => {
                 let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -1073,15 +1087,34 @@ fn font_menu(ui: &mut egui::Ui, families: Option<&Vec<crate::fonts::Family>>, fo
     });
 }
 
-/// What the Screen source's Game capture row says under it, as the other
-/// sources' switches do: what game capture is doing for the game it
-/// follows (recording it, without what other apps draw over it, or why it
-/// can't where the game needs it), else what it's for, and what off records.
+/// Game capture's ⓘ, beside its switch on the Screen and Window sources.
+const GAME_CAPTURE_TIP: &str = "On, it's used only where it's needed: for games that Windows' own capture records as a frozen picture or without the cursor, such as osu! in fullscreen. HasteClip records those from inside the game instead, with OBS Studio's game capture, which anti-cheat software lets in. Everything else is recorded as Windows shows it. Overlays from other apps (Steam's, Discord's, a chat window on top) aren't in what game capture records. It's never used on a game that doesn't allow it, like Counter-Strike 2, nor on one that runs as administrator while HasteClip doesn't. Off: everything as Windows shows it.";
+
+/// What a source with a Game capture switch records, for what its note
+/// says off records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// The Screen source's whole screen.
+    Display,
+    /// The Screen source's games and apps.
+    Apps,
+    /// A Window source's window.
+    Window,
+}
+
+/// What a Game capture row says under it, as the other sources' switches
+/// do: what game capture is doing for the game its source records
+/// (recording it, without what other apps draw over it, or why it can't
+/// where the game needs it), else what it's for, and what off records.
 /// True: a warning.
-fn game_capture_note(on: bool, apps: bool, now: Option<&capture::GameCaptureNow>) -> (String, bool) {
+fn game_capture_note(on: bool, what: Recorded, now: Option<&capture::GameCaptureNow>) -> (String, bool) {
     use capture::HookBlocked::*;
     if !on {
-        let what = if apps { "Off: each game's window as Windows records it" } else { "Off: the display as you see it, overlays from other apps included" };
+        let what = match what {
+            Recorded::Display => "Off: the display as you see it, overlays from other apps included",
+            Recorded::Apps => "Off: each game's window as Windows records it",
+            Recorded::Window => "Off: the window as Windows records it",
+        };
         return (what.into(), false);
     }
     let Some(now) = now else { return ("For games that record frozen or without a cursor".into(), false) };
@@ -1099,21 +1132,28 @@ fn game_capture_note(on: bool, apps: bool, now: Option<&capture::GameCaptureNow>
 mod game_capture_tests {
     use super::*;
 
-    /// The Game capture row's note: what it does now while it follows a
-    /// game, what it's for otherwise, and what off records; only a game it
-    /// can't record is a warning.
+    /// The Game capture row's note: what it does now while it records a
+    /// game, what it's for otherwise, and what off records, for the Screen
+    /// source and a Window source alike; only a game it can't record is a
+    /// warning.
     #[test]
     fn notes() {
+        use Recorded::*;
         let now = |blocked| capture::GameCaptureNow { game: "VALORANT".into(), blocked };
-        let note = |on, apps, n: Option<capture::GameCaptureNow>| game_capture_note(on, apps, n.as_ref());
-        assert_eq!(note(true, false, None), ("For games that record frozen or without a cursor".into(), false));
-        assert_eq!(note(true, false, Some(now(None))), ("Recording VALORANT through game capture: overlays from other apps aren't in it".into(), false));
-        assert_eq!(note(true, true, Some(now(Some(capture::HookBlocked::KeptOut { anticheat: Some("Vanguard".into()) })))), ("Vanguard keeps game capture out of VALORANT".into(), true));
-        assert_eq!(note(true, false, Some(now(Some(capture::HookBlocked::KeptOut { anticheat: None })))).0, "Game capture can't get into VALORANT");
-        assert_eq!(note(true, false, Some(now(Some(capture::HookBlocked::Administrator)))).0, "VALORANT runs as administrator: game capture can't get in");
-        assert_eq!(note(true, false, Some(now(Some(capture::HookBlocked::NotAllowed)))).0, "VALORANT doesn't allow game capture");
+        let note = |on, what, n: Option<capture::GameCaptureNow>| game_capture_note(on, what, n.as_ref());
+        assert_eq!(note(true, Display, None), ("For games that record frozen or without a cursor".into(), false));
+        assert_eq!(note(true, Display, Some(now(None))), ("Recording VALORANT through game capture: overlays from other apps aren't in it".into(), false));
+        assert_eq!(note(true, Apps, Some(now(Some(capture::HookBlocked::KeptOut { anticheat: Some("Vanguard".into()) })))), ("Vanguard keeps game capture out of VALORANT".into(), true));
+        assert_eq!(note(true, Display, Some(now(Some(capture::HookBlocked::KeptOut { anticheat: None })))).0, "Game capture can't get into VALORANT");
+        assert_eq!(note(true, Display, Some(now(Some(capture::HookBlocked::Administrator)))).0, "VALORANT runs as administrator: game capture can't get in");
+        assert_eq!(note(true, Display, Some(now(Some(capture::HookBlocked::NotAllowed)))).0, "VALORANT doesn't allow game capture");
+        // A Window source's says the same of its game.
+        assert_eq!(note(true, Window, None), ("For games that record frozen or without a cursor".into(), false));
+        assert_eq!(note(true, Window, Some(now(None))).0, "Recording VALORANT through game capture: overlays from other apps aren't in it");
+        assert_eq!(note(true, Window, Some(now(Some(capture::HookBlocked::NotAllowed)))), ("VALORANT doesn't allow game capture".into(), true));
         // Off: whatever it was doing a moment ago.
-        assert_eq!(note(false, false, Some(now(None))), ("Off: the display as you see it, overlays from other apps included".into(), false));
-        assert_eq!(note(false, true, None).0, "Off: each game's window as Windows records it");
+        assert_eq!(note(false, Display, Some(now(None))), ("Off: the display as you see it, overlays from other apps included".into(), false));
+        assert_eq!(note(false, Apps, None).0, "Off: each game's window as Windows records it");
+        assert_eq!(note(false, Window, Some(now(None))), ("Off: the window as Windows records it".into(), false));
     }
 }
