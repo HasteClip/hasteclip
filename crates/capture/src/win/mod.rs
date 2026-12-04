@@ -1036,7 +1036,8 @@ impl Sight {
     /// (`probe`: Windows' capture records it), else by how long the capture's
     /// had nothing new (`own`: Desktop Duplication's own pictures, or Windows'
     /// capture's frames where the display can't be duplicated). None: it was
-    /// seen lately, and isn't looked at now.
+    /// seen lately, and isn't looked at now, or another look at its display
+    /// is going on (see [`dupl::Probe::start`]).
     fn unseen(&mut self, gpu: &d3d::Gpu, window: WindowAt, probe: Option<windows::Win32::Graphics::Gdi::HMONITOR>, own: Duration) -> Option<Duration> {
         let now = Instant::now();
         if self.window.is_none_or(|(w, _)| w != window) {
@@ -1051,7 +1052,11 @@ impl Sight {
                 return None;
             }
             match dupl::Probe::start(gpu, monitor) {
-                Ok(probe) => self.probe = Some(probe),
+                Ok(Some(probe)) => self.probe = Some(probe),
+                // Another follower's look at the display is going on (the
+                // recording's and a Window source's, at one game): this one
+                // looks once it's over.
+                Ok(None) => return None,
                 Err(why) => {
                     // Once: it's the same each time a game comes up.
                     static SAID: std::sync::Once = std::sync::Once::new();

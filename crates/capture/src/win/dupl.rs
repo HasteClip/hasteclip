@@ -252,6 +252,40 @@ pub(crate) struct Probe {
     /// When it started, or the last new picture came up, and whether one has.
     last: Instant,
     seen: bool,
+    /// Its turn at the display, handed on once the duplication's let go of
+    /// (dropped last, see [`LOOKING`]).
+    _turn: Turn,
+}
+
+/// The displays a look ([`Probe`]) is on now, by monitor. Windows lets a
+/// process duplicate a display only once at a time, so a second look at one
+/// would be refused as if the display couldn't be duplicated at all, and its
+/// follower would go by Windows' capture's frames alone from then on, which
+/// the cursor brings too (see `super::Sight`). Two followers on one game (the
+/// recording's and a Window source's) look at it together, each a second
+/// after it comes up: the second waits for its turn instead.
+static LOOKING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// A look's turn at a display (see [`LOOKING`]), handed on when dropped.
+struct Turn(usize);
+
+impl Turn {
+    /// The display's turn, unless another look has it.
+    fn take(monitor: HMONITOR) -> Option<Self> {
+        let at = monitor.0 as usize;
+        let mut looking = LOOKING.lock().unwrap_or_else(|e| e.into_inner());
+        if looking.contains(&at) {
+            return None;
+        }
+        looking.push(at);
+        Some(Turn(at))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        LOOKING.lock().unwrap_or_else(|e| e.into_inner()).retain(|&at| at != self.0);
+    }
 }
 
 impl Probe {
@@ -261,8 +295,12 @@ impl Probe {
     /// asked again at each look, and nothing new is seen meanwhile: the game
     /// to be looked at may be why (one going to the display past the
     /// compositor; Windows may refuse the duplication rather than start one
-    /// and take it away).
-    pub(crate) fn start(gpu: &Gpu, monitor: HMONITOR) -> Result<Self, String> {
+    /// and take it away). None: another look at the display is going on
+    /// (see [`LOOKING`]); this one's turn comes after it.
+    pub(crate) fn start(gpu: &Gpu, monitor: HMONITOR) -> Result<Option<Self>, String> {
+        let Some(turn) = Turn::take(monitor) else {
+            return Ok(None);
+        };
         let output = output_for(gpu, monitor).ok_or("the display isn't on the graphics card HasteClip uses")?;
         let dupl = match probe_duplicate(gpu, &output) {
             Ok(d) => Some(d),
@@ -270,7 +308,7 @@ impl Probe {
             Err(_) => None,
         };
         let now = Instant::now();
-        Ok(Self { gpu: gpu.clone(), output, lost: dupl.is_none(), dupl, first: true, opened: now, last: now, seen: false })
+        Ok(Some(Self { gpu: gpu.clone(), output, lost: dupl.is_none(), dupl, first: true, opened: now, last: now, seen: false, _turn: turn }))
     }
 
     /// How long since a new picture came up (since it started, before one),
@@ -707,6 +745,20 @@ mod tests {
         assert_eq!(asks_per_second(CaptureRate::new(60, 4)), 600.0);
         assert_eq!(asks_per_second(CaptureRate::new(60, 10)), 1200.0);
         assert_eq!(asks_per_second(CaptureRate::new(0, 1)), 4.0);
+    }
+
+    /// One look at a display at a time: a second waits till the first's turn
+    /// is handed on, and another display's turn is its own.
+    #[test]
+    fn one_look_at_a_display_at_a_time() {
+        let (a, b) = (HMONITOR(0x7e01 as _), HMONITOR(0x7e02 as _));
+        let first = Turn::take(a).expect("nothing looks at it");
+        assert!(Turn::take(a).is_none(), "the first look has its turn");
+        let other = Turn::take(b).expect("another display's turn is its own");
+        drop(first);
+        let again = Turn::take(a).expect("handed on");
+        drop((again, other));
+        assert!(LOOKING.lock().unwrap().iter().all(|&at| at != 0x7e01 && at != 0x7e02), "both handed on");
     }
 
     /// The lock screen's refusal is told apart from other failures, through
