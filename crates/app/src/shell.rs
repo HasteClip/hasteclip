@@ -986,7 +986,10 @@ impl App {
             egui::Grid::new("keys_grid").num_columns(2).spacing(vec2(18.0, 8.0)).show(ui, |ui| {
                 for (k, what) in rows {
                     // "Cmd" is the command key: Ctrl off a Mac.
-                    ui.label(theme::text(k.replace("Cmd", crate::shortcuts::cmd_name()), 13.5, W::Semibold).color(p.text));
+                    // ↑ and ↓ aren't in the app's text font (they showed as
+                    // squares), so they're drawn with the icon font's arrows.
+                    let keys = k.replace("Cmd", crate::shortcuts::cmd_name()).replace('↑', icon::ARROW_UP).replace('↓', icon::ARROW_DOWN);
+                    ui.label(theme::text(keys, 13.5, W::Semibold).color(p.text));
                     ui.label(theme::text(*what, 13.5, W::Regular).color(p.text2));
                     ui.end_row();
                 }
