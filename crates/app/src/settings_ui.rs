@@ -1205,7 +1205,8 @@ impl App {
             range: 5.0..=3600.0,
             unit: "",
             width: 116.0,
-            hint: "Type the digits: 230 is 2:30. ↑ ↓ change the part chosen",
+            // ↑ ↓ aren't in the text font: the icon font's arrows stand in.
+            hint: &format!("Type the digits: 230 is 2:30. {} {} change the part chosen", theme::icon::ARROW_UP, theme::icon::ARROW_DOWN),
             presets: REPLAY_CHOICES.iter().map(|&s| Preset::new(length_words(s), f64::from(s))).collect(),
         };
         if let Some(v) = field.show_time(ui) {
