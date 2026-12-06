@@ -2637,25 +2637,27 @@ impl App {
                 links::LinkState::Shared => (icon::LINK, "Shared".to_owned(), "Shared with a link: its link, and who's watched it"),
             }
         });
+        // Neighbours among the clips shown in the library (a game's, a
+        // collection's; clips, screenshots or both; found by its search), in
+        // the order picked there, to step through; all clips in that order
+        // when this one isn't among them (taken out of the collection
+        // meanwhile).
+        let current = self.viewer.as_ref().map(|v| v.clip().to_path_buf());
+        let list = current.map(|c| self.steps(&c)).unwrap_or_default();
         let Some(v) = &mut self.viewer else {
             self.page = Page::Clips;
             return;
         };
-        // Neighbours among the clips shown in the library (a game's, a
-        // collection's; clips, screenshots or both), newest first, to step
-        // through; all clips when this one isn't among them (taken out of the
-        // collection meanwhile).
-        let shown: Vec<&clips::Clip> = self.clips.iter().filter(|c| self.library_filter.matches(c, &self.collections, &self.links) && self.library_kind.matches(c)).collect();
-        let list: Vec<&clips::Clip> = if shown.iter().any(|c| c.path == v.clip()) { shown } else { self.clips.iter().collect() };
-        let at = list.iter().position(|c| c.path == v.clip());
+        let at = list.iter().position(|&i| self.clips[i].path == v.clip());
+        let path = |i: usize| self.clips[list[i]].path.clone();
         let mut collections: Vec<(String, String, bool)> =
             self.collections.list().iter().map(|c| (c.id.clone(), c.name.clone(), self.collections.contains(&c.id, v.clip()))).collect();
         collections.sort_by_key(|(_, name, _)| name.to_lowercase());
         // Played from Recently deleted.
         let deleted = v.cloud_id().is_some_and(|id| self.cloud.remote_of(id).is_some_and(|r| r.deleted_at.is_some()));
         let nav = viewer::Nav {
-            previous: at.and_then(|i| i.checked_sub(1)).map(|i| list[i].path.clone()),
-            next: at.and_then(|i| list.get(i + 1)).map(|c| c.path.clone()),
+            previous: at.and_then(|i| i.checked_sub(1)).map(path),
+            next: at.map(|i| i + 1).filter(|&i| i < list.len()).map(path),
             position: at.map(|i| (i + 1, list.len())),
             collections,
             delete_label,
