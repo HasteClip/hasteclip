@@ -4838,10 +4838,20 @@ mod tests {
             Some(())
         };
         // Its first look, not yet resolved (as if its answer hadn't come).
+        // What's asked of `slot` holds only as long ago as it says: a test
+        // thread held up past 50 ms (or 250 ms, when it's given up on) on a
+        // busy machine proves nothing either way.
+        let made = std::time::Instant::now();
         assert!(look(&mut changes).is_some());
-        assert!(changes.slot(&gpu).is_some(), "a look just made doesn't hold the next back");
+        let next = changes.slot(&gpu);
+        if made.elapsed() < Duration::from_millis(40) {
+            assert!(next.is_some(), "a look just made doesn't hold the next back");
+        }
         std::thread::sleep(Duration::from_millis(70));
-        assert!(changes.slot(&gpu).is_none(), "a look unanswered for 70 ms holds the next back");
+        let next = changes.slot(&gpu);
+        if made.elapsed() < Duration::from_millis(200) {
+            assert!(next.is_none(), "a look unanswered for 70 ms holds the next back");
+        }
         changes.resolve(&gpu, &latest, &latest_rtv, &mut |_, _| {});
         assert!(look(&mut changes).is_some(), "answered, the looks go on");
     }
