@@ -2728,6 +2728,11 @@ struct EncodeDiag {
     /// Queries ending each frame's GPU work, oldest first, with when.
     pending: std::collections::VecDeque<(windows::Win32::Graphics::Direct3D11::ID3D11Query, Instant)>,
     spare: Vec<windows::Win32::Graphics::Direct3D11::ID3D11Query>,
+    /// A pixel copied before each query. NVIDIA's driver converts on an
+    /// engine of its own (`VideoProcessorBlt`) and holds back a command buffer
+    /// with nothing but queries in it till 256 are in (4.3 s at 60 fps): the
+    /// GPU's time read 2-4 s with nothing to do.
+    nudge: Option<(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, windows::Win32::Graphics::Direct3D11::ID3D11Texture2D)>,
     gpu_ms: Vec<f64>,
     free_min: usize,
     pool_empty: u32,
@@ -2776,6 +2781,7 @@ impl EncodeDiag {
             slowest: CloseSteps::default(),
             pending: Default::default(),
             spare: Vec::new(),
+            nudge: None,
             gpu_ms: Vec::new(),
             free_min: usize::MAX,
             pool_empty: 0,
@@ -2785,7 +2791,7 @@ impl EncodeDiag {
     }
 
     fn frame(&mut self, gpu: &d3d::Gpu, late: f64, close: Duration, steps: CloseSteps) {
-        use windows::Win32::Graphics::Direct3D11::{D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_QUERY_DESC, D3D11_QUERY_EVENT};
+        use windows::Win32::Graphics::Direct3D11::{D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_USAGE_DEFAULT};
         self.frames += 1;
         self.late_max = self.late_max.max(late);
         if close > self.close_max {
@@ -2809,6 +2815,13 @@ impl EncodeDiag {
                 q
             });
             if let Some(q) = q {
+                if self.nudge.is_none() {
+                    let pixel = || gpu.texture(1, 1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_DEFAULT, 0).ok();
+                    self.nudge = pixel().zip(pixel());
+                }
+                if let Some((to, from)) = &self.nudge {
+                    gpu.context.CopyResource(to, from);
+                }
                 gpu.context.End(&q);
                 self.pending.push_back((q, Instant::now()));
             }
@@ -2820,12 +2833,13 @@ impl EncodeDiag {
         let held_max = encode::HELD_MAX_US.swap(0, Relaxed) as f64 / 1000.0;
         let held_n = encode::HELD_N.swap(0, Relaxed).max(1);
         let held_avg = encode::HELD_SUM_US.swap(0, Relaxed) as f64 / 1000.0 / held_n as f64;
+        let held_peak = encode::HELD_PEAK.swap(encode::HELD_NOW.load(Relaxed), Relaxed);
         if self.verbose || self.pool_empty + self.queue_full + self.caught_up > 0 {
             self.gpu_ms.sort_by(f64::total_cmp);
             let pct = |p: f64| self.gpu_ms.get(((self.gpu_ms.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(f64::NAN);
             // On the pacer: written by another thread.
             eprintln_later!(
-                "encode: {} frames; closed up to {:.1} ms late, closing took up to {:.1} ms ({}); GPU done after {:.1}/{:.1}/{:.1} ms (median/99%/max), {} unfinished; encoder held frames {:.1} ms avg, {:.1} max; fewest free frames {}; skipped {} (no free frame) + {} (queue full) + {} (caught up)",
+                "encode: {} frames; closed up to {:.1} ms late, closing took up to {:.1} ms ({}); GPU done after {:.1}/{:.1}/{:.1} ms (median/99%/max), {} unfinished; encoder held frames {:.1} ms avg, {:.1} max, up to {} at once; fewest free frames {}; skipped {} (no free frame) + {} (queue full) + {} (caught up)",
                 self.frames,
                 self.late_max * 1000.0,
                 self.close_max.as_secs_f64() * 1000.0,
@@ -2836,6 +2850,7 @@ impl EncodeDiag {
                 self.pending.len(),
                 held_avg,
                 held_max,
+                held_peak,
                 self.free_min,
                 self.pool_empty,
                 self.queue_full,
@@ -2844,9 +2859,11 @@ impl EncodeDiag {
         }
         let pending = std::mem::take(&mut self.pending);
         let spare = std::mem::take(&mut self.spare);
+        let nudge = self.nudge.take();
         *self = Self::new();
         self.pending = pending;
         self.spare = spare;
+        self.nudge = nudge;
     }
 }
 
@@ -4793,6 +4810,50 @@ mod tests {
         assert_eq!(&shot.bgra[..4], &[0, 0, 255, 255], "snapshot sees the newer still, not an older queued slot");
         assert!(latest.restore());
         assert_eq!(pixel(&gpu, &latest, 0, 0), [0, 255, 0, 255], "restore brings back the direct-to-pool green frame");
+    }
+
+    /// A look the graphics card hasn't answered for over 50 ms holds the next
+    /// ones back (issue #127): looks made faster than a busy card answers them
+    /// held the whole recording's work up behind them. Once it's answered,
+    /// looking goes on.
+    #[test]
+    fn no_new_looks_while_the_card_is_behind() {
+        let Ok(gpu) = d3d::Gpu::new() else {
+            return;
+        };
+        let (w, h) = (64u32, 36u32);
+        let latest = d3d::Latest::new(&gpu, w, h).unwrap();
+        let latest_rtv = quad::target_view(&gpu, &latest.texture).unwrap();
+        let quad = quad::Quad::new(&gpu).unwrap();
+        let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+        let tex = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, bind, D3D11_USAGE_DEFAULT, 0).unwrap();
+        let srv = quad::shader_view(&gpu, &tex).unwrap();
+        let mut changes = changes::Changes::new(&gpu, w, h, 1.0 / 240.0).unwrap();
+        let look = |changes: &mut changes::Changes| {
+            let (i, picture, _) = changes.slot(&gpu)?;
+            changes.read(&gpu, &quad, i, &srv, (w, h), (0, 0), &mut || {
+                unsafe { gpu.context.CopyResource(&picture.texture, &tex) };
+                Some((w, h))
+            });
+            Some(())
+        };
+        // Its first look, not yet resolved (as if its answer hadn't come).
+        // What's asked of `slot` holds only as long ago as it says: a test
+        // thread held up past 50 ms (or 250 ms, when it's given up on) on a
+        // busy machine proves nothing either way.
+        let made = std::time::Instant::now();
+        assert!(look(&mut changes).is_some());
+        let next = changes.slot(&gpu);
+        if made.elapsed() < Duration::from_millis(40) {
+            assert!(next.is_some(), "a look just made doesn't hold the next back");
+        }
+        std::thread::sleep(Duration::from_millis(70));
+        let next = changes.slot(&gpu);
+        if made.elapsed() < Duration::from_millis(200) {
+            assert!(next.is_none(), "a look unanswered for 70 ms holds the next back");
+        }
+        changes.resolve(&gpu, &latest, &latest_rtv, &mut |_, _| {});
+        assert!(look(&mut changes).is_some(), "answered, the looks go on");
     }
 
     /// The sparse signature (every 2nd column, every 4th row) catches a 2 px
