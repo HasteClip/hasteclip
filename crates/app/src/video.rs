@@ -116,8 +116,11 @@ pub fn lower_priority() {
 
 /// Frames kept decoded after the one shown, while paused.
 const AHEAD_PAUSED: usize = 4;
-/// Frames kept decoded ahead of the clock, while playing.
-const AHEAD_PLAYING: usize = 12;
+/// Frames kept decoded ahead of the clock, while playing (as many as the
+/// decoder's textures leave room for: 16 of Windows' 24 at 1080p): 267 ms
+/// of a 60 fps clip, for a decoder held up a moment by the card's other
+/// work (a game, a recording, the filmstrip's pictures).
+const AHEAD_PLAYING: usize = 16;
 /// Play from `i` keeps the decoded queue when it starts at most this many
 /// numbers after `i` (a dropped frame's gap). Any further and it's from later
 /// on: a jump back while playing, which it can't show (with 30 here, jumps
@@ -246,6 +249,8 @@ impl Video {
             let mut dec = match opened {
                 Ok(mut d) => {
                     d.set_fps(fps);
+                    // Playback reads on in order: the file's read ahead of it.
+                    d.read_ahead();
                     shared.lock().unwrap().opened = Some(std::time::Instant::now());
                     d
                 }

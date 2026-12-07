@@ -23,8 +23,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::{Condvar, Mutex};
@@ -53,11 +51,7 @@ use objc2_video_toolbox::{
     kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
 };
 
-use crate::mp4read::Index;
-
-/// Bytes read from the file at a time (frames are stored one after another):
-/// one read per few dozen frames, not per frame.
-const BLOCK: usize = 4 << 20;
+use crate::mp4read::{Blocks, Index};
 
 pub fn av1_decode_available() -> bool {
     static AVAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -144,9 +138,8 @@ pub struct Decoder {
     /// Owned by the session's callback: freed after the session is.
     shared: *const Shared,
     index: Index,
-    file: File,
-    block: Vec<u8>,
-    block_at: u64,
+    /// The file, read a block at a time.
+    blocks: Blocks,
     /// Sample (decode order) of each keyframe, ascending.
     keys: Vec<usize>,
     /// Samples in presentation order (indices into `index.samples`).
@@ -226,9 +219,7 @@ impl Decoder {
             session,
             format,
             shared,
-            file: File::open(path)?,
-            block: Vec::new(),
-            block_at: 0,
+            blocks: Blocks::open(path)?,
             keys,
             by_pts,
             index,
@@ -266,6 +257,12 @@ impl Decoder {
         let mut k: Vec<u64> = self.keys.iter().map(|&i| self.index_of(self.pts_sec(i))).collect();
         k.sort_unstable();
         k
+    }
+
+    /// Read the file ahead of what's decoded from now on: playback reads on
+    /// in order (see `mp4read::Blocks`).
+    pub fn read_ahead(&mut self) {
+        self.blocks.read_ahead();
     }
 
     /// Number frames on this rate's grid instead of the file's own (to match
@@ -439,17 +436,8 @@ impl Decoder {
     /// only needed as a reference.
     fn feed(&mut self, i: usize, output: bool) -> Result<()> {
         let s = self.index.samples[i];
-        let (start, end) = (s.offset, s.offset + s.size as u64);
-        if start < self.block_at || end > self.block_at + self.block.len() as u64 {
-            let file_len = self.file.metadata()?.len();
-            let len = BLOCK.max(s.size as usize).min(file_len.saturating_sub(start) as usize).max(s.size as usize);
-            self.block.resize(len, 0);
-            self.file.seek(SeekFrom::Start(start))?;
-            self.file.read_exact(&mut self.block)?;
-            self.block_at = start;
-        }
-        let at = (start - self.block_at) as usize;
-        let raw = &self.block[at..at + s.size as usize];
+        self.blocks.fill(s.offset, s.size)?;
+        let raw = self.blocks.slice(s.offset, s.size);
         let combined = match (&self.index.codec, s.key) {
             (crate::mp4read::TrackCodec::Av1 { av1c }, true) if !crate::av1::has_sequence_header(raw) => {
                 let seq = crate::av1::av1c_config_obus(av1c);

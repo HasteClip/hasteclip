@@ -297,6 +297,8 @@ pub(crate) struct CloudState {
     /// app (a file manager), and since when (see `files_gone`).
     missing: HashMap<PathBuf, Instant>,
     missing_checked: Option<Instant>,
+    /// Which of them aren't there, being looked at on a thread of its own.
+    missing_looked: Option<Receiver<Vec<(PathBuf, String)>>>,
     /// Clips in Recently deleted waiting for "Delete for good?" (by id).
     pub(crate) confirm_purge: Option<Vec<String>>,
     /// The clips picked in Recently deleted (by id), and the last one picked
@@ -352,6 +354,7 @@ impl CloudState {
             back_up_waiting: Vec::new(),
             missing: HashMap::new(),
             missing_checked: None,
+            missing_looked: None,
             confirm_purge: None,
             deleted_picked: HashSet::new(),
             deleted_anchor: None,
@@ -620,18 +623,44 @@ impl App {
     /// those clips again); ones the cloud doesn't have now are forgotten.
     /// Not while the library's folder isn't there (a drive taken out), nor
     /// when most of them are gone at once (a network folder away).
+    ///
+    /// Whether each file's there is asked on a thread of its own: a file
+    /// at a time for every clip in the cloud (383 of them here, on a hard
+    /// drive), on the UI thread it held up a frame every five seconds,
+    /// playing a clip too, and more while the drive was busy.
     fn files_gone(&mut self) {
-        if !cloud::due(self.cloud.missing_checked, Duration::from_secs(5)) {
+        let looked = match self.cloud.missing_looked.as_ref().map(Receiver::try_recv) {
+            Some(Ok(gone)) => Some(gone),
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+            _ => None,
+        };
+        self.cloud.missing_looked = None;
+        let Some(gone) = looked else {
+            if !cloud::due(self.cloud.missing_checked, Duration::from_secs(5)) {
+                return;
+            }
+            self.cloud.missing_checked = Some(Instant::now());
+            if self.cloud.remote.is_none() {
+                self.cloud.missing.clear();
+                return;
+            }
+            let entries: Vec<(PathBuf, String)> = self.cloud.index.all().map(|(p, e)| (p, e.id.clone())).collect();
+            let library = self.settings.output_dir.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let looking = std::thread::Builder::new().name("missing clips".into()).spawn(move || {
+                // The library's folder not there (a drive taken out): none
+                // count as gone.
+                let gone = if library.is_dir() { entries.into_iter().filter(|(p, _)| !p.exists()).collect() } else { Vec::new() };
+                let _ = tx.send(gone);
+            });
+            if looking.is_ok() {
+                self.cloud.missing_looked = Some(rx);
+            }
             return;
-        }
-        self.cloud.missing_checked = Some(Instant::now());
-        if self.cloud.remote.is_none() || !self.settings.output_dir.is_dir() {
-            self.cloud.missing.clear();
-            return;
-        }
-        let entries: Vec<(PathBuf, String)> = self.cloud.index.all().map(|(p, e)| (p, e.id.clone())).collect();
+        };
         let coming = |p: &Path| self.cloud.down.as_ref().is_some_and(|j| matches!(&j.doing, Doing::Download { to, .. } if to == p));
-        let gone: Vec<(PathBuf, String)> = entries.into_iter().filter(|(p, _)| !p.exists() && !coming(p) && !self.renders.iter().any(|r| &r.dest == p || &r.source == p)).collect();
+        // Still not there, and not on their way (a download, a save).
+        let gone: Vec<(PathBuf, String)> = gone.into_iter().filter(|(p, _)| !coming(p) && !self.renders.iter().any(|r| &r.dest == p || &r.source == p) && self.cloud.index.get(p).is_some()).collect();
         if gone.len() > 3 && gone.len() * 2 > self.cloud.index.all().count() {
             self.cloud.missing.clear();
             return;
@@ -947,15 +976,18 @@ impl App {
             if up.as_ref().is_some_and(|e| e.behind || e.kept_out) {
                 continue;
             }
+            // Each file as the library last found it (its scan sees a
+            // change): a look at all of them, 400 clips, took 15 ms of the
+            // window's time every 5 s, a late frame each time, and the
+            // clip being played waited for whatever was reading it (see
+            // `in_cloud`).
+            let now = Version::of_clip(c);
             // Put back from the Bin where it was, as it was: its clip again,
             // not a new one.
-            if up.is_none()
-                && let Some(v) = Version::of(&c.path)
-                && self.cloud.index.put_back(&c.path, v).is_some()
-            {
+            if up.is_none() && self.cloud.index.put_back(&c.path, now).is_some() {
                 continue;
             }
-            if up.is_none_or(|e| e.version.is_some() && e.version != Version::of(&c.path)) {
+            if up.is_none_or(|e| e.version.is_some() && e.version != Some(now)) {
                 self.cloud.queue.push_back(c.path.clone());
             }
         }
@@ -1413,14 +1445,25 @@ impl App {
     /// Whether a clip is in the cloud as it is here: up, not changed since,
     /// and there now (as the server last said). Only then can its room here
     /// be freed.
+    ///
+    /// Looks at the file again (its size and date): for what's done once.
+    /// What's drawn every frame asks [`Self::backed_up`]: on Windows a look
+    /// at a clip's file waits while another thread is reading it, and the
+    /// player's decoders read it from a hard drive 50-230 ms at a time
+    /// (measured, 2026-12-07); asked every frame of the player page, that
+    /// froze the picture as long, again and again.
     pub(crate) fn in_cloud(&self, path: &Path) -> bool {
         let Some(e) = self.cloud.index.get(path) else { return false };
         e.version.is_some() && e.version == Version::of(path) && self.cloud.remote.as_ref().is_some_and(|r| r.iter().any(|c| c.id == e.id && c.live()))
     }
 
-    /// Whether clips can be backed up from here now: there's a plan.
+    /// Whether clips can be backed up from here now: there's a plan. Never
+    /// from a development test instance (`HASTECLIP_OPEN_VIEWER` and the
+    /// like, which saves no settings) to the real cloud: one on a scratch
+    /// library started backing up the copies it played, as new clips of
+    /// the account's. To a development server (`HASTECLIP_API`) it may.
     pub(crate) fn can_back_up(&self) -> bool {
-        self.cloud.storage.as_ref().is_some_and(|s| s.writable)
+        (self.persist_settings || cloud::other_server()) && self.cloud.storage.as_ref().is_some_and(|s| s.writable)
     }
 
     /// Whether a clip is going up, or waiting to.
@@ -1431,14 +1474,14 @@ impl App {
     /// Whether "Back up" is offered for a clip: there's a plan, it's here,
     /// and it isn't up as it is, or on its way.
     pub(crate) fn can_back_up_clip(&self, clip: &Clip) -> bool {
-        self.can_back_up() && !clip.cloud_only() && !clip.is_image() && !self.in_cloud(&clip.path) && !self.backing_up_soon(&clip.path)
+        self.can_back_up() && !clip.cloud_only() && !clip.is_image() && !self.backed_up(clip) && !self.backing_up_soon(&clip.path)
     }
 
     /// Whether "Keep only in the cloud" is offered for a clip: it's here, in
     /// the cloud as it is, with a plan (once a plan ends, the cloud's copies
     /// go: nothing's taken off here then).
     pub(crate) fn can_keep_only_in_cloud(&self, clip: &Clip) -> bool {
-        !clip.cloud_only() && self.can_back_up() && self.in_cloud(&clip.path)
+        !clip.cloud_only() && self.can_back_up() && self.backed_up(clip)
     }
 
     /// Back these clips up now (whatever the setting). One deleted from the
@@ -1481,7 +1524,7 @@ impl App {
     pub(crate) fn can_delete_from_cloud(&self, clip: &Clip) -> bool {
         match &clip.cloud {
             Some(id) => self.cloud.remote_of(id).is_some_and(|r| r.live() && !r.held_on.is_empty()),
-            None => !clip.is_image() && self.in_cloud(&clip.path),
+            None => !clip.is_image() && self.backed_up(clip),
         }
     }
 

@@ -195,6 +195,141 @@ fn parse_video(mdia: &[u8]) -> Result<Index> {
     Ok(Index { width, height, timescale, samples, codec, matrix })
 }
 
+/// Bytes read from the file at a time ([`Blocks`]): a few dozen frames.
+const BLOCK: usize = 4 << 20;
+
+/// A video's frames read from its file a block at a time ([`BLOCK`]): one
+/// read per few dozen frames, not per frame. The decoders' reader, on every
+/// platform.
+///
+/// Played ([`Self::read_ahead`]), the block after the one being decoded is
+/// read on a thread of its own meanwhile, so decoding waits on the disk only
+/// when reading a block takes longer than playing one: 1.3 s of a 26 Mb/s
+/// clip. (Read when it was needed, a read held up the frames after it: on a
+/// hard drive busy reading the clip's sound and the filmstrip's pictures
+/// from elsewhere in the file, 40 to 130 ms a block, measured.) Reading a
+/// frame from elsewhere (a jump) reads there at once, as ever.
+pub(crate) struct Blocks {
+    path: std::path::PathBuf,
+    file: File,
+    len: u64,
+    /// The bytes read last, from `at` in the file.
+    block: Vec<u8>,
+    at: u64,
+    /// Reading ahead, once played.
+    ahead: bool,
+    /// The block after `block`, being read: where it starts, and the read.
+    next: Option<(u64, std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>)>,
+    /// The file as the reads ahead have it open (their own handle: on
+    /// Windows, reads through one handle wait for each other).
+    other: Option<std::sync::Arc<File>>,
+}
+
+impl Blocks {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self { path: path.to_path_buf(), file, len, block: Vec::new(), at: 0, ahead: false, next: None, other: None })
+    }
+
+    /// From now on, read the next block ahead while one's decoded (playback,
+    /// which reads on in order).
+    pub(crate) fn read_ahead(&mut self) {
+        self.ahead = true;
+    }
+
+    /// Have bytes `offset..offset + size` in memory, for [`Self::slice`].
+    pub(crate) fn fill(&mut self, offset: u64, size: u32) -> Result<()> {
+        let end = offset + size as u64;
+        let held = self.at + self.block.len() as u64;
+        if offset >= self.at && end <= held {
+            return Ok(());
+        }
+        // Reading on: from this block, or a little past it.
+        let on = !self.block.is_empty() && offset >= self.at && offset <= held + BLOCK as u64 / 2;
+        let next = self.next.take();
+        let got = match next {
+            Some((from, rx)) if on && from <= offset.max(held) => match rx.recv() {
+                Ok(Ok(bytes)) if end <= from + bytes.len() as u64 => {
+                    if offset >= from {
+                        // All in the block read ahead.
+                        self.block = bytes;
+                        self.at = from;
+                    } else {
+                        // The end of this one, then the block read ahead.
+                        let mut joined = self.block.split_off((offset - self.at) as usize);
+                        joined.extend_from_slice(&bytes);
+                        self.block = joined;
+                        self.at = offset;
+                    }
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !got {
+            let len = (BLOCK as u64).max(size as u64).min(self.len.saturating_sub(offset)).max(size as u64) as usize;
+            self.block.resize(len, 0);
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read_exact(&mut self.block)?;
+            self.at = offset;
+        }
+        if self.ahead {
+            self.read_next();
+        }
+        Ok(())
+    }
+
+    /// Bytes `offset..offset + size`, after [`Self::fill`] for them.
+    pub(crate) fn slice(&self, offset: u64, size: u32) -> &[u8] {
+        let at = (offset - self.at) as usize;
+        &self.block[at..at + size as usize]
+    }
+
+    /// Start reading the block after this one, on a thread of its own.
+    fn read_next(&mut self) {
+        let from = self.at + self.block.len() as u64;
+        let len = (BLOCK as u64).min(self.len.saturating_sub(from)) as usize;
+        if len == 0 {
+            return;
+        }
+        if self.other.is_none() {
+            self.other = File::open(&self.path).ok().map(std::sync::Arc::new);
+        }
+        let Some(file) = self.other.clone() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("read ahead".into()).spawn(move || {
+            let mut bytes = vec![0u8; len];
+            let _ = tx.send(read_at(&file, &mut bytes, from).map(|()| bytes));
+        });
+        if spawned.is_ok() {
+            self.next = Some((from, rx));
+        }
+    }
+}
+
+/// Fill `buf` from `offset` in `file`, wherever the file's cursor is.
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            match file.seek_read(&mut buf[done..], offset + done as u64)? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => done += n,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A top-level box's body, read into memory.
 fn find_top(f: &mut File, len: u64, kind: &[u8; 4]) -> Result<Option<Vec<u8>>> {
     let mut at = 0u64;
@@ -265,6 +400,45 @@ fn be64(b: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read as a decoder reads frames (pieces of a few bytes to a few
+    /// hundred KB, on in order with small gaps where the sound is, some
+    /// across blocks, and jumps back and forth), with the file read ahead
+    /// or not: every piece is the file's own bytes.
+    #[test]
+    fn blocks_give_what_the_file_holds() {
+        let len = (11 << 20) + 12_345;
+        let mut x = 7u32;
+        let data: Vec<u8> = (0..len)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 24) as u8
+            })
+            .collect();
+        let path = std::env::temp_dir().join(format!("hc-blocks-{}", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        for ahead in [false, true] {
+            let mut b = Blocks::open(&path).unwrap();
+            if ahead {
+                b.read_ahead();
+            }
+            let mut check = |at: usize, size: usize| {
+                b.fill(at as u64, size as u32).unwrap();
+                assert!(b.slice(at as u64, size as u32) == &data[at..at + size], "{size} bytes at {at}, ahead {ahead}");
+            };
+            let (mut at, mut k) = (0usize, 0usize);
+            while at < len {
+                k += 1;
+                let size = ((k * 7919) % 200_000 + 1).min(len - at);
+                check(at, size);
+                at += size + if k % 3 == 0 { 500 } else { 0 };
+            }
+            for at in [5 << 20, 100, 9 << 20, (4 << 20) - 10, len - 1000] {
+                check(at, 1000);
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     /// The clip the Linux decoder checks a card's AV1 with
     /// (`linux/check_av1.mp4`, made by ffmpeg with SVT-AV1) reads as that

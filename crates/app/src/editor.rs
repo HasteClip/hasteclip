@@ -78,7 +78,7 @@ fn load(source: &Path, kept: &mut Kept) -> Result<Loaded, String> {
         eprintln!("{:>8.3} editor: clip read, decoding {} tracks", crate::player::uptime(), tracks.len());
     }
     let pcm = kept.sound(source, &tracks, || {
-        media::pcm::decode_streaming(source, &tracks, info.duration, |_, result| {
+        media::pcm::decode_streaming(source, &tracks, info.duration, |result| {
             if let Err(e) = result {
                 eprintln!("decoding the sound: {e:#}");
             }

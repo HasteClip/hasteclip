@@ -454,6 +454,16 @@ fn push_live_audio(live_audio: &capture::mixer::LiveAudio, settings: &settings::
     }
 }
 
+/// Launched through a dev hook (`HASTECLIP_OPEN_*`, `_DEMO_*`, `_LIBRARY`,
+/// `_SETTINGS`): a test instance beside the real one, which leaves the
+/// user's things alone (settings, backups, the library's cloud index).
+pub(crate) fn test_instance() -> bool {
+    std::env::vars_os().any(|(k, _)| {
+        let k = k.to_string_lossy();
+        ["HASTECLIP_OPEN_", "HASTECLIP_DEMO_", "HASTECLIP_LIBRARY", "HASTECLIP_SETTINGS"].iter().any(|p| k.starts_with(p))
+    })
+}
+
 /// Quit from outside the UI's loop (a signal; the tray while the window's
 /// hidden, when the loop doesn't run): stop capturing, finish the file, and
 /// exit.
@@ -570,9 +580,8 @@ struct App {
     settings: RecordSettings,
     /// Last-saved settings JSON, to persist only when something changed.
     saved_settings: String,
-    /// False when launched through a dev hook (`HASTECLIP_OPEN_*`, `_DEMO_*`,
-    /// `_LIBRARY`): a test instance next to the real one must never write its
-    /// settings over the real ones.
+    /// False in a test instance ([`test_instance`]): one next to the real
+    /// app must never write its settings over the real ones.
     persist_settings: bool,
     service: CaptureService,
     /// Global shortcuts, kept in step with `settings.shortcuts`. `Err` when the OS
@@ -904,10 +913,7 @@ impl App {
             saving: 0,
             settings,
             saved_settings,
-            persist_settings: !std::env::vars_os().any(|(k, _)| {
-                let k = k.to_string_lossy();
-                ["HASTECLIP_OPEN_", "HASTECLIP_DEMO_", "HASTECLIP_LIBRARY", "HASTECLIP_SETTINGS"].iter().any(|p| k.starts_with(p))
-            }),
+            persist_settings: !test_instance(),
             service,
             voice: voice::Voice::new(quick_save.clone(), live_audio.clone(), ctx.clone()),
             voice_review: Default::default(),
@@ -1569,6 +1575,21 @@ impl eframe::App for App {
         shell::keep_window_buttons(frame);
         let ctx = ui.ctx().clone();
         let mut laps = Laps::start();
+        // Debug log: playing a clip, a long wait between one UI update
+        // starting and the next (the update itself is timed by `laps`; this
+        // counts what runs around it too, as `logic`).
+        if player::debug() {
+            static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+            let mut last = LAST.lock().unwrap();
+            let playing = self.page == Page::View && self.viewer.as_ref().and_then(viewer::Viewer::at).is_some_and(|r| r.playing);
+            if let Some(t) = *last
+                && t.elapsed() >= Duration::from_millis(50)
+                && playing
+            {
+                eprintln!("{:>8.3} SLOW: {:.0} ms from one UI update to the next", player::uptime(), t.elapsed().as_secs_f64() * 1000.0);
+            }
+            *last = Some(Instant::now());
+        }
 
         // Out of the tray, however it was shown (a dock; a desktop that
         // minimized it instead, or wouldn't): drawn after the frame that sent
@@ -1888,6 +1909,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         eprintln!("quitting");
+        self.cloud.index.save_used();
         // A downloaded update goes in once we're gone: the next launch is the new version.
         self.updater.install_on_exit(false);
     }
@@ -2090,7 +2112,9 @@ impl App {
         self.pump_transfer();
         self.pump_links();
         self.pump_account(ctx);
+        let t0 = Instant::now();
         self.pump_cloud(ctx);
+        player::slow("cloud work", t0);
         // Every frame, not just while the Sources page draws: leaving the page must
         // stop the meters' capture, or macOS keeps showing its recording indicator.
         self.ensure_level_monitor();
@@ -2680,6 +2704,8 @@ impl App {
                 self.reveal_clip = Some(v.clip().to_path_buf());
                 self.viewer = None; // drops the player: stops audio and decoders
                 self.page = Page::Clips;
+                // When the clips watched were opened: now, not as each opened.
+                self.cloud.index.save_used();
             }
             viewer::ViewerOutcome::Edit if self.clips.iter().any(|c| c.path == v.clip() && c.cloud_only()) => {
                 let clip = v.clip().to_path_buf();
@@ -2696,8 +2722,12 @@ impl App {
                 }
             }
             viewer::ViewerOutcome::Open(clip) => {
+                let t0 = Instant::now();
                 let next = self.viewer_for(&clip, None, Handoff::default());
+                player::slow("opening the next clip", t0);
+                let t0 = Instant::now();
                 self.viewer = Some(next);
+                player::slow("closing the last clip", t0);
             }
             viewer::ViewerOutcome::Restore => {
                 if let Some(id) = v.cloud_id().map(str::to_owned) {

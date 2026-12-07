@@ -577,8 +577,13 @@ impl App {
     /// only in the cloud and on another of the account's computers too.
     /// Deleting it deletes it everywhere.
     pub(crate) fn in_places(&self, path: &Path) -> bool {
-        match self.clips.iter().find(|c| c.path == path).and_then(|c| c.cloud.clone()) {
-            Some(id) => self.cloud.remote_of(&id).is_some_and(|r| r.live() && !r.held_on.is_empty()),
+        match self.clips.iter().find(|c| c.path == path) {
+            Some(c) => match &c.cloud {
+                Some(id) => self.cloud.remote_of(id).is_some_and(|r| r.live() && !r.held_on.is_empty()),
+                // As the library last found its file: the delete button's
+                // words ask this every frame (see `in_cloud`).
+                None => self.backed_up(c),
+            },
             None => self.in_cloud(path),
         }
     }

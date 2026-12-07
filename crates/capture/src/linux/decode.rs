@@ -26,7 +26,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -35,7 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result, bail, ensure};
 
 use super::dmabuf::{Importer, Imports, Plane};
-use crate::mp4read::Index;
+use crate::mp4read::{Blocks, Index};
 
 unsafe extern "C" {
     fn hcav_load(dir: *const c_char, err: *mut c_char, errlen: c_int) -> c_int;
@@ -72,10 +71,6 @@ const SENT: c_int = 2;
 const ON_CPU: c_int = 0;
 const ON_CUDA: c_int = 1;
 const ON_VAAPI: c_int = 2;
-
-/// Bytes read from the file at a time (frames are stored one after another):
-/// one read per few dozen frames, not per frame.
-const BLOCK: usize = 4 << 20;
 
 /// Decoding threads for playback: more decode faster, but each adds a frame
 /// between a frame going in and coming out (a jump waits for those).
@@ -742,9 +737,8 @@ fn error_text(code: c_int) -> String {
 pub struct Decoder {
     dec: *mut c_void,
     index: Index,
-    file: File,
-    block: Vec<u8>,
-    block_at: u64,
+    /// The file, read a block at a time.
+    blocks: Blocks,
     /// Sample (decode order) of each keyframe, ascending.
     keys: Vec<usize>,
     /// Samples in presentation order (indices into `index.samples`).
@@ -900,9 +894,7 @@ impl Decoder {
         };
         Ok(Self {
             dec,
-            file: File::open(path)?,
-            block: Vec::new(),
-            block_at: 0,
+            blocks: Blocks::open(path)?,
             keys,
             by_pts,
             index,
@@ -971,6 +963,12 @@ impl Decoder {
         // Two on one slot (an uneven frame rate) count once.
         k.dedup();
         k
+    }
+
+    /// Read the file ahead of what's decoded from now on: playback reads on
+    /// in order (see `mp4read::Blocks`).
+    pub fn read_ahead(&mut self) {
+        self.blocks.read_ahead();
     }
 
     /// Number frames on this rate's grid instead of the file's own (to match
@@ -1243,17 +1241,8 @@ impl Decoder {
     /// Hand the decoder sample `i` (decode order).
     fn feed(&mut self, i: usize) -> Result<()> {
         let s = self.index.samples[i];
-        let (start, end) = (s.offset, s.offset + s.size as u64);
-        if start < self.block_at || end > self.block_at + self.block.len() as u64 {
-            let file_len = self.file.metadata()?.len();
-            let len = BLOCK.max(s.size as usize).min(file_len.saturating_sub(start) as usize).max(s.size as usize);
-            self.block.resize(len, 0);
-            self.file.seek(SeekFrom::Start(start))?;
-            self.file.read_exact(&mut self.block).context("reading the video")?;
-            self.block_at = start;
-        }
-        let at = (start - self.block_at) as usize;
-        let raw = &self.block[at..at + s.size as usize];
+        self.blocks.fill(s.offset, s.size).context("reading the video")?;
+        let raw = self.blocks.slice(s.offset, s.size);
         let combined = match (&self.index.codec, s.key) {
             (crate::mp4read::TrackCodec::Av1 { av1c }, true) if !crate::av1::has_sequence_header(raw) => {
                 let seq = crate::av1::av1c_config_obus(av1c);
@@ -1263,12 +1252,12 @@ impl Decoder {
         };
         let (data, len) = match &combined {
             Some(buf) => (buf.as_ptr(), buf.len() as c_int),
-            None => (self.block[at..at + s.size as usize].as_ptr(), s.size as c_int),
+            None => (raw.as_ptr(), s.size as c_int),
         };
         loop {
             let mut code = 0;
             // SAFETY: `data` points at the sample's bytes (`combined` or
-            // `block`), which nothing changes until this returns.
+            // the block read), which nothing changes until this returns.
             match unsafe { hcav_send(self.dec, data, len, s.pts, s.key as c_int, &mut code) } {
                 SENT => return Ok(()),
                 // Full: take frames out, then again.

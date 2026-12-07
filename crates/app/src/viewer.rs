@@ -134,7 +134,7 @@ fn load(source: &Path, kept: &mut Kept) -> Result<Loaded, String> {
         eprintln!("{:>8.3} viewer: clip read", crate::player::uptime());
     }
     let pcm = kept.sound(source, &tracks, || {
-        media::pcm::decode_streaming(source, &tracks, info.duration, |_, result| {
+        media::pcm::decode_streaming(source, &tracks, info.duration, |result| {
             if let Err(e) = result {
                 eprintln!("decoding the sound: {e:#}");
             }
@@ -230,6 +230,8 @@ struct Ready {
     clip: PathBuf,
     /// What plays (see [`Loaded::source`]).
     source: PathBuf,
+    /// When it was ready to play.
+    opened: Instant,
 }
 
 impl Viewer {
@@ -419,6 +421,7 @@ impl Viewer {
         if let State::Loading(rx) = &self.state {
             if let Ok((result, kept)) = rx.try_recv() {
                 self.handoff.kept = kept;
+                let t0 = Instant::now();
                 self.state = match result {
                     Ok(l) => State::Ready(Box::new(Ready::new(ui.ctx(), &self.clip, l, self.resume, &mut self.handoff))),
                     Err(e) => {
@@ -426,6 +429,7 @@ impl Viewer {
                         State::Failed(e)
                     }
                 };
+                crate::player::slow("opening the player", t0);
             }
         }
         if let State::LoadingPicture(rx) = &self.state
@@ -516,6 +520,15 @@ impl Viewer {
             let step = if prev { nav.previous.as_ref() } else if next { nav.next.as_ref() } else { None };
             if let Some(p) = step {
                 out = ViewerOutcome::Open(p.clone());
+            }
+            // Dev aid: `HASTECLIP_DEV_STEP=<seconds>` steps on to the next
+            // clip that long after each one is ready, to time switching.
+            // A clip outside the library steps through its own folder.
+            if let (Some(secs), State::Ready(r)) = (dev_step(), &self.state)
+                && r.opened.elapsed().as_secs_f64() >= secs
+                && let Some(p) = nav.next.clone().or_else(|| next_in_folder(&self.clip))
+            {
+                out = ViewerOutcome::Open(p);
             }
             if f {
                 set_fullscreen(&ctx, !is_fullscreen(&ctx));
@@ -736,6 +749,7 @@ impl Ready {
             span: l.span,
             clip: clip.to_path_buf(),
             source,
+            opened: Instant::now(),
         };
         r.player.set_listening(crate::transport::listening_gain(ctx));
         r.player.set_speed(r.speed);
@@ -853,9 +867,13 @@ impl Ready {
         let scrubbing = self.dragging.is_some() || self.scrolled.is_some();
 
         self.player.set_stepping(self.stepping_back);
+        let t0 = Instant::now();
         let size = self.player.update(&ctx, scrubbing);
+        crate::player::slow("player update", t0);
         if size.is_some() {
+            let t0 = Instant::now();
             self.curtain = None;
+            crate::player::slow("dropping the curtain", t0);
         }
         let curtain = self.curtain.as_ref().filter(|_| size.is_none());
         let size = curtain.and_then(Player::size).or(size);
@@ -923,7 +941,9 @@ impl Ready {
                 ctx.set_cursor_icon(egui::CursorIcon::None);
             }
         } else {
+            let t0 = Instant::now();
             self.controls(ui, preview, timeline);
+            crate::player::slow("transport and timeline", t0);
         }
 
         let preview_resp = preview_resp.on_hover_cursor(if full { egui::CursorIcon::Default } else { egui::CursorIcon::PointingHand });
@@ -1115,7 +1135,9 @@ impl Ready {
         }
 
         painter.rect_filled(video, 5, p.raise2);
+        let t0 = Instant::now();
         self.strip.paint(ui, video, 0.0, dur, dur);
+        crate::player::slow("filmstrip", t0);
         painter.rect_filled(audio, 5, p.raise);
         if self.wave.is_silent_file() {
             painter.text(audio.center(), Align2::CENTER_CENTER, "No sound", crate::theme::font(12.0, crate::theme::W::Regular), p.text3);
@@ -1123,7 +1145,9 @@ impl Ready {
             // The sound as the app hears it: the loudest peaks as a lighter
             // outline, how loud it sounds as the solid shape inside.
             let wave_hi = p.wave_hi;
+            let t0 = Instant::now();
             self.wave.paint(&ui.painter_at(audio.shrink2(Vec2::new(0.0, 2.0))), audio.shrink2(Vec2::new(0.0, 2.0)), (0.0, dur), u64::from(p.dark), |_| 1.0, |_, _| wave_hi);
+            crate::player::slow("waveform", t0);
         }
         // What's left to play, dimmed: where you are reads at a glance.
         let xp = x_of(self.info.snap(self.player.time()));
@@ -1311,6 +1335,22 @@ fn set_fullscreen(ctx: &egui::Context, on: bool) {
     if is_fullscreen(ctx) != on {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
+}
+
+/// Dev aid: `HASTECLIP_DEV_STEP=<seconds>`, how long each clip plays
+/// before the next is opened (see [`Viewer::ui`]).
+fn dev_step() -> Option<f64> {
+    static STEP: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| std::env::var("HASTECLIP_DEV_STEP").ok().and_then(|s| s.parse().ok()))
+}
+
+/// The `.mp4` after `clip` in its folder, by name (dev aid: stepping
+/// through clips outside the library).
+fn next_in_folder(clip: &Path) -> Option<PathBuf> {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(clip.parent()?).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))).collect();
+    all.sort();
+    let at = all.iter().position(|p| p == clip)?;
+    all.get(at + 1).cloned()
 }
 
 /// Dev aid: `HASTECLIP_DEV_WHEEL=3.0:-40,3.3:-40` scrolls by those points at

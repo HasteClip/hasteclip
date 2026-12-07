@@ -57,19 +57,25 @@ struct Bucket {
     max: f32,
     /// Mean square, for RMS.
     ms: f32,
+    /// Finest buckets in it with sound in (none: not decoded yet).
+    n: u32,
 }
 
 impl Bucket {
-    const EMPTY: Bucket = Bucket { min: f32::MAX, max: f32::MIN, ms: 0.0 };
+    const EMPTY: Bucket = Bucket { min: f32::MAX, max: f32::MIN, ms: 0.0, n: 0 };
 
+    /// What `buckets` hold between them (only those with sound in).
     fn merge(buckets: &[Bucket]) -> Bucket {
         let mut b = Bucket::EMPTY;
-        for x in buckets {
+        for x in buckets.iter().filter(|x| x.n > 0) {
             b.min = b.min.min(x.min);
             b.max = b.max.max(x.max);
-            b.ms += x.ms;
+            b.ms += x.ms * x.n as f32;
+            b.n += x.n;
         }
-        b.ms /= buckets.len().max(1) as f32;
+        if b.n > 0 {
+            b.ms /= b.n as f32;
+        }
         b
     }
 }
@@ -77,10 +83,19 @@ impl Bucket {
 pub struct Waveform {
     /// Sample frames per second.
     rate: f64,
-    /// `levels[0]` is the finest.
+    /// `levels[0]` is the finest. A bucket of each level for every stretch
+    /// it covers so far, empty where the sound isn't decoded yet: it's
+    /// decoded from where it's played first, not from the start (see
+    /// `media::pcm`).
     levels: Vec<Vec<Bucket>>,
-    /// Samples not yet a whole finest bucket (while it's still being fed).
+    /// Fed in order ([`Self::extend`]): samples not yet a whole finest
+    /// bucket, and the frame the next one starts at.
     pending: Vec<f32>,
+    next: usize,
+    /// Finest buckets with sound in.
+    filled: usize,
+    /// Goes up whenever more of the sound is in.
+    version: usize,
 }
 
 impl Waveform {
@@ -94,59 +109,84 @@ impl Waveform {
         w
     }
 
-    /// Nothing yet: fed with [`Self::extend`] as the sound is decoded.
+    /// Nothing yet: fed with [`Self::put`] (or [`Self::extend`]) as the
+    /// sound is decoded.
     pub fn empty(rate: u32) -> Self {
-        Self { rate: rate as f64, levels: vec![Vec::new()], pending: Vec::new() }
+        Self { rate: rate as f64, levels: vec![Vec::new()], pending: Vec::new(), next: 0, filled: 0, version: 0 }
     }
 
-    /// The next samples (interleaved stereo, after what came before). Only the
-    /// newest bucket of each level is redone, so feeding it as it decodes
-    /// costs the same as building it at once.
+    /// The next samples (interleaved stereo, after what came before).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn extend(&mut self, stereo: &[f32]) {
         self.pending.extend_from_slice(stereo);
         let whole = self.pending.len() / (BASE * 2) * (BASE * 2);
         if whole == 0 {
             return;
         }
-        let new = media::sample_peaks(&self.pending[..whole], BASE * 2).into_iter().map(|[min, max, ms]| Bucket { min, max, ms });
-        self.levels[0].extend(new);
-        self.pending.drain(..whole);
-        self.rebuild_tail();
+        let samples: Vec<f32> = self.pending.drain(..whole).collect();
+        self.put(self.next, &samples);
+        self.next += whole / 2;
     }
 
-    /// The end of the sound: its last, partial bucket too.
+    /// The end of what's fed in order: its last, partial bucket too.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn finish(&mut self) {
         if !self.pending.is_empty() {
             let rest = std::mem::take(&mut self.pending);
-            let new = media::sample_peaks(&rest, BASE * 2).into_iter().map(|[min, max, ms]| Bucket { min, max, ms });
-            self.levels[0].extend(new);
-            self.rebuild_tail();
+            self.put(self.next, &rest);
+            self.next += rest.len() / 2;
         }
     }
 
-    /// Bring the coarser levels up to date with the finest: each level's last
-    /// bucket (it may have been partial) and anything after it is redone.
-    fn rebuild_tail(&mut self) {
+    /// Samples (interleaved stereo) from frame `at` (a finest bucket's
+    /// start: a multiple of [`BASE`]), wherever that is. Only the buckets
+    /// over them are redone, at each level: putting the sound in a piece
+    /// at a time costs the same as building it at once.
+    pub fn put(&mut self, at: usize, stereo: &[f32]) {
+        let new: Vec<Bucket> = media::sample_peaks(stereo, BASE * 2).into_iter().map(|[min, max, ms]| Bucket { min, max, ms, n: 1 }).collect();
+        if new.is_empty() {
+            return;
+        }
+        let a = at / BASE;
+        let b = a + new.len();
+        let finest = &mut self.levels[0];
+        if finest.len() < b {
+            finest.resize(b, Bucket::EMPTY);
+        }
+        for (slot, bucket) in finest[a..b].iter_mut().zip(new) {
+            self.filled += usize::from(slot.n == 0);
+            *slot = bucket;
+        }
+        self.version += 1;
+        self.redo_above(a, b);
+    }
+
+    /// Redo the coarser levels' buckets over finest buckets `a..b`.
+    fn redo_above(&mut self, mut a: usize, mut b: usize) {
         let mut l = 0;
         while self.levels[l].len() > 1 {
             if self.levels.len() == l + 1 {
                 self.levels.push(Vec::new());
             }
-            let keep = self.levels[l + 1].len().saturating_sub(1);
-            let new: Vec<Bucket> = self.levels[l][keep * FACTOR..].chunks(FACTOR).map(Bucket::merge).collect();
-            self.levels[l + 1].truncate(keep);
-            self.levels[l + 1].extend(new);
+            let (below, above) = self.levels.split_at_mut(l + 1);
+            let (below, above) = (&below[l], &mut above[0]);
+            let len = below.len().div_ceil(FACTOR);
+            above.resize(len, Bucket::EMPTY);
+            (a, b) = (a / FACTOR, b.div_ceil(FACTOR).min(len));
+            for (p, slot) in above.iter_mut().enumerate().take(b).skip(a) {
+                *slot = Bucket::merge(&below[p * FACTOR..((p + 1) * FACTOR).min(below.len())]);
+            }
             l += 1;
         }
         self.levels.truncate(l + 1);
     }
 
     pub fn is_empty(&self) -> bool {
-        self.levels[0].is_empty()
+        self.filled == 0
     }
 
     /// Summary of `t0..t1` seconds, from the coarsest level that still has a
-    /// few buckets in the range.
+    /// few buckets in the range: none where nothing's decoded.
     fn range(&self, t0: f64, t1: f64) -> Option<Bucket> {
         let (s0, s1) = (t0.max(0.0) * self.rate, t1.max(0.0) * self.rate);
         let mut size = BASE as f64;
@@ -158,7 +198,7 @@ impl Waveform {
         let l = &self.levels[level];
         let a = (s0 / size).floor() as usize;
         let b = ((s1 / size).ceil() as usize).max(a + 1).min(l.len());
-        (a < b).then(|| Bucket::merge(&l[a..b]))
+        (a < b).then(|| Bucket::merge(&l[a..b])).filter(|m| m.n > 0)
     }
 
     /// Draw `(from, span)` seconds into `lane`, mirrored around its middle, with
@@ -216,7 +256,7 @@ impl Waveform {
 
     /// Changes whenever more of the sound is in.
     fn version(&self) -> usize {
-        self.levels[0].len()
+        self.version
     }
 }
 
@@ -252,7 +292,8 @@ fn push_column(mesh: &mut Mesh, x: f32, top: f32, bottom: f32, color: Color32, f
 
 /// A waveform drawn as its sound is decoded: filled in by a thread that
 /// follows the decoder, so the graph grows with the sound instead of
-/// appearing all at once after it.
+/// appearing all at once after it (from where it's played, as the sound is
+/// decoded).
 pub struct Live {
     wave: std::sync::Mutex<Waveform>,
     done: std::sync::atomic::AtomicBool,
@@ -306,43 +347,64 @@ pub fn follow(pcm: std::sync::Arc<media::pcm::Pcm>, track: usize, ctx: &egui::Co
 }
 
 /// [`follow`], taking at most `piece` samples (even: whole frames) at a time.
+/// It follows for as long as the waveform's drawn: let go of (the clip
+/// closed), it lets go of the sound too, whose decoding then stops.
 fn follow_in(pcm: std::sync::Arc<media::pcm::Pcm>, track: usize, ctx: &egui::Context, piece: usize) -> std::sync::Arc<Live> {
+    use media::pcm::BLOCK;
     use std::sync::atomic::Ordering;
     let live = std::sync::Arc::new(Live { wave: std::sync::Mutex::new(Waveform::empty(media::PREVIEW_RATE)), done: Default::default(), drawn: Default::default() });
-    let (out, ctx) = (live.clone(), ctx.clone());
-    let piece = (piece.max(2) / 2) * 2;
+    let (out, ctx) = (std::sync::Arc::downgrade(&live), ctx.clone());
+    // Blocks a piece holds.
+    let piece = (piece / (2 * BLOCK)).max(1);
     std::thread::Builder::new()
         .name("waveform".into())
         .spawn(move || {
-            let mut read = 0;
+            let Some(t) = pcm.tracks().get(track) else { return };
+            let blocks = t.room().div_ceil(BLOCK);
+            // The blocks in the waveform already, and where to look on from.
+            let mut taken = vec![false; blocks];
+            let mut cursor = 0;
             loop {
-                // Done first: everything decoded by then is in `len`.
+                let Some(live) = out.upgrade() else { return };
+                // Done first: every block decoded by then is looked at.
                 let done = pcm.is_done();
-                let Some(t) = pcm.tracks().get(track) else { break };
-                let len = t.len();
-                if len > read {
-                    let to = len.min(read + piece);
-                    let chunk = t.copy(read, to);
-                    read = to;
-                    if let Ok(mut w) = out.wave.lock() {
-                        w.extend(&chunk);
-                    }
-                    ctx.request_repaint();
-                    // More already there: on with it, without waiting.
-                    if read < len {
+                // The next stretch of blocks decoded and not in yet (a piece
+                // of it at most), on from the last.
+                let mut found = None;
+                for k in 0..blocks {
+                    let start = (cursor + k) % blocks;
+                    if taken[start] || !t.has_block(start) {
                         continue;
                     }
-                }
-                if done {
+                    let mut b = start;
+                    while b < blocks && b - start < piece && !taken[b] && t.has_block(b) {
+                        taken[b] = true;
+                        b += 1;
+                    }
+                    cursor = b % blocks;
+                    found = Some((start, b));
                     break;
                 }
+                match found {
+                    Some((from, to)) => {
+                        let chunk = t.copy(from * BLOCK, to * BLOCK);
+                        if let Ok(mut w) = live.wave.lock() {
+                            w.put(from * BLOCK, &chunk);
+                        }
+                        ctx.request_repaint();
+                        // More may be there already: on with it, without waiting.
+                        continue;
+                    }
+                    None if done => {
+                        live.done.store(true, Ordering::Release);
+                        ctx.request_repaint();
+                        return;
+                    }
+                    None => {}
+                }
+                drop(live);
                 std::thread::sleep(std::time::Duration::from_millis(60));
             }
-            if let Ok(mut w) = out.wave.lock() {
-                w.finish();
-            }
-            out.done.store(true, Ordering::Release);
-            ctx.request_repaint();
         })
         .expect("spawn waveform thread");
     live

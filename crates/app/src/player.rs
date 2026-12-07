@@ -1,8 +1,9 @@
 //! Preview playback for the editor.
 //!
-//! Audio drives the clock: every source track is decoded up front to stereo f32
-//! and mixed live in the cpal callback at the current gains, so moving a slider is
-//! heard instantly. The playhead is however many samples the callback has played.
+//! Audio drives the clock: every source track is decoded to stereo in memory
+//! (from where it's played first, see `media::pcm`) and mixed live in the cpal
+//! callback at the current gains, so moving a slider is heard instantly. The
+//! playhead is however many samples the callback has played.
 //!
 //! Video follows the clock. It comes from the in-process decoder (`video.rs`:
 //! the GPU's on Windows and macOS, libavcodec on Linux), which keeps the next
@@ -140,6 +141,15 @@ pub enum Window {
 #[cfg(hw_decode)]
 const UNSEEN: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Debug log (`HASTECLIP_DEBUG_VIDEO`): `what` took more than 15 ms since
+/// `since` (on the UI thread, that's a frame or more held up).
+pub fn slow(what: &str, since: std::time::Instant) {
+    let took = since.elapsed();
+    if debug() && took >= std::time::Duration::from_millis(15) {
+        eprintln!("{:>8.3} SLOW: {what} took {:.1} ms", uptime(), took.as_secs_f64() * 1000.0);
+    }
+}
+
 /// Seconds since the app started, for debug logs.
 pub fn uptime() -> f64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -206,6 +216,11 @@ const CATCH_UP_WAIT: std::time::Duration = std::time::Duration::from_millis(500)
 /// keyframe before (~170 ms for 1440p60).
 const FFMPEG_START_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Play waits at most this long for the sound at the playhead to be decoded
+/// (`Player::sound_ready`): a cold clip's from a hard drive, or after a
+/// click ahead, comes in 60 to 400 ms.
+const SOUND_WAIT: std::time::Duration = std::time::Duration::from_millis(600);
+
 /// Frames from ffmpeg are decoded at this width when they can't be drawn
 /// with the sharp filter.
 pub const PREVIEW_WIDTH: u32 = 1280;
@@ -249,6 +264,9 @@ struct Shared {
     listen: AtomicU32,
     /// The stretches cut out of the clip, which playing jumps over.
     skips: Mutex<Vec<Skip>>,
+    /// Frames played before their sound was decoded (silent), for the debug
+    /// log.
+    unheard: AtomicU64,
 }
 
 /// A stretch cut out of the clip, in stereo frames: playing jumps from
@@ -298,6 +316,7 @@ impl Shared {
             speed: AtomicU32::new(1.0f32.to_bits()),
             listen: AtomicU32::new(1.0f32.to_bits()),
             skips: Mutex::new(Vec::new()),
+            unheard: AtomicU64::new(0),
         }
     }
 
@@ -507,6 +526,13 @@ pub struct Player {
     /// goes through the playback decoder.
     #[cfg(hw_decode)]
     scrub_opening: Option<Receiver<Option<crate::scrub::Engine>>>,
+    /// This player scrubs with the engine, once it's opened (see
+    /// [`Self::open_engine_when_due`]).
+    #[cfg(hw_decode)]
+    engine_wanted: bool,
+    /// Since when the sound's been playing, while it is.
+    #[cfg(hw_decode)]
+    playing_since: Option<std::time::Instant>,
     /// The picture on screen is the scrub engine's (it holds one of its
     /// decoders' textures).
     #[cfg(hw_decode)]
@@ -594,6 +620,11 @@ struct Motion {
     jumped: bool,
 }
 
+/// A clip that opens playing opens its scrub engine once it's played this
+/// long (see [`Player::open_engine_when_due`]).
+#[cfg(hw_decode)]
+const ENGINE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Scrubbing, the playhead that hasn't moved for this long is held still:
 /// the scrub engine decodes around it, and the picture settles. (A pointer
 /// held still sends nothing: the UI redraws this long after it last moved
@@ -654,7 +685,8 @@ impl ScrubStats {
 
 impl Player {
     /// `pcm` track `i` is source track `i` as interleaved stereo at
-    /// [`PREVIEW_RATE`]; it may still be filling in (it plays as it's decoded).
+    /// [`PREVIEW_RATE`]; it may still be filling in (it plays as it's
+    /// decoded, and is decoded where it's played first).
     pub fn new(ctx: &egui::Context, source: &Path, info: ClipInfo, pcm: Arc<Pcm>, gains: Vec<TrackEdit>) -> Self {
         Self::with_pcm(ctx, source, info, pcm, gains, true)
     }
@@ -679,7 +711,7 @@ impl Player {
         // `HASTECLIP_SCRUB_ENGINE=0`: scrub through the playback decoder
         // instead, to compare (as it does where the engine can't start).
         #[cfg(hw_decode)]
-        let scrub_opening = video.as_ref().filter(|_| scrubs && !use_proxy && std::env::var_os("HASTECLIP_SCRUB_ENGINE").is_none_or(|v| v != "0")).map(|_| open_engine(ctx, source, &info));
+        let engine_wanted = video.is_some() && scrubs && !use_proxy && std::env::var_os("HASTECLIP_SCRUB_ENGINE").is_none_or(|v| v != "0");
         #[cfg(not(hw_decode))]
         let _ = scrubs;
         Self {
@@ -709,7 +741,11 @@ impl Player {
             #[cfg(hw_decode)]
             scrub: None,
             #[cfg(hw_decode)]
-            scrub_opening,
+            scrub_opening: None,
+            #[cfg(hw_decode)]
+            engine_wanted,
+            #[cfg(hw_decode)]
+            playing_since: None,
             #[cfg(hw_decode)]
             engine_on_screen: false,
             #[cfg(all(hw_decode, windows))]
@@ -992,10 +1028,20 @@ impl Player {
         self.video.as_ref().filter(|v| !v.failed())
     }
 
+    /// Where the playhead is, for the sound to be decoded there first
+    /// (`media::pcm`): at once if it's playing there.
+    fn tell_sound(&self) {
+        let at = self.shared.pos.load(Ordering::Relaxed) as usize;
+        if let Ok(pcm) = self.shared.pcm.lock() {
+            pcm.playing_at(at, self.is_playing());
+        }
+    }
+
     /// Jump to `t` (seconds). Keeps playing if it was.
     pub fn seek(&mut self, t: f64) {
         let t = t.clamp(0.0, self.info.duration);
         self.shared.set_pos(to_samples(t));
+        self.tell_sound();
         self.decoder = None; // restarts from the new position if playing
         self.after_cut = None;
         if self.is_playing() {
@@ -1042,7 +1088,24 @@ impl Player {
             self.pending_start = Some(std::time::Instant::now());
             return;
         }
+        // The sound here isn't decoded yet (a click just now): it waits for
+        // it, as for a first frame.
+        if !self.sound_ready() {
+            self.pending_start = Some(std::time::Instant::now());
+            return;
+        }
         self.shared.start();
+    }
+
+    /// The sound at the playhead is decoded, or there's none to wait for
+    /// (no sound, past its end, or its decoding's over): play starts with
+    /// it. (Started with the first frame alone, a clip opened from a hard
+    /// drive played its first 60 ms silent, and a click ahead its first
+    /// 150 to 250, while the sound there was decoded.)
+    fn sound_ready(&self) -> bool {
+        let at = self.shared.pos.load(Ordering::Relaxed) as usize;
+        let Ok(pcm) = self.shared.pcm.lock() else { return true };
+        pcm.is_done() || pcm.tracks().first().is_none_or(|t| t.frame(at).is_some() || t.end().is_some_and(|e| at >= e))
     }
 
     /// Play until `until` seconds: playing already (taken over from the
@@ -1197,6 +1260,7 @@ impl Player {
         if let Some(proxy) = &self.proxy {
             proxy.set_focus(self.info.frame_index(self.time()));
         }
+        self.tell_sound();
         self.shared.scrubbing.store(scrubbing && !self.sound_playing(), Ordering::Relaxed);
         #[cfg(hw_decode)]
         if scrubbing || self.stepping {
@@ -1237,11 +1301,13 @@ impl Player {
                     self.after_cut = FrameStream::start(ctx, &self.source, &self.info, at).ok().map(|s| (from, s));
                 }
             }
-            // Waiting to start: the sound goes once the first frame is here.
+            // Waiting to start: the sound goes once the first frame is here,
+            // and the sound there is decoded.
             if let Some(since) = self.pending_start {
                 let ready = self.decoder.as_mut().is_none_or(|d| d.peek().is_some());
-                if ready || since.elapsed() >= FFMPEG_START_WAIT {
-                    trace!("sound starts after {:.0} ms (frame ready: {ready})", since.elapsed().as_secs_f64() * 1000.0);
+                let sound = self.sound_ready() || since.elapsed() >= SOUND_WAIT;
+                if (ready || since.elapsed() >= FFMPEG_START_WAIT) && sound {
+                    trace!("sound starts after {:.0} ms (frame ready: {ready}, sound ready: {})", since.elapsed().as_secs_f64() * 1000.0, self.sound_ready());
                     self.pending_start = None;
                     self.shared.start();
                 }
@@ -1369,18 +1435,28 @@ impl Player {
     /// [`Self::update`] with the hardware decoder.
     /// `scrubbing`: a drag or wheel scrub is under way (proxy frames only).
     fn update_hw(&mut self, ctx: &egui::Context, scrubbing: bool) {
-        let Some(v) = self.video.as_ref() else { return };
+        if self.video.is_none() {
+            return;
+        }
         let want = self.info.frame_index(self.time());
         #[cfg(hw_decode)]
+        self.open_engine_when_due(ctx, scrubbing);
+        let Some(v) = self.video.as_ref() else { return };
+        #[cfg(hw_decode)]
         {
-            // The engine, once it's open.
+            // The engine, once it's open (none: it can't be, and isn't
+            // tried again).
             if let Some(rx) = &self.scrub_opening {
                 match rx.try_recv() {
                     Ok(engine) => {
+                        self.engine_wanted &= engine.is_some();
                         self.scrub = engine;
                         self.scrub_opening = None;
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => self.scrub_opening = None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.scrub_opening = None;
+                        self.engine_wanted = false;
+                    }
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
@@ -1392,6 +1468,7 @@ impl Player {
                     self.uploader = None;
                 }
                 self.scrub = None;
+                self.engine_wanted = false;
             }
             if let Some(engine) = self.scrub.as_ref().filter(|_| self.is_playing()) {
                 engine.rest(want);
@@ -1409,8 +1486,10 @@ impl Player {
             // after a clip opens), so picture and sound start together then
             // too; at most 1.5 s in all.
             let waited = v.open_for().map_or(std::time::Duration::ZERO, |open| open.min(since.elapsed()));
-            if v.has(want) || waited >= self.pending_wait || since.elapsed() >= std::time::Duration::from_millis(1500) {
-                trace!("sound starts after {:.0} ms (frame ready: {})", since.elapsed().as_secs_f64() * 1000.0, v.has(want));
+            // And the sound there decoded (see `sound_ready`).
+            let sound = self.sound_ready() || since.elapsed() >= SOUND_WAIT;
+            if ((v.has(want) || waited >= self.pending_wait) && sound) || since.elapsed() >= std::time::Duration::from_millis(1500) {
+                trace!("sound starts after {:.0} ms (frame ready: {}, sound ready: {})", since.elapsed().as_secs_f64() * 1000.0, v.has(want), self.sound_ready());
                 self.pending_start = None;
                 self.shared.start();
             }
@@ -1432,7 +1511,13 @@ impl Player {
                     #[cfg(not(hw_decode))]
                     let _ = passes;
                     #[cfg(hw_decode)]
-                    trace!("playing: want {want}, showing {:?}, ahead {:?}, {passes} redraws/s, last frame {:.1} ms", self.shown_frame, v.ahead_info(), ctx.input(|i| i.unstable_dt) * 1000.0);
+                    trace!(
+                        "playing: want {want}, showing {:?}, ahead {:?}, {passes} redraws/s, last frame {:.1} ms, {:.0} ms played before its sound was decoded",
+                        self.shown_frame,
+                        v.ahead_info(),
+                        ctx.input(|i| i.unstable_dt) * 1000.0,
+                        self.shared.unheard.swap(0, Ordering::Relaxed) as f64 * 1000.0 / PREVIEW_RATE as f64
+                    );
                 }
             }
             if let Some(p) = v.take_upto(want) {
@@ -1537,6 +1622,27 @@ impl Player {
             // wheel settled) before its frame came: that frame, exactly.
             // Asked once per frame wanted.
             self.ask_exact(want);
+        }
+    }
+
+    /// The scrub engine opens once it's wanted ([`Self::engine_wanted`]):
+    /// as soon as the clip's scrubbed or paused, or once it's played
+    /// [`ENGINE_AFTER`]. Not as a clip opens and starts playing: its
+    /// decoders opening, each decoding a first frame, beside playback's own
+    /// and the filmstrip's, are what the start of playback can do without
+    /// (playing, the engine rests anyway). Not while the window isn't in
+    /// use, either ([`Self::set_window`] lets go of it then).
+    #[cfg(hw_decode)]
+    fn open_engine_when_due(&mut self, ctx: &egui::Context, scrubbing: bool) {
+        if self.sound_playing() {
+            self.playing_since.get_or_insert_with(std::time::Instant::now);
+        } else {
+            self.playing_since = None;
+        }
+        let due = scrubbing || !self.is_playing() || self.playing_since.is_some_and(|t| t.elapsed() >= ENGINE_AFTER);
+        if self.engine_wanted && due && self.scrub.is_none() && self.scrub_opening.is_none() && !self.engine_let_go && self.window == Window::InUse {
+            trace!("scrub engine opening");
+            self.scrub_opening = Some(open_engine(ctx, &self.source, &self.info));
         }
     }
 
@@ -2314,6 +2420,7 @@ fn mixer(shared: Arc<Shared>, out_rate: f64, channels: usize) -> impl FnMut(&mut
         let mut track_peak = vec![0.0f32; n_tracks];
         let mut track_sq = vec![0.0f64; n_tracks];
         let (mut m_peak, mut m_sq, mut count) = (0.0f32, 0.0f64, 0usize);
+        let mut unheard = 0u64;
         let (mut lr_peak, mut lr_sq) = ([0.0f32; 2], [0.0f64; 2]);
         // Faster or slower: through the sound in bigger or smaller steps,
         // between its samples where a step lands between two (the pitch
@@ -2348,6 +2455,7 @@ fn mixer(shared: Arc<Shared>, out_rate: f64, channels: usize) -> impl FnMut(&mut
             // Either side of a join, the other side of it too, crossfading.
             let across = skips.iter().find_map(|s| s.across(pos));
             let (mut l, mut r) = (0.0f32, 0.0f32);
+            unheard += u64::from(pcm.tracks().first().is_some_and(|t| t.frame(pos as usize).is_none()));
             for (t, track) in pcm.tracks().iter().enumerate() {
                 // Not decoded yet (just opened, jumped far ahead): silence.
                 if let Some((a, b)) = read(track, pos, frac) {
@@ -2385,6 +2493,9 @@ fn mixer(shared: Arc<Shared>, out_rate: f64, channels: usize) -> impl FnMut(&mut
             frac -= whole;
         }
         shared.pos.store(pos, Ordering::Relaxed);
+        if unheard > 0 {
+            shared.unheard.fetch_add(unheard, Ordering::Relaxed);
+        }
         shared.moved_at_us.store(uptime_us() as u64, Ordering::Relaxed);
         shared.step_us.store((out.len() / channels.max(1)) as u64 * 1_000_000 / out_rate.max(1.0) as u64, Ordering::Relaxed);
 
