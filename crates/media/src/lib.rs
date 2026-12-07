@@ -2859,10 +2859,15 @@ mod cut_render_tests {
             }
         }
         // The web's waveform, a point every 0.1 s: the burst in the one
-        // from 1 s, none of it in the one before.
+        // from 1 s, next to none of it in the one before. By loudness (the
+        // burst's mean square is 0.125), not peaks: the file can put its
+        // sound a fraction of a millisecond early (Linux's ffmpeg 8 wrote
+        // this one's start as whole milliseconds: 0.6 ms), and the burst's
+        // first quarter cycle already peaks. 79 ms early, it was 0.1.
         let points = audio_summary(&src, 0, 3.0, 30).unwrap();
-        println!("the web's waveform at 0.9 and 1.0 s: peaks {:.2}, {:.2}", points[9][1], points[10][1]);
-        if !(points[9][1] < 0.05 && points[10][1] > 0.4) {
+        let (before, from) = (points[9][2], points[10][2]);
+        println!("the web's waveform at 0.9 and 1.0 s: loudness {before:.4}, {from:.4}");
+        if !(before < 0.01 && from > 0.1) {
             off.push("the web's waveform".into());
         }
         std::fs::remove_dir_all(&dir).unwrap();
