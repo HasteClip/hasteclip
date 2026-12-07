@@ -44,12 +44,14 @@ pub fn busy() -> bool {
     DECODING.load(Ordering::Relaxed) > 0
 }
 
-/// One track: stereo at [`PREVIEW_RATE`], each frame as two 16-bit samples
-/// in one atomic (left in the low half). Half the memory of 32-bit floats
-/// (a 10-minute clip's four tracks took 920 MB in the editor), and plenty
-/// for listening: [`SCALE`] keeps one bit of headroom, so sound over full
-/// scale (AAC can decode past it) isn't clipped, with its steps at -84 dBFS,
-/// under the AAC sound's own noise.
+/// One track: stereo at [`PREVIEW_RATE`], frame `i` the sound heard `i` /
+/// [`PREVIEW_RATE`] seconds into the clip (from the file's start, as `-ss`
+/// counts: silence before the track's own start, see [`crate::IN_PLACE`]).
+/// Each frame is two 16-bit samples in one atomic (left in the low half):
+/// half the memory of 32-bit floats (a 10-minute clip's four tracks took
+/// 920 MB in the editor), and plenty for listening: [`SCALE`] keeps one bit
+/// of headroom, so sound over full scale (AAC can decode past it) isn't
+/// clipped, with its steps at -84 dBFS, under the AAC sound's own noise.
 pub struct PcmTrack {
     frames: Box<[AtomicU32]>,
     /// How many samples are decoded (2 per stereo frame).
@@ -233,12 +235,14 @@ pub fn decode_streaming(source: &Path, indices: &[usize], duration: f64, finishe
 }
 
 /// Decode one track into `out` as it comes (the same ffmpeg command as
-/// [`crate::decode_audio`]).
+/// [`crate::decode_audio`]): frame `i` is the sound `i` / [`PREVIEW_RATE`]
+/// seconds after the file's start, silence before the track starts
+/// ([`crate::IN_PLACE`]), so it plays with the picture.
 fn decode_track(source: &Path, index: usize, out: &PcmTrack, cancel: &AtomicBool) -> Result<()> {
     let mut child = crate::ffmpeg()
         .args(["-hide_banner", "-loglevel", "error", "-vn", "-i"])
         .arg(source)
-        .args(["-map", &format!("0:a:{index}"), "-ac", "2", "-ar", &PREVIEW_RATE.to_string()])
+        .args(["-map", &format!("0:a:{index}"), "-af", crate::IN_PLACE, "-ac", "2", "-ar", &PREVIEW_RATE.to_string()])
         .args(["-f", "f32le", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -318,5 +322,31 @@ mod tests {
         let filling = PcmTrack::with_frames(10);
         filling.store(0, &[0.0; 8]);
         assert!(!filling.is_silent());
+    }
+
+    /// Sound that starts after its picture in the file (79 ms here, up to
+    /// 21 ms in our clips) is played where the file puts it, with its
+    /// picture: frame `i` of a track is heard at `i` / [`PREVIEW_RATE`]
+    /// seconds into the clip, silence before the sound starts. From its
+    /// first sample on, it was a whole start early.
+    #[test]
+    fn late_sound_is_heard_with_its_picture() {
+        let dir = std::env::temp_dir().join(format!("hc-pcm-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("late.mp4");
+        crate::test_clips::late_sound(&src, 0.1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pcm = decode_streaming(&src, &[0], 3.1, move |_, r| {
+            let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap().unwrap();
+        let track = &pcm.tracks()[0];
+        let at = crate::test_clips::burst_at(&track.to_vec());
+        println!("the burst heard at {:.1} ms, the flash at 1000.0 ms ({:+.1} ms)", at * 1000.0, (at - 1.0) * 1000.0);
+        assert!((at - 1.0).abs() < 0.002, "the sound {:+.1} ms off its picture", (at - 1.0) * 1000.0);
+        // Silence before it starts.
+        assert_eq!(track.frame(100), Some((0.0, 0.0)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
