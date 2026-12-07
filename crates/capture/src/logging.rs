@@ -842,7 +842,7 @@ mod native {
             // SAFETY: fills the struct; safe in a signal handler.
             unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) };
             let offset = OFFSET.load(Ordering::Acquire);
-            let secs = (now.tv_sec as i64 + if offset == i64::MIN { 0 } else { offset }).rem_euclid(86_400);
+            let secs = (now.tv_sec + if offset == i64::MIN { 0 } else { offset }).rem_euclid(86_400);
             let zone = if offset == i64::MIN { " UTC" } else { "" };
             let _ = write!(out, "{:02}:{:02}:{:02}.{:03}{zone} ERROR crash: HasteClip crashed: {}", secs / 3600, secs / 60 % 60, secs % 60, now.tv_nsec / 1_000_000, SIGNALS[i].1);
             if matches!(sig, libc::SIGSEGV | libc::SIGBUS) && !info.is_null() {
@@ -1083,7 +1083,8 @@ mod tests {
 /// A job done in steps that mustn't hang (stopping a capture): their
 /// times said in one line once it's done, and the step it's on said if
 /// it's still at it after a while (a frozen stop, or quit, then says
-/// where).
+/// where). Used by Windows' stop so far.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Steps {
     /// Where it's said from (`module_path!()`).
     target: &'static str,
@@ -1096,6 +1097,7 @@ pub(crate) struct Steps {
     names: &'static [&'static str],
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Steps {
     /// `what` ("stopping capture") in steps `names`, in order; said if it's
     /// still at one after `patience`.
