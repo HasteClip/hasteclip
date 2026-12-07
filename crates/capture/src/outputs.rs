@@ -266,7 +266,10 @@ mod length_tests {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+// cfg(test) on its own: clippy's allow-print-in-tests knows a test module
+// only by it.
+#[cfg(test)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};

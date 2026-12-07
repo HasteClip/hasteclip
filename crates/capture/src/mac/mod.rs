@@ -13,7 +13,9 @@ pub(crate) mod shot;
 pub(crate) mod video;
 pub(crate) mod windows;
 
-/// For `examples/windowed_apps`: what one window-list query costs.
+/// For `examples/windowed_apps`: what one window-list query costs, printed
+/// (the example's result, not a log line).
+#[allow(clippy::print_stdout)]
 pub fn bench_windows() {
     let t = std::time::Instant::now();
     let mut n = 0;
