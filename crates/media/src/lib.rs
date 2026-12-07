@@ -54,6 +54,17 @@ pub fn encode_jpeg(rgba: &[u8], width: u16, height: u16, quality: u8) -> Option<
 /// Sample rate audio is decoded at for preview playback and waveforms.
 pub const PREVIEW_RATE: u32 = 48_000;
 
+/// The filter that puts a sound stream where its file plays it: silence
+/// from where ffmpeg counts from (the file's start, or where `-ss` sought
+/// to) up to the stream's first sample. Decoded, a stream otherwise starts
+/// with its first sample wherever it starts in the file, and most of our
+/// clips' sound starts a little after their picture: a clip opens on a
+/// keyframe, and its sound on the next AAC packet's start (whole packets of
+/// 1024 samples, so up to 21 ms in), which an empty edit puts in its
+/// place. Older clips' can start later (0.2 s, 0.28 s). Played or saved
+/// from its first sample on, it was that much early.
+pub const IN_PLACE: &str = "aresample=async=1:first_pts=0";
+
 /// An `ffmpeg` command. See [`tool`].
 pub fn ffmpeg() -> Command {
     tool("ffmpeg")
@@ -1078,12 +1089,13 @@ fn writing_path(dest: &Path) -> std::io::Result<PathBuf> {
     Ok(dir.join(dest.file_name().unwrap_or_default()))
 }
 
-/// Decode one audio stream to interleaved stereo f32 at [`PREVIEW_RATE`].
+/// Decode one audio stream to interleaved stereo f32 at [`PREVIEW_RATE`],
+/// from the file's start (silence before the stream starts: [`IN_PLACE`]).
 pub fn decode_audio(source: &Path, stream: usize) -> Result<Vec<f32>> {
     let mut child = ffmpeg()
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(source)
-        .args(["-map", &format!("0:a:{stream}"), "-ac", "2", "-ar", &PREVIEW_RATE.to_string()])
+        .args(["-map", &format!("0:a:{stream}"), "-af", IN_PLACE, "-ac", "2", "-ar", &PREVIEW_RATE.to_string()])
         .args(["-f", "f32le", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1100,6 +1112,7 @@ pub fn decode_audio(source: &Path, stream: usize) -> Result<Vec<f32>> {
 /// clip is `duration` seconds long): each one's lowest and highest sample
 /// and mean square, both channels together, as [`sample_peaks`] gives them.
 /// Read from ffmpeg as it decodes, so a long recording is never held whole.
+/// From the file's start, as it's played ([`IN_PLACE`]).
 pub fn audio_summary(source: &Path, stream: usize, duration: f64, points: usize) -> Result<Vec<[f32; 3]>> {
     let frames = (duration.max(0.0) * PREVIEW_RATE as f64).ceil().max(1.0) as usize;
     // Samples (two a frame) in each stretch.
@@ -1107,7 +1120,7 @@ pub fn audio_summary(source: &Path, stream: usize, duration: f64, points: usize)
     let mut child = ffmpeg()
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(source)
-        .args(["-map", &format!("0:a:{stream}"), "-ac", "2", "-ar", &PREVIEW_RATE.to_string()])
+        .args(["-map", &format!("0:a:{stream}"), "-af", IN_PLACE, "-ac", "2", "-ar", &PREVIEW_RATE.to_string()])
         .args(["-f", "f32le", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1800,10 +1813,14 @@ fn mux_audio(source: &Path, info: &ClipInfo, edit: &Edit, id: Option<&str>, vide
     let exact = format!("apad=whole_dur={len:.6},atrim=end={len:.6}");
 
     for (i, t) in edit.tracks.iter().enumerate() {
-        // eval=frame re-evaluates per audio frame so keyframed volume ramps; `t`
-        // there counts from where the input is read from (and the volume is
-        // set before the parts are cut out, on the recording's own time).
-        let level = format!("[1:a:{}]volume='{}':eval=frame", t.index, t.volume_expr(from));
+        // In its place first ([`IN_PLACE`]): a track that starts after the
+        // first part does (a whole clip saved: most of ours start up to 21
+        // ms after their picture) was cut out from its first sample on and
+        // came out that much early. eval=frame re-evaluates per audio frame
+        // so keyframed volume ramps; `t` there counts from where the input
+        // is read from (and the volume is set before the parts are cut out,
+        // on the recording's own time).
+        let level = format!("[1:a:{}]{IN_PLACE},volume='{}':eval=frame", t.index, t.volume_expr(from));
         if let [(a, b)] = kept[..] {
             graph.push(format!("{level},atrim=start={a:.6}:end={b:.6},asetpts=PTS-STARTPTS,{exact},asplit=2[m{i}][s{i}]"));
         } else {
@@ -2150,6 +2167,50 @@ pub fn to_db(x: f32) -> f32 {
 /// dB → linear gain.
 pub fn from_db(db: f32) -> f32 {
     if db <= SILENT_DB { 0.0 } else { 10f32.powf(db / 20.0) }
+}
+
+/// Clips for tests, made by ffmpeg.
+#[cfg(test)]
+pub(crate) mod test_clips {
+    use std::path::Path;
+
+    use crate::PREVIEW_RATE;
+
+    /// A 3 s clip at 30 fps (320x180: big enough for graphics cards'
+    /// encoders) whose picture flashes white on its frame at 1 s,
+    /// and whose sound has a burst of tone starting at that moment, in any
+    /// player that goes by the file's times. Its sound is fed to ffmpeg
+    /// `late` seconds after its picture (`-itsoffset`), so the file's sound
+    /// starts that late less the AAC encoder's delay (1024 samples), by an
+    /// empty edit: as ours do, by up to an AAC packet (a clip starts on a
+    /// keyframe of its picture, and its sound on the next packet's start).
+    pub(crate) fn late_sound(path: &Path, late: f64) {
+        let tone = format!("if(between(t\\,{0}\\,{1})\\,0.5*sin(2*PI*1000*t)\\,0)", 1.0 - late, 1.1 - late);
+        let ok = crate::ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=black:size=320x180:rate=30:duration=3,drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='eq(n\\,30)'")
+            .args(["-itsoffset", &format!("{late:.6}"), "-f", "lavfi", "-i", &format!("aevalsrc={tone}|{tone}:d=3:s=48000")])
+            .args(["-map", "0", "-map", "1", "-c:v", "libx264", "-g", "30", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"])
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+
+    /// Where the burst starts in `samples` (interleaved stereo at
+    /// [`PREVIEW_RATE`]), in seconds: the first sample past half its height.
+    pub(crate) fn burst_at(samples: &[f32]) -> f64 {
+        let i = samples.chunks_exact(2).position(|s| s[0].abs() > 0.25).expect("the burst");
+        i as f64 / PREVIEW_RATE as f64
+    }
+
+    /// Whether the frame of `clip` that starts at `t` is the flash.
+    pub(crate) fn lit(clip: &Path, t: f64) -> bool {
+        // An exact seek gives the first frame starting at or after it.
+        let f = crate::frame_at(clip, t - 0.001, 16).unwrap();
+        f.rgba.chunks_exact(4).map(|p| p[1] as f64).sum::<f64>() / (f.rgba.len() / 4) as f64 > 128.0
+    }
 }
 
 #[cfg(test)]
@@ -2750,6 +2811,62 @@ mod cut_render_tests {
             assert!(as_long_as(samples, 3.1), "sound {stream} lasts {} s, every track muted", samples as f64 / PREVIEW_RATE as f64);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sound that starts after its picture in the file (as most of our
+    /// clips' does: up to 21 ms) plays where the file puts it, with its
+    /// picture: decoded, summarised for the web's waveform, and saved whole,
+    /// from before where it starts, with a cut, and smaller with the mix
+    /// alone, as a link's copy is made (every frame made again: on the
+    /// graphics card where there is one). Taken from its first sample on,
+    /// it came a whole start early (79 ms here).
+    #[test]
+    fn late_sound_stays_with_its_picture() {
+        use test_clips::{burst_at, late_sound, lit};
+        let dir = std::env::temp_dir().join(format!("hc-media-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (dir.join("late.mp4"), dir.join("saved.mp4"));
+        late_sound(&src, 0.1);
+        let info = probe(&src).unwrap();
+        // Every way it's had, then what was off.
+        let mut off = Vec::new();
+        let mut at = |what: &str, heard: f64, flash: f64| {
+            let by = (heard - flash) * 1000.0;
+            println!("{what}: the burst at {:.1} ms, the flash at {:.1} ms ({by:+.1} ms)", heard * 1000.0, flash * 1000.0);
+            if by.abs() >= 2.0 {
+                off.push(format!("{what} {by:+.1} ms"));
+            }
+        };
+        let flashes = |clip: &Path, at: f64| lit(clip, at) && !lit(clip, at - 1.0 / 30.0) && !lit(clip, at + 1.0 / 30.0);
+        assert!(flashes(&src, 1.0), "the flash is the frame at 1 s");
+        at("decoded", burst_at(&decode_audio(&src, 0).unwrap()), 1.0);
+
+        // Saved: whole; from a frame in (before the sound starts, at 79
+        // ms); with 0.5 to 0.8 s cut out; and as a link's copy.
+        let whole = Edit::new(&info);
+        let mut from_a_frame_in = whole.clone();
+        from_a_frame_in.set_parts(&[(1.0 / 30.0, 2.5)]);
+        let mut with_a_cut = whole.clone();
+        with_a_cut.set_parts(&[(0.0, 0.5), (0.8, 2.5)]);
+        let link_copy = Edit { output: Output { height: Some(144), mix_only: true, ..Output::default() }, ..whole.clone() };
+        for (what, edit, flash) in [("saved whole", whole, 1.0), ("saved from a frame in", from_a_frame_in, 29.0 / 30.0), ("saved with a cut", with_a_cut, 0.7), ("a link's copy", link_copy, 1.0)] {
+            render_to(&src, &info, &edit, &out, None).unwrap();
+            assert!(flashes(&out, flash), "{what}: the flash at {flash}");
+            // The mix, then the track it's made of (a link's copy: the mix).
+            for stream in 0..probe(&out).unwrap().audio.len() {
+                at(&format!("{what}, sound {stream}"), burst_at(&decode_audio(&out, stream).unwrap()), flash);
+            }
+        }
+        // The web's waveform, a point every 0.1 s: the burst in the one
+        // from 1 s, none of it in the one before.
+        let points = audio_summary(&src, 0, 3.0, 30).unwrap();
+        println!("the web's waveform at 0.9 and 1.0 s: peaks {:.2}, {:.2}", points[9][1], points[10][1]);
+        if !(points[9][1] < 0.05 && points[10][1] > 0.4) {
+            off.push("the web's waveform".into());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(off.is_empty(), "the sound off its picture: {}", off.join(", "));
     }
 
     /// Each picture's time in `file`, in the order the file stores them.
