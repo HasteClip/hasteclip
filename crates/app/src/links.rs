@@ -1394,8 +1394,19 @@ impl App {
         let progress = Arc::new(Progress::default());
         let (tx, done) = std::sync::mpsc::channel();
         let (p, ctx) = (progress.clone(), self.ctx());
+        // Said with how long it took and how much went up (never the link
+        // itself: whoever has it can watch the clip).
+        log::info!("share link: {doing:?} {}{}", clip.display(), if quiet { " (keeping it up to date)" } else { "" });
+        let (said, started) = (clip.clone(), std::time::Instant::now());
         std::thread::spawn(move || {
-            let _ = tx.send(work(&p));
+            let result = work(&p);
+            let took = capture::logging::Ago(started.elapsed());
+            let sent = capture::logging::Bytes(p.sent.load(Ordering::Relaxed));
+            match &result {
+                Ok(_) => log::info!("share link: {doing:?} {} done in {took} ({sent} sent)", said.display()),
+                Err(e) => log::warn!("share link: {doing:?} {} didn't work, after {took} ({sent} sent): {e}", said.display()),
+            }
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
         self.link_jobs.push(Job { clip, doing, id, quiet, progress, done });

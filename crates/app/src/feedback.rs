@@ -37,12 +37,7 @@ pub(crate) fn item(ui: &mut egui::Ui, r: Rect) -> Option<Choice> {
     let resp = if open { resp } else { resp.on_hover_text("Report a bug or suggest an idea") };
     ui_kit::menu_popup_beside(&resp, 240.0, |ui| {
         ui_kit::menu_head(ui, "On GitHub, with a free account");
-        // macOS keeps no log file (see `logfile`).
-        let tip = if cfg!(target_os = "macos") {
-            "Your version and system are filled in"
-        } else {
-            "Your version and system are filled in, and your log file shows in a folder, to drag into the report"
-        };
+        let tip = "Your version and system are filled in, and your log file shows in a folder, to drag into the report";
         let bug = Item::new("Report a bug").icon(icon::BUG).tip(tip);
         if bug.show(ui).clicked() {
             return Some(Choice::Bug);
@@ -156,7 +151,7 @@ fn query(s: &str) -> String {
 /// This copy's version as a bug report gives it: a release's, or for a build
 /// of your own, where it was built from (asked of git, in the folder the
 /// build folder is in).
-fn version(release: &str) -> String {
+pub(crate) fn version(release: &str) -> String {
     let Some(build) = crate::tray::build_folder() else { return release.to_owned() };
     let repo = build.parent().unwrap_or(&build);
     let git = |args: &[&str]| {

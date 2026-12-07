@@ -49,3 +49,25 @@ rather than inventing a new kind of input. In short:
 `clippy.toml` turns away egui's own `DragValue`, `Slider` and bare `TextEdit`
 in the app. Run `cargo clippy -p hasteclip` after UI changes; a box that really
 is for free text says so with `#[allow(clippy::disallowed_methods)]` and why.
+
+## Logging
+
+Every line goes through the `log` crate's macros and follows "Logging guide"
+at the top of `crates/capture/src/logging.rs`: read it before adding or
+changing a log line. In short:
+
+- `error!`: a failure the person notices or loses. `warn!`: something worked
+  around, or that may explain a problem later. `info!`: what HasteClip does
+  and why, one line per thing that happens, never one a frame. `debug!` and
+  `trace!`: for looking into one thing, written only when asked for
+  (`HASTECLIP_LOG=debug`, or by place: `HASTECLIP_LOG=win::hook=debug`).
+- Enough to act on without the code: the values that decided it, the whole
+  error (`{e:#}`), units. Never a stream key, a token, an overlay's address
+  (`logging::site`) or a window title; the home folder is written as `~`.
+- A state that holds is said when it changes, not each time it's checked
+  (`logging::Changes`); numbers that repeat only when something's off, or
+  as a summary now and then (`rates.rs`).
+
+clippy turns away `eprintln!` and `println!` outside tests. A log from an
+issue is `hasteclip.log`, and `hasteclip.previous.log` to `-4` for the
+sessions before.

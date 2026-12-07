@@ -268,7 +268,7 @@ fn look_after() {
                 match start_host(&dir, p.no_sandbox) {
                     Ok(conn) => p.conn = Some(conn),
                     Err(e) => {
-                        eprintln!("web pages: {e:#}");
+                        log::warn!("web pages: {e:#}");
                         web_engine::broken(&format!("{e:#}"));
                         p.retry_at = Some(now + Duration::from_secs(30));
                     }
@@ -383,14 +383,14 @@ fn receive(conn: &Conn) {
             Ok(Some(m)) => m,
             Ok(None) => break,
             Err(e) => {
-                eprintln!("web pages: {e:#}");
+                log::warn!("web pages: {e:#}");
                 break;
             }
         };
         let msg = match ToApp::decode(&buf[..n]) {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("web pages: {e:#}");
+                log::warn!("web pages: {e:#}");
                 continue;
             }
         };
@@ -401,7 +401,7 @@ fn receive(conn: &Conn) {
                 WAKE.notify_all();
             }
             ToApp::Failed { why } => {
-                eprintln!("web pages: the engine didn't start: {why}");
+                log::error!("web pages: the engine didn't start: {why}");
                 web_engine::broken(&why);
             }
             ToApp::Card { page, width, height, visible, fourcc, modifier, offset, stride } => {
@@ -411,7 +411,7 @@ fn receive(conn: &Conn) {
                 {
                     // Not on the card, then: opened again with frames in memory.
                     if pg.card.swap(false, Ordering::AcqRel) {
-                        eprintln!("web page: its frames can't be taken on the graphics card ({e:#}); in memory instead");
+                        log::warn!("web page: its frames can't be taken on the graphics card ({e:#}); in memory instead");
                         WAKE.notify_all();
                     }
                 }
@@ -430,7 +430,7 @@ fn receive(conn: &Conn) {
                     if let Some(e) = &error
                         && said.as_ref() != Some(e)
                     {
-                        eprintln!("web page {}: {e}", pg.spec.url);
+                        log::warn!("web page {}: {e}", crate::logging::site(&pg.spec.url));
                     }
                     *said = error;
                 }

@@ -61,7 +61,7 @@ pub(crate) fn gpu() -> Option<Arc<Gpu>> {
     GPU.get_or_init(|| match Gpu::new() {
         Ok(g) => Some(Arc::new(g)),
         Err(e) => {
-            eprintln!("graphics card capture: {e:#}; pictures are worked on the CPU");
+            log::warn!("graphics card capture: {e:#}; pictures are worked on the CPU");
             None
         }
     })
@@ -139,7 +139,7 @@ impl Gpu {
             let (open, video) = match video.map(|f| (open(Some(f)), f)) {
                 Some((Ok(o), f)) => (o, Some(f)),
                 Some((Err(e), _)) => {
-                    eprintln!("graphics card: can't open it with its video encoder ({e}); without it");
+                    log::warn!("graphics card: can't open it with its video encoder ({e}); without it");
                     (open(None).map_err(|e| anyhow!("can't open the graphics card: {e}"))?, None)
                 }
                 None => (open(None).map_err(|e| anyhow!("can't open the graphics card: {e}"))?, None),

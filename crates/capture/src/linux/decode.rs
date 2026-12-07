@@ -245,8 +245,8 @@ impl Card {
             match open(device, queue).and_then(|card| card.check().map(|()| card)) {
                 Ok(card) => {
                     match &card.way {
-                        Way::Nvidia(_) => eprintln!("decoding: on the card, NVIDIA's decoder"),
-                        Way::Vaapi(va, _) => eprintln!("decoding: on the card, through VA-API ({})", if va.vendor.is_empty() { "a driver that doesn't say" } else { &va.vendor }),
+                        Way::Nvidia(_) => log::info!("decoding: on the card, NVIDIA's decoder"),
+                        Way::Vaapi(va, _) => log::info!("decoding: on the card, through VA-API ({})", if va.vendor.is_empty() { "a driver that doesn't say" } else { &va.vendor }),
                     }
                     return Ok(card);
                 }
@@ -288,7 +288,7 @@ impl Card {
         *self.av1.get_or_init(|| match self.check_av1() {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("decoding: AV1 on the CPU, not the card ({e:#})");
+                log::warn!("decoding: AV1 on the CPU, not the card ({e:#})");
                 false
             }
         })
@@ -411,7 +411,7 @@ impl Card {
         static CARD: OnceLock<Option<Arc<Card>>> = OnceLock::new();
         CARD.get_or_init(|| {
             let gpu = super::gpu::gpu()?;
-            Self::new(&gpu.device, &gpu.queue).inspect_err(|e| eprintln!("decoding: on the CPU ({e:#})")).ok()
+            Self::new(&gpu.device, &gpu.queue).inspect_err(|e| log::warn!("decoding: on the CPU ({e:#})")).ok()
         })
         .clone()
     }
@@ -645,7 +645,7 @@ impl Pool {
                 if slots.len() >= self.most {
                     return None;
                 }
-                let slot = Arc::new(Slot::new(&self.card, self.bytes()).inspect_err(|e| eprintln!("decoding: a frame buffer on the card: {e:#}")).ok()?);
+                let slot = Arc::new(Slot::new(&self.card, self.bytes()).inspect_err(|e| log::warn!("decoding: a frame buffer on the card: {e:#}")).ok()?);
                 slots.push(slot.clone());
                 (slots.len() - 1, slot)
             }
@@ -1157,14 +1157,14 @@ impl Decoder {
         if unsafe { hcav_frame_cuda(self.dec, &mut y, &mut y_pitch, &mut uv, &mut uv_pitch) } != 0 {
             if !self.said_off_card {
                 self.said_off_card = true;
-                eprintln!("decoding: a frame the card's decoder didn't make (or not as 8-bit NV12): it comes to our memory");
+                log::warn!("decoding: a frame the card's decoder didn't make (or not as 8-bit NV12): it comes to our memory");
             }
             return Ok(None);
         }
         let Some(frame) = pool.take() else {
             if !self.said_off_card {
                 self.said_off_card = true;
-                eprintln!("decoding: all {} frame buffers on the card are held: frames come to our memory", pool.most);
+                log::warn!("decoding: all {} frame buffers on the card are held: frames come to our memory", pool.most);
             }
             return Ok(None);
         };
@@ -1188,7 +1188,7 @@ impl Decoder {
         if self.no_imports || unsafe { hcav_frame_dmabuf(self.dec, planes.as_mut_ptr()) } != 0 {
             if !self.said_off_card {
                 self.said_off_card = true;
-                eprintln!("decoding: a frame the card's decoder didn't make (or not as 8-bit NV12): it comes to our memory");
+                log::warn!("decoding: a frame the card's decoder didn't make (or not as 8-bit NV12): it comes to our memory");
             }
             return Ok(None);
         }
@@ -1211,12 +1211,12 @@ impl Decoder {
             Ok(None) => {
                 if !self.said_off_card {
                     self.said_off_card = true;
-                    eprintln!("decoding: all {} frame buffers on the card are held: frames come to our memory", pool.most);
+                    log::warn!("decoding: all {} frame buffers on the card are held: frames come to our memory", pool.most);
                 }
                 Ok(None)
             }
             Err(e) => {
-                eprintln!("decoding: VA-API's frames can't be copied on the card ({e:#}): they come to our memory");
+                log::warn!("decoding: VA-API's frames can't be copied on the card ({e:#}): they come to our memory");
                 self.no_imports = true;
                 self.said_off_card = true;
                 Ok(None)

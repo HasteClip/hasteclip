@@ -52,7 +52,7 @@ pub(crate) fn render_video(job: &Job, dest: &Path, progress: &dyn Fn(f32)) -> Re
     let mut decoder = match Decoder::open_nv12(job.source) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("export: the graphics card's decoder can't open it ({e:#})");
+            log::warn!("export: the graphics card's decoder can't open it ({e:#})");
             return Ok(false);
         }
     };
@@ -72,10 +72,10 @@ pub(crate) fn render_video(job: &Job, dest: &Path, progress: &dyn Fn(f32)) -> Re
     }
     let gpu = decoder.gpu().clone();
     if !renders_nv12(&gpu) {
-        eprintln!("export: this graphics card can't draw into video frames");
+        log::warn!("export: this graphics card can't draw into video frames");
         return Ok(false);
     }
-    eprintln!("export: decoding on the graphics card ({})", decoder.way());
+    log::info!("export: decoding on the graphics card ({})", decoder.way());
     let started = Instant::now();
     decoder.set_fps(job.fps);
     let timeline = Timeline::new(job);
@@ -194,7 +194,7 @@ pub(crate) fn render_video(job: &Job, dest: &Path, progress: &dyn Fn(f32)) -> Re
     let finished = encoder.finish();
     let result = made.and(finished).and_then(|()| Ok(std::fs::rename(&partial, dest)?));
     match &result {
-        Ok(()) => eprintln!("export: {} frames made in {:.1} s", timeline.frames, started.elapsed().as_secs_f64()),
+        Ok(()) => log::info!("export: {} frames made in {:.1} s", timeline.frames, started.elapsed().as_secs_f64()),
         Err(_) => {
             let _ = std::fs::remove_file(&partial);
         }
@@ -218,11 +218,11 @@ fn scales_right(gpu: &Gpu, shaders: &Shaders) -> bool {
     *RIGHT.get_or_init(|| match check_scaling(gpu, shaders) {
         Ok(None) => true,
         Ok(Some(off)) => {
-            eprintln!("export: the graphics card scaled a test frame wrongly (a level off by {off}): ffmpeg makes exports");
+            log::warn!("export: the graphics card scaled a test frame wrongly (a level off by {off}): ffmpeg makes exports");
             false
         }
         Err(e) => {
-            eprintln!("export: couldn't try the graphics card's scaling ({e:#}): ffmpeg makes exports");
+            log::warn!("export: couldn't try the graphics card's scaling ({e:#}): ffmpeg makes exports");
             false
         }
     })
@@ -845,11 +845,11 @@ impl Encoder {
             });
             match started {
                 Ok((encoder, targets)) => {
-                    eprintln!("export: encoding with {} ({w}x{h} at {} fps, {} kb/s)", encoder.name, job.out_fps, job.kbps);
+                    log::info!("export: encoding with {} ({w}x{h} at {} fps, {} kb/s)", encoder.name, job.out_fps, job.kbps);
                     return Ok(Self::Card { encoder, writer, targets });
                 }
                 Err(e) if job.codec == crate::VideoCodec::Av1 => return Err(e),
-                Err(e) => eprintln!("export: the graphics card's encoder didn't start: {e:#}"),
+                Err(e) => log::warn!("export: the graphics card's encoder didn't start: {e:#}"),
             }
         }
         if job.codec == crate::VideoCodec::Av1 {
@@ -868,7 +868,7 @@ impl Encoder {
         cmd.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-an", "-f", "mp4"]).arg(partial);
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("couldn't run ffmpeg for x264")?;
         let stdin = child.stdin.take().context("no pipe to ffmpeg")?;
-        eprintln!("export: encoding with x264 ({w}x{h} at {} fps, {} kb/s)", job.out_fps, job.kbps);
+        log::info!("export: encoding with x264 ({w}x{h} at {} fps, {} kb/s)", job.out_fps, job.kbps);
         Ok(Self::X264 { child, stdin, readback: Readback::new(gpu, (w, h))?, buf: Vec::new(), holds: None })
     }
 

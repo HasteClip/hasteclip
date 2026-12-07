@@ -56,7 +56,7 @@ impl Page {
                     made.window.store(views.0.windowNumber() as u32, Ordering::Release);
                     *made.views.lock().unwrap() = Some(MainThreadBound::new(views, mtm));
                 }
-                Err(e) => eprintln!("web page {}: {e:#}", made.url),
+                Err(e) => log::warn!("web page {}: {e:#}", crate::logging::site(&made.url)),
             }
         });
         Ok(page)
@@ -99,7 +99,7 @@ impl Page {
         if can {
             let _: () = unsafe { msg_send![&view, _setWindowOcclusionDetectionEnabled: false] };
         } else {
-            eprintln!("web page {}: it may stop moving while its window's out of sight (this macOS can't keep it drawing)", self.url);
+            log::warn!("web page {}: it may stop moving while its window's out of sight (this macOS can't keep it drawing)", crate::logging::site(&self.url));
         }
         window.setContentView(Some(&view));
         window.orderFrontRegardless();

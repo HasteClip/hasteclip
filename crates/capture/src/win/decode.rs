@@ -342,9 +342,7 @@ impl Decoder {
                 match super::direct::Stream::open(path, &manager, low_latency) {
                     Ok(d) => Some(d),
                     Err(e) => {
-                        if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() {
-                            eprintln!("decoder: through the file reader ({e:#})");
-                        }
+                        log::debug!("decoder: through the file reader ({e:#})");
                         None
                     }
                 }
@@ -514,7 +512,7 @@ impl Decoder {
         };
         let nv12 = (shares_nv12(&self.gpu) && std::env::var_os("HASTECLIP_RGBA_FRAMES").is_none())
             .then(|| make(SurfaceFormat::Nv12 { bt601: false }, 1.5, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709))
-            .and_then(|r| r.inspect_err(|e| eprintln!("decoder: no small NV12 frames, RGBA instead: {e:#}")).ok());
+            .and_then(|r| r.inspect_err(|e| log::warn!("decoder: no small NV12 frames, RGBA instead: {e:#}")).ok());
         let small = match nv12 {
             Some(s) => s,
             None => make(SurfaceFormat::Rgba, 4.0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)?,
@@ -799,7 +797,7 @@ fn outputs(gpu: &Gpu, shared: bool, source: (u32, u32), size: (u32, u32), fps: f
     if nv12 {
         match surfaces(gpu, size.0, size.1, SurfaceFormat::Nv12 { bt601 }, count(1.5), false, true) {
             Ok(pool) => return Ok((Some(Arc::new(pool)), None)),
-            Err(e) => eprintln!("decoder: can't share NV12 frames, converting them: {e:#}"),
+            Err(e) => log::warn!("decoder: can't share NV12 frames, converting them: {e:#}"),
         }
     }
     let pool = if shared { Some(Arc::new(surfaces(gpu, size.0, size.1, SurfaceFormat::Rgba, count(4.0), true, true)?)) } else { None };
@@ -875,7 +873,7 @@ fn surfaces(gpu: &Gpu, width: u32, height: u32, format: SurfaceFormat, count: us
             let handle = fence.CreateSharedHandle(None, GENERIC_ALL.0, None)?;
             Ok((fence, handle))
         })()
-        .inspect_err(|e| eprintln!("decoder: no shared fence, waiting on the CPU instead: {e:#}"))
+        .inspect_err(|e| log::warn!("decoder: no shared fence, waiting on the CPU instead: {e:#}"))
         .ok()
     })
     .flatten();

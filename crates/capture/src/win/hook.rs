@@ -399,7 +399,7 @@ impl HookCapture {
             let end = match result {
                 Ok(()) => Ended { why: "stopped".to_owned(), kept_out: false },
                 Err(e) => {
-                    eprintln!("game hook: {e:#}");
+                    log::warn!("game hook: {e:#}");
                     Ended { why: format!("{e:#}"), kept_out: e.downcast_ref::<KeptOut>().is_some() }
                 }
             };
@@ -508,7 +508,7 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureR
             Some(([m1, m2], info))
         })();
         if let Some(found) = found {
-            eprintln!("game hook: ready in {:.1?}", began.elapsed());
+            log::info!("game hook: ready in {:.1?}", began.elapsed());
             break found;
         }
         if Instant::now() > deadline {
@@ -549,7 +549,7 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureR
     // starts, or OBS): its picture, until the hook starts over.
     let mut source: Option<Source> = opened.and_then(|_| Source::open(gpu, unsafe { &*hook_info }, window).ok().flatten());
     if let Some(s) = &source {
-        eprintln!("game hook: capturing {}×{} ({}), already running", s.cx, s.cy, s.kind());
+        log::info!("game hook: capturing {}×{} ({}), already running", s.cx, s.cy, s.kind());
     }
     // Nothing yet a few seconds in, from a hook that has a picture this
     // couldn't open: asking it to stop makes it start over. (Not one that's
@@ -584,7 +584,7 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureR
             && restarted != Some(s.number)
             && s.orphaned(pid)
         {
-            eprintln!("game hook: the window it copied the game from is gone (the game made it anew, as on a video restart, or is closing); starting it over on the window the game draws in now");
+            log::info!("game hook: the window it copied the game from is gone (the game made it anew, as on a video restart, or is closing); starting it over on the window the game draws in now");
             restarted = Some(s.number);
             let _ = unsafe { SetEvent(hook_stop.0) };
         }
@@ -599,7 +599,7 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureR
             opened = number;
             match Source::open(gpu, unsafe { &*hook_info }, window) {
                 Ok(Some(s)) => {
-                    eprintln!("game hook: capturing {}×{} ({}) after {:.1?}", s.cx, s.cy, s.kind(), began.elapsed());
+                    log::info!("game hook: capturing {}×{} ({}) after {:.1?}", s.cx, s.cy, s.kind(), began.elapsed());
                     source = Some(s);
                 }
                 // Gone already: the hook let go of it since and is starting
@@ -613,7 +613,7 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureR
                 Err(e) if !unsafe { (*hook_info).force_shmem } => {
                     // Likely on another graphics card than ours: through the
                     // CPU instead. Stopping makes the hook start over.
-                    eprintln!("game hook: {e:#}; trying shared memory");
+                    log::warn!("game hook: {e:#}; trying shared memory");
                     source = None;
                     unsafe { (*hook_info).force_shmem = true };
                     let _ = unsafe { SetEvent(hook_stop.0) };
@@ -652,7 +652,7 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureR
                             })
                         });
                         if let Some(e) = failed {
-                            eprintln!("game hook: {e:#}");
+                            log::warn!("game hook: {e:#}");
                         }
                     }
                     None => match s.copy(gpu, &quad, &slot_target, &picture, &mutexes) {
@@ -661,7 +661,7 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureR
                             unsafe { gpu.context.Flush() };
                         }
                         Ok(None) => {}
-                        Err(e) => eprintln!("game hook: {e:#}"),
+                        Err(e) => log::warn!("game hook: {e:#}"),
                     },
                 }
             }
@@ -930,7 +930,9 @@ impl LogPipe {
                         Ok(()) => {
                             if !stop2.load(Ordering::Relaxed) && !message.is_empty() {
                                 let text = String::from_utf8_lossy(&message);
-                                eprintln!("game hook: {}", text.trim_end_matches(['\0', '\n']));
+                                if let Some(text) = hook_said(text.trim_end_matches(['\0', '\n'])) {
+                                    log::info!("game hook: {text}");
+                                }
                             }
                             message.clear();
                         }
@@ -968,6 +970,26 @@ impl Drop for LogPipe {
             }
         }
     }
+}
+
+/// What the hook said, as the log has it: a game's swap chain (the hook
+/// says it each time it starts on one, fifteen lines of it) on one line,
+/// and not again while it's the same one (`None`).
+fn hook_said(text: &str) -> Option<String> {
+    static LAST_CHAIN: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let Some(rest) = text.strip_prefix("DXGI_SWAP_CHAIN_DESC:") else { return Some(text.to_owned()) };
+    let fields: Vec<String> = rest
+        .lines()
+        .filter_map(|l| l.trim().split_once(':'))
+        .map(|(k, v)| format!("{} {}", k.trim().trim_start_matches("BufferDesc."), v.trim()))
+        .collect();
+    let line = format!("swap chain: {}", fields.join(", "));
+    let mut last = LAST_CHAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *last == line {
+        return None;
+    }
+    *last = line.clone();
+    Some(line)
 }
 
 #[cfg(test)]

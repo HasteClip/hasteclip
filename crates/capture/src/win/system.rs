@@ -58,16 +58,16 @@ pub(crate) fn com_init() {
 /// ("Audio", "Capture": tasks Windows defines): it's woken on time even
 /// while a game keeps every core busy. For threads that mostly sleep: a
 /// thread that doesn't is held back by the scheduler. Lasts as long as the
-/// thread. `HASTECLIP_NO_MMCSS=1` leaves threads as they are. A failure
-/// goes to the log through [`crate::log_later`]: this is called from the
-/// threads that can't wait for stderr (audio, the frame pacer).
+/// thread. `HASTECLIP_NO_MMCSS=1` leaves threads as they are. A failure is
+/// logged (the logger never waits: this is called from the threads that
+/// can't, audio's and the frame pacer).
 pub(crate) fn multimedia_thread(task: &str) {
     if std::env::var_os("HASTECLIP_NO_MMCSS").is_some() {
         return;
     }
     let mut index = 0u32;
     if let Err(e) = unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(&windows::core::HSTRING::from(task), &mut index) } {
-        crate::eprintln_later!("thread priority ({task}): {e}");
+        log::warn!("thread priority ({task}): {e}");
     }
 }
 
@@ -178,9 +178,146 @@ pub(crate) fn connected_monitor(id: &str) -> Option<HMONITOR> {
     monitors().into_iter().find(|m| m.device == id).map(|m| m.handle)
 }
 
-/// The time of day, as the log's lines start with it.
-pub(crate) fn time_of_day() -> impl std::fmt::Display {
-    chrono::Local::now().format("%H:%M:%S")
+/// Each graphics card, for the log: its name, memory and driver version
+/// ("NVIDIA GeForce RTX 4060 Ti, 8.0 GB, driver 32.0.15.6614"), the one
+/// Windows lists first (what draws the desktop, usually) first.
+pub(crate) fn about_graphics_cards() -> Vec<String> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIDevice, IDXGIFactory1};
+    // SAFETY: plain DXGI queries.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return vec!["graphics cards: Windows wouldn't list them".into()] };
+    // Windows can list one card more than once (after its driver was
+    // reset or updated, its old entry stays till a restart): said once,
+    // with how many times it's listed.
+    struct Card {
+        /// Vendor, device, subsystem and revision: what it is.
+        id: (u32, u32, u32, u32),
+        line: String,
+        times: u32,
+    }
+    let mut cards: Vec<Card> = Vec::new();
+    for adapter in (0..).map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok()) {
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            continue;
+        }
+        let name = from_wide(&desc.Description);
+        // The driver's version, as Device Manager shows it.
+        let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.map_or_else(
+            |_| String::new(),
+            |v| {
+                let v = v as u64;
+                format!(", driver {}.{}.{}.{}", v >> 48, (v >> 32) & 0xFFFF, (v >> 16) & 0xFFFF, v & 0xFFFF)
+            },
+        );
+        let memory = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
+        let line = format!("graphics card: {name}, {memory:.1} GB{driver}");
+        let id = (desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision);
+        match cards.iter_mut().find(|c| c.id == id && c.line == line) {
+            Some(c) => c.times += 1,
+            None => cards.push(Card { id, line, times: 1 }),
+        }
+    }
+    cards.into_iter().map(|c| if c.times > 1 { format!("{} (Windows lists this card {} times)", c.line, c.times) } else { c.line }).collect()
+}
+
+/// Each display, for the log: its name, size, refresh rate, scale, how
+/// it's connected and whether HDR's on ("display \\.\DISPLAY1: DELL U2723QE,
+/// 3840×2160 at 59.94 Hz, 150% scale, main, DisplayPort, HDR off"). How
+/// it's connected matters: a display that sleeps over HDMI can go away as
+/// if unplugged (issue #34 asked).
+pub(crate) fn about_displays() -> Vec<String> {
+    use windows::Win32::Devices::Display::*;
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    // What Windows' display set-up says of each, by GDI name.
+    struct Known {
+        gdi: String,
+        name: String,
+        link: &'static str,
+        hz: Option<f64>,
+        hdr: Option<bool>,
+    }
+    let mut known: Vec<Known> = Vec::new();
+    let (mut paths_n, mut modes_n) = (0u32, 0u32);
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_n, &mut modes_n) }.is_ok() {
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); paths_n as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); modes_n as usize];
+        if unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut paths_n, paths.as_mut_ptr(), &mut modes_n, modes.as_mut_ptr(), None) }.is_ok() {
+            paths.truncate(paths_n as usize);
+            for p in &paths {
+                let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                        adapterId: p.sourceInfo.adapterId,
+                        id: p.sourceInfo.id,
+                    },
+                    ..Default::default()
+                };
+                if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
+                    continue;
+                }
+                let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                        size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                        adapterId: p.targetInfo.adapterId,
+                        id: p.targetInfo.id,
+                    },
+                    ..Default::default()
+                };
+                let named = unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } == 0;
+                let name = if named { from_wide(&target.monitorFriendlyDeviceName) } else { String::new() };
+                let link = match p.targetInfo.outputTechnology {
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI => "HDMI",
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL => "DisplayPort",
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS => "built in",
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI => "DVI",
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15 => "VGA",
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED => "UDI",
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST => "Miracast (wireless)",
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED => "an adapter (USB or dock)",
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL => "virtual",
+                    _ => "a connection Windows doesn't name",
+                };
+                let r = p.targetInfo.refreshRate;
+                let hz = (r.Denominator != 0).then(|| f64::from(r.Numerator) / f64::from(r.Denominator));
+                let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                        size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                        adapterId: p.targetInfo.adapterId,
+                        id: p.targetInfo.id,
+                    },
+                    ..Default::default()
+                };
+                // Bit 1: advanced colour (HDR) on.
+                let hdr = (unsafe { DisplayConfigGetDeviceInfo(&mut color.header) } == 0).then_some(unsafe { color.Anonymous.value } & 2 != 0);
+                known.push(Known { gdi: from_wide(&source.viewGdiDeviceName), name, link, hz, hdr });
+            }
+        }
+    }
+    monitors()
+        .into_iter()
+        .map(|m| {
+            let found = known.iter().find(|k| k.gdi == m.device);
+            let name = found.map(|k| k.name.as_str()).filter(|n| !n.is_empty()).map_or(String::new(), |n| format!(" {n},"));
+            let hz = match found.and_then(|k| k.hz) {
+                Some(hz) if (hz - hz.round()).abs() < 0.005 => format!("{hz:.0} Hz"),
+                Some(hz) => format!("{hz:.2} Hz"),
+                None => format!("{} Hz", m.hz),
+            };
+            let (mut dx, mut dy) = (0u32, 0u32);
+            let scale = unsafe { GetDpiForMonitor(m.handle, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.map_or(String::new(), |()| format!(", {}% scale", dx * 100 / 96));
+            let main = if m.primary { ", main" } else { "" };
+            let link = found.map_or(String::new(), |k| format!(", {}", k.link));
+            let hdr = match found.and_then(|k| k.hdr) {
+                Some(true) => ", HDR on",
+                Some(false) => ", HDR off",
+                None => "",
+            };
+            format!("display {}:{name} {}×{} at {hz}{scale}{main}{link}{hdr}", m.device, m.width, m.height)
+        })
+        .collect()
 }
 
 /// How many times the displays have turned back on after Windows turned them
@@ -210,9 +347,9 @@ pub(crate) fn display_wakes() -> u64 {
                 let data = (s as *const u8).add(std::mem::offset_of!(POWERBROADCAST_SETTING, Data));
                 let now = std::ptr::read_unaligned(data as *const u32);
                 match (STATE.swap(now, Ordering::AcqRel), now) {
-                    (was, 0) if was != 0 => eprintln!("{} the displays turned off", time_of_day()),
+                    (was, 0) if was != 0 => log::info!("the displays turned off"),
                     (0, now) if now != 0 => {
-                        eprintln!("{} the displays turned back on", time_of_day());
+                        log::info!("the displays turned back on");
                         WAKES.fetch_add(1, Ordering::AcqRel);
                     }
                     _ => {}
@@ -223,10 +360,10 @@ pub(crate) fn display_wakes() -> u64 {
     }
     unsafe extern "system" fn slept(_: *const c_void, kind: u32, _: *const c_void) -> u32 {
         match kind {
-            PBT_APMSUSPEND => eprintln!("{} the PC is going to sleep", time_of_day()),
+            PBT_APMSUSPEND => log::info!("the PC is going to sleep"),
             // Sent at every wake (and another one too when it's by a person).
             PBT_APMRESUMEAUTOMATIC => {
-                eprintln!("{} the PC woke up", time_of_day());
+                log::info!("the PC woke up");
                 WAKES.fetch_add(1, Ordering::AcqRel);
             }
             _ => {}
@@ -241,11 +378,11 @@ pub(crate) fn display_wakes() -> u64 {
         };
         let mut handle = std::ptr::null_mut();
         if let Err(e) = unsafe { PowerSettingRegisterNotification(&DISPLAY_STATE, DEVICE_NOTIFY_CALLBACK, recipient(told), &mut handle) }.ok() {
-            eprintln!("can't tell when the displays turn back on: {e}");
+            log::warn!("can't tell when the displays turn back on: {e}");
         }
         let mut handle = std::ptr::null_mut();
         if let Err(e) = unsafe { PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, recipient(slept), &mut handle) }.ok() {
-            eprintln!("can't tell when the PC sleeps: {e}");
+            log::warn!("can't tell when the PC sleeps: {e}");
         }
     });
     WAKES.load(Ordering::Acquire)
@@ -403,7 +540,7 @@ pub(crate) fn audio_session_pids() -> Vec<u32> {
         Ok(())
     })();
     if let Err(e) = result {
-        eprintln!("couldn't list audio sessions: {e}");
+        log::warn!("couldn't list audio sessions: {e}");
     }
     pids.sort_unstable();
     pids.dedup();

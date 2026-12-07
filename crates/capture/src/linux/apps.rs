@@ -386,7 +386,7 @@ fn follow(shared: &Shared, stop: &AtomicBool) {
                         drop(old);
                     }
                     Err(e) => {
-                        eprintln!("couldn't record {id}'s window: {e:#}");
+                        log::warn!("couldn't record {id}'s window: {e:#}");
                         failed.insert(w.id.clone(), Instant::now());
                     }
                 }

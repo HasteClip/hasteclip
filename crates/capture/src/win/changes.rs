@@ -224,7 +224,7 @@ impl Changes {
                         len
                     }
                     Err(e) => {
-                        eprintln!("game hook: no more room for looks: {e:#}");
+                        log::warn!("game hook: no more room for looks: {e:#}");
                         self.max_slots = len;
                         self.counted.4 += 1;
                         return None;
@@ -307,15 +307,16 @@ impl Changes {
         self.next = (i + 1) % self.ring.len();
     }
 
-    /// Every 5 s: how the looks went (`HASTECLIP_HOOK_LOG=1`), and, always,
-    /// how many weren't made because the graphics card was behind.
+    /// Every 5 s: how the looks went (`debug`: `HASTECLIP_LOG=win::changes=debug`
+    /// or `HASTECLIP_HOOK_LOG=1`), and, always, how many weren't made
+    /// because the graphics card was behind.
     fn say(&mut self) {
         let secs = self.counted.0.elapsed().as_secs_f64();
         if secs < 5.0 {
             return;
         }
-        if std::env::var_os("HASTECLIP_HOOK_LOG").is_some() {
-            eprintln!(
+        if log::log_enabled!(log::Level::Debug) {
+            log::debug!(
                 "game hook: {:.0} looks/s, {:.0} new pictures/s, {} comparisons unread, {} looks skipped (every slot waiting), up to {} waiting of {} slots, answers up to {:.0} ms",
                 self.counted.1 as f64 / secs,
                 self.counted.2 as f64 / secs,
@@ -327,7 +328,7 @@ impl Changes {
             );
         }
         if self.behind.0 > 0 {
-            eprintln!(
+            log::warn!(
                 "game hook: the graphics card is behind: {} looks not made in {secs:.0} s, a comparison took up to {:.0} ms to come back",
                 self.behind.0,
                 self.behind.1 * 1000.0

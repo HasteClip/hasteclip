@@ -49,7 +49,7 @@ pub fn integrate() {
     let old = home.join("icons/hicolor/scalable/apps").join(format!("{APP_ID}.svg"));
     wrote |= std::fs::remove_file(old).is_ok();
     if wrote {
-        eprintln!("added HasteClip to the desktop's apps ({})", desktop.display());
+        log::info!("added HasteClip to the desktop's apps ({})", desktop.display());
     }
 }
 
@@ -68,7 +68,7 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> bool {
     }
     let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, bytes));
     if let Err(e) = &written {
-        eprintln!("couldn't write {}: {e}", path.display());
+        log::warn!("couldn't write {}: {e}", path.display());
     }
     written.is_ok()
 }

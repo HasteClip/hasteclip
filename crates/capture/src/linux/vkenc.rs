@@ -294,7 +294,7 @@ impl Drop for Slot {
 fn check(gpu: &Arc<Gpu>) -> Result<()> {
     static CHECKED: OnceLock<Result<(), String>> = OnceLock::new();
     CHECKED
-        .get_or_init(|| check_now(gpu).inspect_err(|e| eprintln!("the card's video encoder (Vulkan Video) failed its check: {e:#}")).map_err(|e| format!("{e:#}")))
+        .get_or_init(|| check_now(gpu).inspect_err(|e| log::warn!("the card's video encoder (Vulkan Video) failed its check: {e:#}")).map_err(|e| format!("{e:#}")))
         .clone()
         .map_err(|e| anyhow!("it failed its check ({e})"))
 }
@@ -374,7 +374,7 @@ impl VkEncoder {
         check(&gpu)?;
         let enc = Self::open(width, height, fps, kbps, out, picture, export)?;
         if let Some(e) = &enc {
-            eprintln!("video encoder: {}", e.about);
+            log::info!("video encoder: {}", e.about);
         }
         Ok(enc)
     }
@@ -1023,7 +1023,7 @@ fn encode_frames(s: &Session, frames: Receiver<(Slot, i64)>, free: Sender<Slot>,
     let mut before: Option<Place> = None;
     let stop = |why: &anyhow::Error| {
         if !broken.swap(true, Ordering::Relaxed) {
-            eprintln!("video encoder (Vulkan Video) stopped: {why:#}");
+            log::error!("video encoder (Vulkan Video) stopped: {why:#}");
         }
     };
     loop {

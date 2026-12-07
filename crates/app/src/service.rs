@@ -241,7 +241,7 @@ impl CaptureService {
                 match cmd {
                     Cmd::Start(mode, settings) => {
                         if let Err(e) = recorder.start(mode, &settings) {
-                            eprintln!("starting {mode:?} failed: {e:#}");
+                            log::error!("couldn't start {}: {e:#}", mode.words());
                             let why = describe(&e);
                             send(&evt_tx, Evt::Error(if mode == Mode::Stream { format!("Couldn't go live: {why}") } else { why }));
                         }
@@ -254,15 +254,19 @@ impl CaptureService {
                         Ok(pending) => {
                             let evt_tx = evt_tx.clone();
                             thread::spawn(move || match pending.finish() {
-                                Ok(path) => send(&evt_tx, Evt::Saved(landed(path, details))),
+                                Ok(path) => {
+                                    let path = landed(path, details);
+                                    log::info!("clip saved: {}", path.display());
+                                    send(&evt_tx, Evt::Saved(path));
+                                }
                                 Err(e) => {
-                                    eprintln!("saving a clip failed: {e:#}");
+                                    log::error!("saving a clip failed: {e:#}");
                                     send(&evt_tx, Evt::Error(describe(&e)));
                                 }
                             });
                         }
                         Err(e) => {
-                            eprintln!("saving a clip failed: {e:#}");
+                            log::error!("saving a clip failed: {e:#}");
                             send(&evt_tx, Evt::Error(describe(&e)));
                         }
                     },
@@ -273,45 +277,58 @@ impl CaptureService {
                             Ok(pending) => {
                                 let evt_tx = evt_tx.clone();
                                 thread::spawn(move || match pending.finish().map_err(|e| e.to_string()).and_then(|img| crate::screenshot::save(&img, &dir, taken, options)) {
-                                    Ok((path, copied)) => send(&evt_tx, Evt::Shot(path, copied)),
+                                    Ok((path, copied)) => {
+                                        log::info!("screenshot saved: {}{}", path.display(), if copied { ", and copied" } else { "" });
+                                        send(&evt_tx, Evt::Shot(path, copied));
+                                    }
                                     Err(e) => {
-                                        eprintln!("taking a screenshot failed: {e}");
+                                        log::error!("taking a screenshot failed: {e}");
                                         send(&evt_tx, Evt::Notice(format!("Couldn't take the screenshot: {e}")));
                                     }
                                 });
                             }
                             Err(e) => {
-                                eprintln!("taking a screenshot failed: {e:#}");
+                                log::error!("taking a screenshot failed: {e:#}");
                                 send(&evt_tx, Evt::Notice(format!("Couldn't take the screenshot: {}", describe(&e))));
                             }
                         }
                     }
                     Cmd::UpdateVideo(video) => {
                         if !recorder.update_video(&video) {
+                            log::warn!("couldn't switch what's recorded while capturing: it's recorded from the next start");
                             send(&evt_tx, Evt::Notice("Couldn't switch what's recorded while capturing. Stop and start again to record it.".into()));
                         }
                     }
                     Cmd::ReplaySeconds(seconds) => recorder.set_replay_seconds(seconds),
                     Cmd::SetMic(id, device) => {
                         if !recorder.set_mic(&id, &device) {
-                            eprintln!("couldn't switch the microphone of {id} while capturing");
+                            log::warn!("couldn't switch the microphone of {id} while capturing");
                         }
                     }
                     Cmd::SetSources(sources) => {
                         if !recorder.set_sources(&sources) {
-                            eprintln!("couldn't add or take out audio sources while capturing");
+                            log::warn!("couldn't add or take out audio sources while capturing");
                         }
                     }
                     Cmd::SetBlend(looks, shape) => {
                         if !recorder.set_blend(looks, shape) {
-                            eprintln!("couldn't change frame blending while capturing");
+                            log::warn!("couldn't change frame blending while capturing");
                         }
                     }
                     Cmd::Stop(mode, dir, details) => {
                         match recorder.stop(mode, dir.as_deref()) {
-                            Ok(Some(path)) => send(&evt_tx, Evt::Saved(landed(path, details))),
+                            Ok(Some(path)) => {
+                                let named = landed(path.clone(), details);
+                                if named != path {
+                                    log::info!("recording named after what happened in the game: {}", named.display());
+                                }
+                                send(&evt_tx, Evt::Saved(named));
+                            }
                             Ok(None) => {}
-                            Err(e) => send(&evt_tx, Evt::Error(describe(&e))),
+                            Err(e) => {
+                                log::error!("stopping {} failed: {e:#}", mode.words());
+                                send(&evt_tx, Evt::Error(describe(&e)));
+                            }
                         }
                         send(&evt_tx, Evt::State(recorder.running()));
                     }
@@ -390,7 +407,7 @@ impl Drop for CaptureService {
     /// process doesn't exit mid-write.
     fn drop(&mut self) {
         let t = std::time::Instant::now();
-        eprintln!("quitting: stopping capture");
+        log::info!("quitting: stopping capture");
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(Cmd::Quit);
         }
@@ -408,9 +425,9 @@ impl Drop for CaptureService {
             }
             if thread.is_finished() {
                 let _ = thread.join();
-                eprintln!("quitting: capture stopped ({} ms)", t.elapsed().as_millis());
+                log::warn!("quitting: capture stopped ({} ms)", t.elapsed().as_millis());
             } else {
-                eprintln!("quitting: capture didn't stop within {} s; quitting anyway", limit.as_secs());
+                log::warn!("quitting: capture didn't stop within {} s; quitting anyway", limit.as_secs());
             }
         }
     }
@@ -431,7 +448,7 @@ pub(crate) fn landed(path: PathBuf, details: Details) -> PathBuf {
         match media::probe(&path) {
             Ok(info) => crate::moments::marks_at(info.duration, &details.marks),
             Err(e) => {
-                eprintln!("couldn't place the marks in {}: {e:#}", path.display());
+                log::warn!("couldn't place the marks in {}: {e:#}", path.display());
                 Vec::new()
             }
         }
@@ -458,7 +475,7 @@ fn named(path: PathBuf, details: Option<String>) -> PathBuf {
             Ok(()) => return to,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => thread::sleep(Duration::from_millis(100)),
             Err(e) => {
-                eprintln!("couldn't name {} after the game: {e}", path.display());
+                log::warn!("couldn't name {} after the game: {e}", path.display());
                 return path;
             }
         }

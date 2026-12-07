@@ -74,9 +74,7 @@ pub fn init(state: Option<&RenderState>, ctx: &egui::Context) {
             s.renderer.write().callback_resources.insert(scaler);
             // A picture waiting for it is drawn now.
             ctx.request_repaint();
-            if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() {
-                eprintln!("frame filter ready in {} ms", started.elapsed().as_millis());
-            }
+            log::debug!("frame filter ready in {} ms", started.elapsed().as_millis());
         })
         .expect("spawn frame filter thread");
 }
@@ -639,9 +637,7 @@ fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, target: wgpu:
         multiview_mask: None,
         cache: None,
     });
-    if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() {
-        eprintln!("frame filter pipeline ({target:?}) in {} ms", t0.elapsed().as_millis());
-    }
+    log::debug!("frame filter pipeline ({target:?}) in {} ms", t0.elapsed().as_millis());
     pipeline
 }
 

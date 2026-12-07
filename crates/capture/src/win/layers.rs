@@ -207,7 +207,7 @@ impl Feeds {
                     match CameraLayer::new(&self.gpu, device, *format, placement.is_hidden()) {
                         Ok(layer) => Feed::Camera { device: device.clone(), format: *format, layer },
                         Err(e) => {
-                            eprintln!("webcam layer: {e:#}");
+                            log::warn!("webcam layer: {e:#}");
                             continue;
                         }
                     }
@@ -216,14 +216,14 @@ impl Feeds {
                 LayerSource::Display { id, .. } => match CaptureFeed::start(&self.gpu, Target::Display(id.clone()), self.rate.clone()) {
                     Ok(display) => Feed::Display { id: id.clone(), display },
                     Err(e) => {
-                        eprintln!("display layer: {e:#}");
+                        log::warn!("display layer: {e:#}");
                         continue;
                     }
                 },
                 LayerSource::Window { app, hook, .. } => match WindowFeed::start(&self.gpu, app.clone(), hook.auto, self.rate.clone()) {
                     Ok(window) => Feed::Window { app: app.clone(), window },
                     Err(e) => {
-                        eprintln!("window layer: {e:#}");
+                        log::warn!("window layer: {e:#}");
                         continue;
                     }
                 },
@@ -232,7 +232,7 @@ impl Feeds {
                     match CaptureFeed::start(&self.gpu, Target::Browser(host), self.rate.clone()) {
                         Ok(page) => Feed::Browser { url: url.clone(), size: (*width, *height), css: css.clone(), page },
                         Err(e) => {
-                            eprintln!("browser layer: {e:#}");
+                            log::warn!("browser layer: {e:#}");
                             continue;
                         }
                     }
@@ -240,7 +240,7 @@ impl Feeds {
                 LayerSource::Picture { picture, .. } => match still_texture(&self.gpu, &picture.0) {
                     Ok(latest) => Feed::Still { of: Still::Picture(picture.clone()), latest },
                     Err(e) => {
-                        eprintln!("picture layer: {e:#}");
+                        log::warn!("picture layer: {e:#}");
                         continue;
                     }
                 },
@@ -258,7 +258,7 @@ impl Feeds {
                     match made {
                         Ok(feed) => feed,
                         Err(e) => {
-                            eprintln!("animated picture layer: {e:#}");
+                            log::warn!("animated picture layer: {e:#}");
                             continue;
                         }
                     }
@@ -266,7 +266,7 @@ impl Feeds {
                 LayerSource::Video { path, width, height, fps, looped, sound, placement, .. } => match VideoFeed::start(&self.gpu, path, (*width, *height), *fps, *looped, sound.clone(), !placement.hidden) {
                     Ok(video) => Feed::Video { path: path.clone(), size: (*width, *height), sound: sound.clone(), video },
                     Err(e) => {
-                        eprintln!("video layer {}: {e:#}", path.display());
+                        log::warn!("video layer {}: {e:#}", path.display());
                         continue;
                     }
                 },
@@ -276,7 +276,7 @@ impl Feeds {
                     match still_texture(&self.gpu, &image) {
                         Ok(latest) => Feed::Still { of: Still::Colour(*rgba), latest },
                         Err(e) => {
-                            eprintln!("colour layer: {e:#}");
+                            log::warn!("colour layer: {e:#}");
                             continue;
                         }
                     }
@@ -381,7 +381,7 @@ impl VideoFeed {
         thread::spawn(move || {
             system::com_init();
             if let Err(e) = play_video(&path, w, fps, sound, &latest2, &state2) {
-                eprintln!("video layer {}: {e:#}", path.display());
+                log::warn!("video layer {}: {e:#}", path.display());
             }
         });
         Ok(Self { latest, state })
@@ -413,7 +413,7 @@ fn play_video(path: &std::path::Path, width: u32, fps: f64, sound: Option<String
     let mut sound = sound.and_then(|id| match Sound::open(path, &id) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("video layer {}: no sound ({e:#})", path.display());
+            log::warn!("video layer {}: no sound ({e:#})", path.display());
             None
         }
     });
@@ -515,7 +515,7 @@ impl Sound {
         self.held = None;
         self.ended = false;
         if let Err(e) = self.reader.rewind() {
-            eprintln!("video sound: {e:#}");
+            log::warn!("video sound: {e:#}");
             self.ended = true;
         }
     }
@@ -538,7 +538,7 @@ impl Sound {
                         return;
                     }
                     Err(e) => {
-                        eprintln!("video sound: {e:#}");
+                        log::warn!("video sound: {e:#}");
                         self.ended = true;
                         return;
                     }
@@ -630,7 +630,7 @@ impl CaptureFeed {
                         // Once each time it's another reason.
                         let why = format!("{e:#}");
                         if said.as_ref() != Some(&why) {
-                            eprintln!("{name}: {why}");
+                            log::info!("{name}: {why}");
                             said = Some(why);
                         }
                         // Left out meanwhile, not its last picture.

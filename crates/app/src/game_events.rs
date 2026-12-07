@@ -142,7 +142,7 @@ impl Events {
                 for (dir, game) in valve_cfg_dirs() {
                     let on = if game == Game::Cs2 { valve.0 } else { valve.1 };
                     if let Err(e) = set_cfg(&dir, game, on) {
-                        eprintln!("game state config in {}: {e}", dir.display());
+                        log::warn!("game state config in {}: {e}", dir.display());
                     }
                 }
             });
@@ -398,7 +398,7 @@ fn serve_gsi(events: &Events) {
     let listener = match TcpListener::bind(("127.0.0.1", GSI_PORT)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("game state: can't listen on port {GSI_PORT}: {e}");
+            log::error!("game state: can't listen on port {GSI_PORT}: {e}");
             return;
         }
     };

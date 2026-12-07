@@ -67,7 +67,7 @@ pub(crate) fn render_video(job: &Job, dest: &Path, progress: &dyn Fn(f32)) -> Re
     let mut decoder = match Decoder::open(job.source, Output::Screen) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("export: VideoToolbox can't decode this clip ({e:#})");
+            log::warn!("export: VideoToolbox can't decode this clip ({e:#})");
             return Ok(false);
         }
     };
@@ -112,7 +112,7 @@ pub(crate) fn render_video(job: &Job, dest: &Path, progress: &dyn Fn(f32)) -> Re
         .into_iter()
         .filter_map(|(done, step)| done.then_some(step))
         .collect();
-    eprintln!(
+    log::info!(
         "export: decoded and encoded by VideoToolbox ({}), {}",
         if encoder.hardware() { "the media engine" } else { "its software encoder" },
         if steps.is_empty() { "frames as decoded".to_owned() } else { format!("{} by Metal", steps.join(", ")) }
@@ -764,11 +764,11 @@ unsafe extern "C-unwind" fn on_encoded(ctx: *mut c_void, _frame: *mut c_void, st
             let _ = sink.tx.send(e);
         }
         Some(Err(e)) => {
-            eprintln!("export: {e:#}");
+            log::warn!("export: {e:#}");
             sink.failed.store(true, Ordering::Relaxed);
         }
         None => {
-            eprintln!("export: VideoToolbox dropped a frame (error {status})");
+            log::warn!("export: VideoToolbox dropped a frame (error {status})");
             sink.failed.store(true, Ordering::Relaxed);
         }
     }

@@ -245,20 +245,20 @@ pub fn apply_queued() {
     if let Some((m, asset, restart)) = QUEUED.lock().ok().and_then(|mut q| q.take()) {
         // Silent when quitting: no window should pop up after the app is gone.
         if let Err(e) = m.wait_exit_then_apply_updates(&asset, !restart, restart, Vec::<String>::new()) {
-            eprintln!("couldn't install the update: {e}");
+            log::error!("couldn't install the update: {e}");
         }
     }
     #[cfg(target_os = "linux")]
     if let Some((unpacked, dir, restart)) = QUEUED.lock().ok().and_then(|mut q| q.take())
         && let Err(e) = crate::update_linux::apply(&unpacked, &dir, restart)
     {
-        eprintln!("couldn't install the update: {e:#}");
+        log::error!("couldn't install the update: {e:#}");
     }
     #[cfg(target_os = "macos")]
     if let Some((ready, app, restart)) = QUEUED.lock().ok().and_then(|mut q| q.take())
         && let Err(e) = crate::update_mac::apply(&ready, &app, restart)
     {
-        eprintln!("couldn't install the update: {e:#}");
+        log::error!("couldn't install the update: {e:#}");
     }
 }
 
@@ -271,6 +271,7 @@ fn run(m: velopack::UpdateManager, shared: Arc<Mutex<Shared>>, check_now: mpsc::
         ctx.request_repaint();
     };
     let mut wait = FIRST_CHECK_AFTER;
+    let mut told = Told::default();
     loop {
         let asked = match check_now.recv_timeout(wait) {
             Ok(()) => true,
@@ -288,16 +289,16 @@ fn run(m: velopack::UpdateManager, shared: Arc<Mutex<Shared>>, check_now: mpsc::
         set(Status::Checking);
         let update = match m.check_for_updates() {
             Ok(velopack::UpdateCheck::UpdateAvailable(info)) => {
-                eprintln!("{} update check: {} is out, downloading it", clock(), info.TargetFullRelease.Version);
+                log::info!("update check: {} is out, downloading it", info.TargetFullRelease.Version);
                 info
             }
             Ok(_) => {
-                eprintln!("{} update check: up to date ({})", clock(), m.get_current_version_as_string());
+                told.now(format!("up to date ({})", m.get_current_version_as_string()), false);
                 set(Status::UpToDate);
                 continue;
             }
             Err(e) => {
-                eprintln!("{} update check failed: {e}", clock());
+                told.now(format!("failed: {e}"), true);
                 set(Status::Failed(format!("Couldn't check for updates: {e}")));
                 wait = RETRY_AFTER;
                 continue;
@@ -325,7 +326,7 @@ fn run(m: velopack::UpdateManager, shared: Arc<Mutex<Shared>>, check_now: mpsc::
                 ctx.request_repaint();
             }
             Err(e) => {
-                eprintln!("{} update download failed: {e}", clock());
+                log::warn!("update download failed: {e}");
                 set(Status::Failed(format!("Couldn't download the update: {e}")));
                 wait = RETRY_AFTER;
             }
@@ -341,6 +342,7 @@ fn run_linux(dir: std::path::PathBuf, shared: Arc<Mutex<Shared>>, check_now: mps
         ctx.request_repaint();
     };
     let mut wait = FIRST_CHECK_AFTER;
+    let mut told = Told::default();
     loop {
         let asked = match check_now.recv_timeout(wait) {
             Ok(()) => true,
@@ -362,16 +364,16 @@ fn run_linux(dir: std::path::PathBuf, shared: Arc<Mutex<Shared>>, check_now: mps
         let current = env!("CARGO_PKG_VERSION");
         let release = match crate::update_linux::check(current) {
             Ok(Some(r)) => {
-                eprintln!("{} update check: {} is out, downloading it", clock(), r.version);
+                log::info!("update check: {} is out, downloading it", r.version);
                 r
             }
             Ok(None) => {
-                eprintln!("{} update check: up to date ({current})", clock());
+                told.now(format!("up to date ({current})"), false);
                 set(Status::UpToDate);
                 continue;
             }
             Err(e) => {
-                eprintln!("{} update check failed: {e:#}", clock());
+                told.now(format!("failed: {e:#}"), true);
                 set(Status::Failed(format!("Couldn't check for updates: {e:#}")));
                 wait = RETRY_AFTER;
                 continue;
@@ -387,7 +389,7 @@ fn run_linux(dir: std::path::PathBuf, shared: Arc<Mutex<Shared>>, check_now: mps
                 ctx.request_repaint();
             }
             Err(e) => {
-                eprintln!("{} update download failed: {e:#}", clock());
+                log::warn!("update download failed: {e:#}");
                 set(Status::Failed(format!("Couldn't download the update: {e:#}")));
                 wait = RETRY_AFTER;
             }
@@ -403,6 +405,7 @@ fn run_mac(app: std::path::PathBuf, shared: Arc<Mutex<Shared>>, check_now: mpsc:
         ctx.request_repaint();
     };
     let mut wait = FIRST_CHECK_AFTER;
+    let mut told = Told::default();
     loop {
         let asked = match check_now.recv_timeout(wait) {
             Ok(()) => true,
@@ -424,16 +427,16 @@ fn run_mac(app: std::path::PathBuf, shared: Arc<Mutex<Shared>>, check_now: mpsc:
         let current = env!("CARGO_PKG_VERSION");
         let release = match crate::update_mac::check(current) {
             Ok(Some(r)) => {
-                eprintln!("{} update check: {} is out, downloading it", clock(), r.version);
+                log::info!("update check: {} is out, downloading it", r.version);
                 r
             }
             Ok(None) => {
-                eprintln!("{} update check: up to date ({current})", clock());
+                told.now(format!("up to date ({current})"), false);
                 set(Status::UpToDate);
                 continue;
             }
             Err(e) => {
-                eprintln!("{} update check failed: {e:#}", clock());
+                told.now(format!("failed: {e:#}"), true);
                 set(Status::Failed(format!("Couldn't check for updates: {e:#}")));
                 wait = RETRY_AFTER;
                 continue;
@@ -448,7 +451,7 @@ fn run_mac(app: std::path::PathBuf, shared: Arc<Mutex<Shared>>, check_now: mpsc:
                 ctx.request_repaint();
             }
             Err(e) => {
-                eprintln!("{} update download failed: {e:#}", clock());
+                log::warn!("update download failed: {e:#}");
                 set(Status::Failed(format!("Couldn't download the update: {e:#}")));
                 wait = RETRY_AFTER;
             }
@@ -456,8 +459,22 @@ fn run_mac(app: std::path::PathBuf, shared: Arc<Mutex<Shared>>, check_now: mpsc:
     }
 }
 
-/// The time of day, for the log.
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-fn clock() -> String {
-    chrono::Local::now().format("%H:%M:%S").to_string()
+/// What the update checks found, told in the log when it's unlike what the
+/// one before found: a check every so often, a failed one tried again every
+/// few minutes, said each time, filled a long session's log (one for every
+/// two minutes GitHub answered 403 for an hour, in issue #127's).
+#[derive(Default)]
+struct Told(capture::logging::Changes<String>);
+
+impl Told {
+    #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(dead_code))]
+    fn now(&mut self, found: String, failed: bool) {
+        use capture::logging::Change;
+        let level = if failed { log::Level::Warn } else { log::Level::Info };
+        match self.0.now(found.clone()) {
+            Change::Same => {}
+            Change::First => log::log!(level, "update check: {found}"),
+            Change::From(was, before) => log::log!(level, "update check: {found} (before this: {was}, {before})"),
+        }
+    }
 }

@@ -272,13 +272,13 @@ pub(crate) fn acquire(id: &str) -> Result<Arc<Screen>> {
     }
     // Should reading the screen directly fail, the portal may still work.
     let direct = if x11::session() {
-        Screen::start_direct(id, x11::Grab::open, x11::run).inspect_err(|e| eprintln!("X11 screen capture: {e:#}; trying the desktop portal")).ok()
+        Screen::start_direct(id, x11::Grab::open, x11::run).inspect_err(|e| log::warn!("X11 screen capture: {e:#}; trying the desktop portal")).ok()
     } else if wlr::available() {
-        Screen::start_direct(id, wlr::Grab::open, wlr::run).inspect_err(|e| eprintln!("Wayland screen copy: {e:#}; trying the desktop portal")).ok()
+        Screen::start_direct(id, wlr::Grab::open, wlr::run).inspect_err(|e| log::warn!("Wayland screen copy: {e:#}; trying the desktop portal")).ok()
     } else if kwin::available() {
-        Screen::start_kwin(id).inspect_err(|e| eprintln!("KDE screen stream: {e:#}; trying the desktop portal")).ok()
+        Screen::start_kwin(id).inspect_err(|e| log::warn!("KDE screen stream: {e:#}; trying the desktop portal")).ok()
     } else if mutter::available() {
-        Screen::start_mutter(id).inspect_err(|e| eprintln!("GNOME screen stream: {e:#}; trying the desktop portal")).ok()
+        Screen::start_mutter(id).inspect_err(|e| log::warn!("GNOME screen stream: {e:#}; trying the desktop portal")).ok()
     } else {
         None
     };
@@ -804,7 +804,7 @@ fn take_dmabuf(card: &gpu::Gpu, st: &mut StreamState, latest: &Latest, fd: i64, 
             }
             Err(e) => {
                 if !std::mem::replace(&mut st.failed, true) {
-                    eprintln!("can't take the picture on the graphics card: {e:#}");
+                    log::warn!("can't take the picture on the graphics card: {e:#}");
                 }
                 return;
             }

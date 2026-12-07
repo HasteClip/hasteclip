@@ -68,7 +68,7 @@ impl Registered {
                 let _ = tx;
                 return Ok(Self { mgr: None, portal: None, quick: Some(quick), ctx, active: Vec::new(), ids, presses, from: None, errors: Vec::new() });
             }
-            eprintln!("the desktop has no GlobalShortcuts portal: shortcuts only work while an X11 app is focused");
+            log::info!("the desktop has no GlobalShortcuts portal: shortcuts only work while an X11 app is focused");
         }
         let mgr = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
         // The shortcut with this id was pressed: save the clip (or take the
@@ -83,6 +83,8 @@ impl Registered {
                     ShortcutAction::Screenshot => quick.screenshot(),
                     _ => false,
                 };
+                // Whether a press arrived at all (a game can keep it from us).
+                log::info!("shortcut pressed: {}{}", action.label(), secs.map_or(String::new(), |s| format!(" (last {s} s)")));
                 let _ = tx.lock().unwrap().send((action, saved));
                 wake.request_repaint();
             }
@@ -103,7 +105,7 @@ impl Registered {
         }));
         #[cfg(windows)]
         if !crate::key_hook::start(Box::new(move |id| press(id))) {
-            eprintln!("couldn't install the keyboard hook: shortcuts may not work while some games are focused");
+            log::warn!("couldn't install the keyboard hook: shortcuts may not work while some games are focused");
         }
         Ok(Self {
             mgr: Some(mgr),
@@ -182,6 +184,12 @@ impl Registered {
             if let Some(quick) = self.quick.clone() {
                 self.portal = Some(crate::portal_shortcuts::Portal::bind(list, wanted.clone(), ours, self.ctx.clone(), quick));
             }
+        }
+        // What's registered, and what couldn't be, said when it changes.
+        let names: Vec<String> = self.active.iter().map(|(hk, a)| format!("{} {hk}", a.label())).chain(valid.iter().map(|(hk, a)| format!("{} {hk} (by the desktop)", a.label()))).collect();
+        log::info!("shortcuts: {}", if names.is_empty() { "none".to_owned() } else { names.join(", ") });
+        for (action, why) in &self.errors {
+            log::warn!("shortcut {} ({}): {why}", action.label(), wanted.get(*action));
         }
         let _ = valid;
         if let Ok(mut ids) = self.ids.lock() {

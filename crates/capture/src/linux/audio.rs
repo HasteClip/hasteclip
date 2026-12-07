@@ -395,7 +395,7 @@ fn run(sources: Vec<(AudioSource, Arc<SourceFeed>, Arc<Channel>)>, ready: &mpsc:
                                 c._listener = listener;
                             }
                             Err(e) => {
-                                eprintln!("audio source \"{}\": {e:#}", c.source.name);
+                                log::warn!("audio source \"{}\": {e:#}", c.source.name);
                                 c.channel.set_status(SourceStatus::Unavailable);
                             }
                         }
@@ -418,7 +418,7 @@ fn run(sources: Vec<(AudioSource, Arc<SourceFeed>, Arc<Channel>)>, ready: &mpsc:
                             relink(&core, &graph.borrow(), c, &[]);
                         }
                         Err(e) => {
-                            eprintln!("audio source \"{}\": {e:#}", c.source.name);
+                            log::warn!("audio source \"{}\": {e:#}", c.source.name);
                             c.channel.set_status(SourceStatus::Unavailable);
                         }
                     }
@@ -447,7 +447,7 @@ fn start_capture(core: &pw::core::CoreRc, source: AudioSource, feed: Arc<SourceF
             Some(Capture { source, feed, channel, stream, _listener: listener, links: HashMap::new() })
         }
         Err(e) => {
-            eprintln!("audio source \"{}\": {e:#}", source.name);
+            log::warn!("audio source \"{}\": {e:#}", source.name);
             channel.set_status(SourceStatus::Unavailable);
             None
         }
@@ -657,7 +657,7 @@ fn relink(core: &pw::core::CoreRc, g: &Graph, c: &mut Capture, app_ids: &[String
             Ok(link) => {
                 c.links.insert((out_port, in_port), link);
             }
-            Err(e) => eprintln!("audio source \"{}\": couldn't link: {e}", c.source.name),
+            Err(e) => log::warn!("audio source \"{}\": couldn't link: {e}", c.source.name),
         }
     }
 }
@@ -784,7 +784,7 @@ pub(crate) fn list_devices() -> AudioDevices {
     let g = match snapshot() {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("PipeWire: {e:#}");
+            log::warn!("PipeWire: {e:#}");
             return AudioDevices::default();
         }
     };

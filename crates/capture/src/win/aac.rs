@@ -89,7 +89,7 @@ impl AacEncoder {
     pub(crate) fn push(&mut self, samples: &[f32]) -> Vec<AacPacket> {
         let mut out = Vec::new();
         if let Err(e) = self.feed(samples, &mut out) {
-            eprintln!("AAC encoder: {e:#}");
+            log::warn!("AAC encoder: {e:#}");
         }
         out
     }
@@ -140,7 +140,7 @@ impl AacEncoder {
             Ok(())
         })();
         if let Err(e) = drained {
-            eprintln!("AAC encoder: {e:#}");
+            log::warn!("AAC encoder: {e:#}");
         }
         out
     }

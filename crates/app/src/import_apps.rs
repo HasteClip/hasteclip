@@ -1357,7 +1357,7 @@ pub fn import(clips: &[Found], lib: &Path, mode: Mode, per_game: bool, progress:
                 // Noted as each comes in: a crash part way doesn't bring
                 // the same clips in again next time.
                 if let Err(e) = save_ledger(lib, &ledger) {
-                    crate::logfile::tell(&format!("import: couldn't note what was imported: {e}"));
+                    log::warn!("import: couldn't note what was imported: {e}");
                 }
                 done.added.push(path);
             }
@@ -1366,12 +1366,12 @@ pub fn import(clips: &[Found], lib: &Path, mode: Mode, per_game: bool, progress:
                 break;
             }
             Err(Failed::DiskFull) => {
-                crate::logfile::tell(&format!("import: the drive is full; stopped at {}", clip.path.display()));
+                log::error!("import: the drive is full; stopped at {}", clip.path.display());
                 done.disk_full = true;
                 break;
             }
             Err(Failed::One(e)) => {
-                crate::logfile::tell(&format!("import: {} not imported: {e}", clip.path.display()));
+                log::warn!("import: {} not imported: {e}", clip.path.display());
                 done.failed.push((clip.path.clone(), e));
             }
         }
@@ -1419,7 +1419,7 @@ fn import_one(clip: &Found, dir: &Path, mode: Mode, progress: &Progress, cancel:
     // Moving to another drive: the original goes only now, its copy whole
     // and checked byte for byte (`copy_file`).
     if moving && let Err(e) = std::fs::remove_file(&clip.path) {
-        crate::logfile::tell(&format!("import: copied {} but couldn't remove the original: {e}", clip.path.display()));
+        log::warn!("import: copied {} but couldn't remove the original: {e}", clip.path.display());
     }
     Ok(Some(dest))
 }

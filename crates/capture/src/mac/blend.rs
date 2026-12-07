@@ -264,7 +264,7 @@ impl Blender {
                     self.slots.len() - 1
                 }
                 Err(e) => {
-                    crate::eprintln_later!("frame blending: {e:#}");
+                    log::warn!("frame blending: {e:#}");
                     return None;
                 }
             },
@@ -319,7 +319,7 @@ impl Blender {
             }
             Ok(())
         }) {
-            crate::eprintln_later!("frame blending: {e:#}");
+            log::warn!("frame blending: {e:#}");
         }
     }
 
@@ -368,7 +368,7 @@ impl Blender {
                 Some(Arc::new(Buffer(out)))
             }
             Err(e) => {
-                crate::eprintln_later!("frame blending: {e:#}");
+                log::warn!("frame blending: {e:#}");
                 None
             }
         }
@@ -621,11 +621,14 @@ struct Source {
     /// Its pictures a second, lately (which source's are told).
     rate: Rate,
     stats: SourceStats,
+    /// Its blending summed up for the log.
+    rates: crate::rates::Rates,
 }
 
 impl Source {
     fn new(id: u64, name: String, pictures: Option<Arc<super::layers::Pictures>>, mix: Option<Mix>, phase: f64, next: i64) -> Self {
-        Self { id, name, pictures, mix, shown: true, phase, next, timed: false, held: None, last_taken: None, up: None, seen: 0, different: 0, rate: Rate::default(), stats: SourceStats::new() }
+        let rates = crate::rates::Rates::new(if id == 0 { "the main capture".to_owned() } else { name.clone() });
+        Self { id, name, pictures, mix, shown: true, phase, next, timed: false, held: None, last_taken: None, up: None, seen: 0, different: 0, rate: Rate::default(), stats: SourceStats::new(), rates }
     }
 }
 
@@ -798,11 +801,11 @@ impl StreamOut {
                 match scaled.and_then(|m| Ok(encoder.0.encode(m.ready()?, n, fps))) {
                     Ok(true) => {}
                     Ok(false) => skipped += 1,
-                    Err(e) => crate::eprintln_later!("stream: {e:#}"),
+                    Err(e) => log::warn!("stream: {e:#}"),
                 }
             }
             if skipped > 0 {
-                eprintln!("stream: its encoder couldn't take {skipped} frames");
+                log::warn!("stream: its encoder couldn't take {skipped} frames");
             }
             encoder.0.finish();
         })?;
@@ -830,7 +833,7 @@ impl StreamOut {
             let _ = t.join();
         }
         if self.dropped > 0 {
-            eprintln!("stream: {} frames left out, it was busy", self.dropped);
+            log::warn!("stream: {} frames left out, it was busy", self.dropped);
         }
     }
 }
@@ -1012,7 +1015,7 @@ impl BlendPacer {
             crate::count_skipped(1);
             self.skipped += 1;
             if self.skipped.is_power_of_two() {
-                crate::eprintln_later!("video encoder is behind: {} frames skipped so far", self.skipped);
+                log::warn!("video encoder is behind: {} frames skipped so far", self.skipped);
             }
         }
         self.report.frame(late, steps, gpu, free, !encoded, &self.encoder.0);
@@ -1100,7 +1103,7 @@ impl BlendPacer {
                 match mix_like(self.sources[0].mix.as_ref(), size) {
                     Ok(m) => self.sources[i].mix = Some(m),
                     Err(e) => {
-                        crate::eprintln_later!("frame blending of {}: {e:#}", self.sources[i].name);
+                        log::warn!("frame blending of {}: {e:#}", self.sources[i].name);
                         self.sources[i].mix = None;
                     }
                 }
@@ -1131,7 +1134,7 @@ impl BlendPacer {
                 continue;
             }
             let s = self.sources.remove(i);
-            crate::eprintln_later!("frame blending: {} isn't shown, no longer blended", s.name);
+            log::info!("frame blending: {} isn't shown, no longer blended", s.name);
             if let Some(p) = &s.pictures {
                 p.blend_as(None);
             }
@@ -1146,7 +1149,7 @@ impl BlendPacer {
             // between its own.
             let main = &self.sources[0];
             let mut s = Source::new(id, name, Some(pictures.clone()), None, main.phase, main.next);
-            crate::eprintln_later!("frame blending: {} shown, blended on its own", s.name);
+            log::info!("frame blending: {} shown, blended on its own", s.name);
             let newest = pictures.get();
             if let Some((_, n)) = &newest {
                 s.seen = *n;
@@ -1214,7 +1217,7 @@ impl BlendPacer {
         self.follow_due = true;
         crate::blending(self.fps, looks);
         crate::blend_sources(self.sources.iter().filter(|s| s.shown).count(), self.told);
-        crate::eprintln_later!("{}", if looks > 1 { format!("frame blending: {looks} looks a frame from now on") } else { "frame blending: off from now on".to_owned() });
+        log::info!("{}", if looks > 1 { format!("frame blending: {looks} looks a frame from now on") } else { "frame blending: off from now on".to_owned() });
     }
 
     /// The stream started or stopped, if the session says so. A stopped
@@ -1230,10 +1233,10 @@ impl BlendPacer {
     }
 }
 
-/// What the blending saw, printed every few seconds (to the log), a line
-/// for each source the frames showed (see [`SourceStats`]). Written by
-/// another thread, as on Windows: the pacer has a few milliseconds between
-/// pictures.
+/// What the blending saw, counted every few seconds for each source the
+/// frames showed (see [`SourceStats`]; summed up in the log by
+/// `crate::rates`, whose lines another thread writes: the pacer has a few
+/// milliseconds between pictures).
 struct BlendStats {
     since: Instant,
 }
@@ -1271,29 +1274,28 @@ impl BlendStats {
         Self { since: Instant::now() }
     }
 
-    /// Every few seconds: a line for each source the frames showed, then
-    /// it counts afresh.
+    /// Every few seconds: each source the frames showed is counted into
+    /// its summary for the log, then it counts afresh.
     fn log(&mut self, sources: &mut [Source], looks: u32) {
         let gone = self.since.elapsed();
         if gone < Duration::from_secs(5) {
             return;
         }
-        let kind = if looks == 1 { "frame timing" } else { "frame blending" };
         for s in sources.iter_mut() {
             let st = std::mem::replace(&mut s.stats, SourceStats::new());
-            if st.frames == 0 {
-                continue;
-            }
-            let who = if s.id == 0 { format!("{kind}: the screen") } else { format!("{kind} of {}: it", s.name) };
-            crate::eprintln_later!(
-                "{who} showed {:.0} pictures/s; {looks} looks per frame, {}-{} different pictures in each, {:.0}% of frames with {looks}; {} pictures too late, over {} frames",
-                st.pictures as f64 / gone.as_secs_f64(),
-                st.fewest,
-                st.most,
-                st.full as f64 * 100.0 / st.frames as f64,
-                st.late,
-                st.frames
-            );
+            let window = crate::rates::Window {
+                secs: gone.as_secs_f64(),
+                pictures: st.pictures,
+                frames: st.frames,
+                full: st.full,
+                fewest: st.fewest,
+                most: st.most,
+                late: st.late,
+                waited: None,
+                caught_up: 0,
+                behind: 0.0,
+            };
+            s.rates.add(window, looks);
         }
         *self = Self::new();
     }
@@ -1313,7 +1315,7 @@ struct Steps {
 }
 
 /// Where frames wait, logged for every 5 s in which frames were skipped
-/// (every 5 s with `HASTECLIP_ENCODE_LOG=1`), as on Windows, so a log from a
+/// (every 5 s at `debug`: `HASTECLIP_ENCODE_LOG=1`), as on Windows, so a log from a
 /// Mac that can't keep up says what it's short of: how late frames were made
 /// and how long making one took, and which of its steps the slowest one's
 /// time went to; how long after a blended frame was closed the graphics card
@@ -1337,7 +1339,7 @@ struct EncodeReport {
 impl EncodeReport {
     fn new() -> Self {
         Self {
-            verbose: std::env::var_os("HASTECLIP_ENCODE_LOG").is_some(),
+            verbose: log::log_enabled!(log::Level::Debug),
             since: Instant::now(),
             frames: 0,
             late_max: 0.0,
@@ -1375,7 +1377,8 @@ impl EncodeReport {
         let (held, held_most, held_count) = encoder.held();
         if self.verbose || self.skipped > 0 {
             let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-            crate::eprintln_later!(
+            log::log!(
+                if self.skipped > 0 { log::Level::Warn } else { log::Level::Debug },
                 "encode: {} frames; closed up to {:.1} ms late, making one took up to {:.1} ms (mixing {:.1}, compositor {:.1}, encoder {:.1}); blended frames made by the GPU up to {:.1} ms after closing, a picture took up to {:.1} ms to add; encoder held frames {:.1} ms avg, {:.1} max; fewest free places {}; skipped {}",
                 self.frames,
                 self.late_max * 1000.0,

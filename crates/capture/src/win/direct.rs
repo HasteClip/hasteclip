@@ -593,10 +593,10 @@ unsafe fn try_open_decoder(
             let set = mft.cast::<ICodecAPI>().and_then(|api| {
                 api.SetValue(&CODECAPI_AVLowLatencyMode, &windows::Win32::System::Variant::VARIANT::from(1u32))
             });
-            if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() {
+            if log::log_enabled!(log::Level::Debug) {
                 match set {
-                    Ok(()) => eprintln!("decoder: low-latency mode"),
-                    Err(e) => eprintln!("decoder: no low-latency mode ({e})"),
+                    Ok(()) => log::debug!("decoder: low-latency mode"),
+                    Err(e) => log::debug!("decoder: no low-latency mode ({e})"),
                 }
             }
         }

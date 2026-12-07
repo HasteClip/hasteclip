@@ -78,7 +78,7 @@ impl App {
                         Some(Arc::new(p))
                     }
                     Err(e) => {
-                        eprintln!("image source {}: {e:#}", path.display());
+                        log::warn!("image source {}: {e:#}", path.display());
                         None
                     }
                 },

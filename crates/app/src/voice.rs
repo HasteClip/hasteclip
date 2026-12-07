@@ -199,7 +199,7 @@ mod detector {
                         *problem.lock().unwrap() = None;
                     }
                     Err(e) => {
-                        eprintln!("voice: can't listen: {e}");
+                        log::error!("voice: can't listen: {e}");
                         *problem.lock().unwrap() = Some(e);
                         continue;
                     }
@@ -238,7 +238,7 @@ mod detector {
                 })
             })()
             .map_err(|e| format!("the voice model didn't load: {e}"))?;
-            eprintln!("voice: listening for \"HasteClip that\" (model loaded in {} ms)", started.elapsed().as_millis());
+            log::info!("voice: listening for \"HasteClip that\" (model loaded in {} ms)", started.elapsed().as_millis());
             Ok(models)
         }
 
@@ -266,8 +266,8 @@ mod detector {
         sure: usize,
         /// When the phrase was last heard (a clip saved).
         said_at: Option<f64>,
-        /// `HASTECLIP_DEBUG_VOICE=1`: the loudest sample and the surest
-        /// frame since they were last logged, and when that was.
+        /// The loudest sample and the surest frame since they were last
+        /// logged (`debug`), and when that was.
         peak: f32,
         best: f32,
         logged_at: f64,
@@ -286,23 +286,24 @@ mod detector {
         snippet_at: f64,
     }
 
-    /// `HASTECLIP_VOICE_TRACE=1`: every frame's confidence, to see why a take wasn't heard.
+    /// Every frame's confidence, to see why a take wasn't heard
+    /// (`HASTECLIP_LOG=voice=trace`, or `HASTECLIP_VOICE_TRACE=1`).
     fn trace() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("HASTECLIP_VOICE_TRACE").is_some())
+        log::log_enabled!(log::Level::Trace)
     }
 
+    /// The loudest sound and the surest frame every 2 s
+    /// (`HASTECLIP_LOG=voice=debug`, or `HASTECLIP_DEBUG_VOICE=1`).
     fn debug() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("HASTECLIP_DEBUG_VOICE").is_some())
+        log::log_enabled!(log::Level::Debug)
     }
 
     impl Drop for Listening {
         fn drop(&mut self) {
             if let Some((path, samples)) = self.dump.take() {
                 match write_wav(&path, &samples, RATE) {
-                    Ok(()) => eprintln!("voice: {:.1} s of what was heard written to {}", samples.len() as f64 / RATE as f64, path.display()),
-                    Err(e) => eprintln!("voice: couldn't write {}: {e}", path.display()),
+                    Ok(()) => log::info!("voice: {:.1} s of what was heard written to {}", samples.len() as f64 / RATE as f64, path.display()),
+                    Err(e) => log::warn!("voice: couldn't write {}: {e}", path.display()),
                 }
             }
         }
@@ -420,13 +421,13 @@ mod detector {
                 match self.frame(models) {
                     Ok(Some(p)) => said |= self.judge(p),
                     Ok(None) => {}
-                    Err(e) => eprintln!("voice: {e}"),
+                    Err(e) => log::warn!("voice: {e}"),
                 }
                 self.pending.drain(..HOP);
             }
             self.keep_snippet();
             if debug() && self.clock - self.logged_at >= 2.0 {
-                eprintln!("voice: {:.0} s, loudest {:.1} dB, surest {:.2}", self.clock, 20.0 * self.peak.max(1e-9).log10(), self.best);
+                log::debug!("voice: {:.0} s, loudest {:.1} dB, surest {:.2}", self.clock, 20.0 * self.peak.max(1e-9).log10(), self.best);
                 (self.peak, self.best, self.logged_at) = (0.0, 0.0, self.clock);
             }
             said
@@ -465,14 +466,14 @@ mod detector {
             self.best = self.best.max(p);
             self.sure = if p >= THRESHOLD { self.sure + 1 } else { 0 };
             if trace() {
-                eprintln!("voice: t={:.2} p={p:.2} sure={}", self.clock, self.sure);
+                log::trace!("voice: t={:.2} p={p:.2} sure={}", self.clock, self.sure);
             }
             self.watch_burst(p);
             if self.sure < NEED || self.said_at.is_some_and(|t| self.clock - t < QUIET_AFTER) {
                 return false;
             }
             self.said_at = Some(self.clock);
-            eprintln!("voice: heard \"HasteClip that\"");
+            log::info!("voice: heard \"HasteClip that\"");
             self.note(Kind::Fired, self.burst.unwrap_or(p));
             true
         }

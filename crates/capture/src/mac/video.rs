@@ -510,7 +510,7 @@ impl StreamCtl {
             c.fps = fps;
         }
         if let (_, Err(e)) = self.set_up() {
-            eprintln!("can't look at the screen {fps} times a second: {e:#}");
+            log::warn!("can't look at the screen {fps} times a second: {e:#}");
         }
     }
 
@@ -535,7 +535,7 @@ impl StreamCtl {
         thread::spawn(move || loop {
             let (tried, done) = me.set_up();
             if let Err(e) = done {
-                eprintln!("can't put the screen into the frame another way: {e:#}");
+                log::warn!("can't put the screen into the frame another way: {e:#}");
             }
             let mut c = me.ctl.lock().unwrap();
             if c.wanted == tried {
@@ -711,7 +711,7 @@ impl Picture {
                         true
                     }
                     Err(e) => {
-                        eprintln!("can't switch to recording the screen: {e:#}");
+                        log::warn!("can't switch to recording the screen: {e:#}");
                         false
                     }
                 }
@@ -935,7 +935,7 @@ fn follow_apps(
                             held = false;
                         }
                         Err(e) => {
-                            eprintln!("can't record {app}'s window: {e:#}");
+                            log::warn!("can't record {app}'s window: {e:#}");
                             failed = Some(w.id);
                         }
                     },
@@ -951,7 +951,7 @@ fn follow_apps(
             // Not tried again until it changes size.
             shown = Some((win.width, win.height));
             if let Err(e) = ctl.show_window((win.width, win.height)) {
-                eprintln!("can't fit the window to the recording: {e:#}");
+                log::warn!("can't fit the window to the recording: {e:#}");
             }
         }
         // The setting changed while nothing listed is open.
@@ -1110,7 +1110,7 @@ impl Frames {
             Ok(g) => Some(g),
             // The screen still records, as ScreenCaptureKit makes it.
             Err(e) => {
-                eprintln!("no compositor: {e:#}");
+                log::warn!("no compositor: {e:#}");
                 None
             }
         };
@@ -1202,7 +1202,7 @@ impl Frames {
                                 b
                             }
                             Err(e) => {
-                                eprintln!("compositor: {e:#}");
+                                log::warn!("compositor: {e:#}");
                                 screen
                             }
                         }

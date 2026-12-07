@@ -52,7 +52,7 @@ impl BrowserHost {
         let (window2, stop2) = (window.clone(), stop.clone());
         thread::spawn(move || {
             if let Err(e) = run(&url, width.max(16), height.max(16), &css, &window2, &stop2) {
-                eprintln!("browser source {url}: {e:#}");
+                log::warn!("web page {}: {e:#}", crate::logging::site(&url));
             }
             window2.store(0, Ordering::Release);
         });
