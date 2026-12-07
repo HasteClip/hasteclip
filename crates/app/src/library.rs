@@ -399,10 +399,11 @@ impl App {
     /// here, for good, the clips staying in the library from the cloud.
     pub(crate) fn delete_as(&mut self, paths: &[PathBuf], how: Deleting) {
         let permanently = how == Deleting::Download || self.settings.delete_permanently;
-        // Where the player goes if its clip goes: the next clip in what's
-        // shown, else the one before.
+        // Where the player goes if its clip goes: the next clip it steps to
+        // (in what's shown, in its order), else the one before.
         let after = self.viewer.as_ref().map(|v| v.clip().to_path_buf()).filter(|c| paths.contains(c)).map(|current| {
-            let shown: Vec<&clips::Clip> = self.clips.iter().filter(|c| self.library_filter.matches(c, &self.collections, &self.links)).collect();
+            let steps = self.steps(&current);
+            let shown: Vec<&clips::Clip> = steps.iter().map(|&i| &self.clips[i]).collect();
             let at = shown.iter().position(|c| c.path == current);
             let left = |c: &&&clips::Clip| !paths.contains(&c.path);
             at.and_then(|i| shown[i + 1..].iter().find(left).or_else(|| shown[..i].iter().rev().find(left))).map(|c| c.path.clone())
