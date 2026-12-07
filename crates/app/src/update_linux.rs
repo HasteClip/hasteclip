@@ -178,11 +178,11 @@ pub fn pending(dir: &Path) -> Option<(PathBuf, String)> {
 pub fn apply_pending_at_launch() -> bool {
     let Some(dir) = install_dir() else { return false };
     let Some((unpacked, version)) = pending(&dir) else { return false };
-    eprintln!("installing version {version}, downloaded last time");
+    log::info!("installing version {version}, downloaded last time");
     match apply(&unpacked, &dir, true) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("couldn't install the update: {e:#}");
+            log::error!("couldn't install the update: {e:#}");
             false
         }
     }

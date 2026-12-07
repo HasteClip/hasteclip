@@ -131,6 +131,6 @@ fn save_state(state: &State) {
     );
     let written = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, text));
     if let Err(e) = written.with_context(|| format!("couldn't save {}", file.display())) {
-        eprintln!("{e:#}");
+        log::warn!("desktop portal: {e:#}");
     }
 }

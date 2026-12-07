@@ -6,6 +6,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
+log = { version = "0.4", features = ["std"] }
 serde_json = "1.0.151"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 rubato = "5.0.1"

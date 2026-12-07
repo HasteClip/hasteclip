@@ -193,7 +193,7 @@ impl Feeds {
             match self.start(&l.source) {
                 Ok(Some(feed)) => self.feeds.push((l.id, feed)),
                 Ok(None) => {}
-                Err(e) => eprintln!("layer {}: {e:#}", l.id),
+                Err(e) => log::warn!("layer {}: {e:#}", l.id),
             }
         }
         for (id, feed) in self.feeds.iter_mut() {
@@ -449,7 +449,7 @@ impl Capture {
                         // Once each time it's another reason.
                         let why = format!("{e:#}");
                         if said.as_ref() != Some(&why) {
-                            eprintln!("{name}: {why}");
+                            log::info!("{name}: {why}");
                             said = Some(why);
                         }
                         pictures2.forget();
@@ -647,7 +647,7 @@ impl VideoFeed {
         let (pictures2, bt6012, state2, path) = (pictures.clone(), bt601.clone(), state.clone(), path.to_owned());
         thread::spawn(move || {
             if let Err(e) = play_video(&path, sound, &pictures2, &bt6012, &state2) {
-                eprintln!("video layer {}: {e:#}", path.display());
+                log::warn!("video layer {}: {e:#}", path.display());
             }
         });
         Self { pictures, bt601, state }
@@ -679,7 +679,7 @@ fn play_video(path: &Path, sound: Option<String>, pictures: &Pictures, bt601: &A
     let mut sound = sound.and_then(|id| match Sound::open(path, &id) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("video layer {}: no sound ({e:#})", path.display());
+            log::warn!("video layer {}: no sound ({e:#})", path.display());
             None
         }
     });
@@ -958,7 +958,7 @@ impl Sound {
         match SoundReader::open(&self.path) {
             Ok(r) => self.reader = r,
             Err(e) => {
-                eprintln!("video sound: {e:#}");
+                log::warn!("video sound: {e:#}");
                 self.ended = true;
             }
         }
@@ -982,7 +982,7 @@ impl Sound {
                         return;
                     }
                     Err(e) => {
-                        eprintln!("video sound: {e:#}");
+                        log::warn!("video sound: {e:#}");
                         self.ended = true;
                         return;
                     }

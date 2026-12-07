@@ -238,7 +238,7 @@ fn generate(key: u64, video: &Path) -> (Option<egui::ColorImage>, Option<Duratio
         if !jpg.exists() {
             let _ = std::fs::create_dir_all(cache_dir());
             if let Err(e) = shrink_picture(video, &jpg) {
-                eprintln!("couldn't make a thumbnail of {}: {e}", video.display());
+                log::warn!("couldn't make a thumbnail of {}: {e}", video.display());
             }
         }
         return (load(&jpg), None);

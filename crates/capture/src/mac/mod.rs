@@ -71,6 +71,31 @@ pub(crate) fn display_pixels(id: Option<&str>) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w as u32, h as u32))
 }
 
+/// Each display, for the log: its id, size in pixels and points, refresh
+/// rate, and which is the main one ("display 1: 3024×1964 pixels (1512×982
+/// points), 120 Hz, main"). From Core Graphics, which needs no permission.
+pub(crate) fn about_displays() -> Vec<String> {
+    use objc2_core_graphics::{CGDisplayBounds, CGDisplayMode, CGGetActiveDisplayList, CGMainDisplayID};
+    let mut ids = [0u32; 16];
+    let mut n = 0u32;
+    if unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n) } != objc2_core_graphics::CGError::Success {
+        return vec!["displays: macOS wouldn't list them".into()];
+    }
+    let main = CGMainDisplayID();
+    ids[..n as usize]
+        .iter()
+        .map(|&d| {
+            let id = d.to_string();
+            let mode = display_mode(Some(&id));
+            let (w, h) = (CGDisplayMode::pixel_width(mode.as_deref()), CGDisplayMode::pixel_height(mode.as_deref()));
+            let hz = CGDisplayMode::refresh_rate(mode.as_deref());
+            let points = CGDisplayBounds(d).size;
+            let main = if d == main { ", main" } else { "" };
+            format!("display {id}: {w}×{h} pixels ({:.0}×{:.0} points), {hz:.0} Hz{main}", points.width, points.height)
+        })
+        .collect()
+}
+
 /// How many times a second a display shows a new picture, by id (`None`:
 /// the main display). Nothing on it changes faster, so ScreenCaptureKit
 /// never delivers more different pictures than this, whatever a game draws.

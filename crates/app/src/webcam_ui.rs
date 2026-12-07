@@ -598,7 +598,7 @@ impl App {
             let saved = self.settings.camera_controls.entry(device.clone()).or_default();
             for (id, value) in &set {
                 if let Err(e) = capture::webcam::set_camera_control(&device, *id, *value) {
-                    eprintln!("camera setting: {e:#}");
+                    log::warn!("camera setting: {e:#}");
                 }
                 // Kept only while it isn't the camera's default.
                 match panel.controls.iter().find(|c| c.id == *id) {
@@ -1084,7 +1084,7 @@ impl App {
             let saved = self.settings.camera_controls.entry(device.clone()).or_default();
             for (id, value) in &set {
                 if let Err(e) = capture::webcam::set_camera_control(&device, *id, *value) {
-                    eprintln!("camera setting: {e:#}");
+                    log::warn!("camera setting: {e:#}");
                 }
                 // Kept only while it isn't the camera's default.
                 match panel.controls.iter().find(|c| c.id == *id) {

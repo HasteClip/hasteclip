@@ -142,3 +142,22 @@ mod tests {
         assert!(Arc::ptr_eq(&sound, &kept.sound(to, &[0], || panic!("decoded again"))));
     }
 }
+
+/// A clip being opened, for the log: what it is and how big ("opening
+/// ~/Videos/clip.mp4 in the player: 4 h 2 min, 1920×1080 at 60 fps, H.264
+/// 50000 kb/s, 3 sound tracks, 12.30 GB"): a clip that freezes the player
+/// is often one unlike the rest (issue #39's was 4 hours long).
+pub fn log_opening(what: &str, path: &Path, info: &ClipInfo) {
+    let size = std::fs::metadata(path).map_or_else(|_| "size not known".to_owned(), |m| capture::logging::Bytes(m.len()).to_string());
+    let rate = info.video_kbps.map_or(String::new(), |k| format!(" {k} kb/s"));
+    log::info!(
+        "opening {} in the {what}: {}, {}×{} at {:.0} fps, {:?}{rate}, {} sound tracks, {size}",
+        path.display(),
+        capture::logging::Ago(std::time::Duration::from_secs_f64(info.duration.max(0.0))),
+        info.width,
+        info.height,
+        info.fps,
+        info.codec,
+        info.audio.len()
+    );
+}

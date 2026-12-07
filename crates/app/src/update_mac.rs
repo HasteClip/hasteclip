@@ -235,11 +235,11 @@ fn bundle_version(app: &Path) -> Option<String> {
 pub fn apply_pending_at_launch() -> bool {
     let Some(app) = install_dir() else { return false };
     let Some((ready, version)) = pending(&app) else { return false };
-    eprintln!("installing version {version}, downloaded last time");
+    log::info!("installing version {version}, downloaded last time");
     match apply(&ready, &app, true) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("couldn't install the update: {e:#}");
+            log::error!("couldn't install the update: {e:#}");
             false
         }
     }

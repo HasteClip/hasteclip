@@ -35,7 +35,7 @@ static WRITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 pub fn save(img: &capture::StillImage, dir: &Path, taken: chrono::NaiveDateTime, o: Options) -> Result<(PathBuf, bool), String> {
     let copied = o.copy
         && crate::share::copy_image(img.width, img.height, rgba(img))
-            .map_err(|e| eprintln!("couldn't copy the screenshot: {e}"))
+            .map_err(|e| log::warn!("couldn't copy the screenshot: {e}"))
             .is_ok();
     std::fs::create_dir_all(dir).map_err(|e| format!("couldn't make its folder: {e}"))?;
     let name = format!("screenshot_{}.{}", taken.format("%Y-%m-%d_%H-%M-%S"), o.format.ext());

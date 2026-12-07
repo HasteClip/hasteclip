@@ -59,7 +59,7 @@ impl CursorLayer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(&mut self, gpu: &Gpu, quad: &Quad, latest: &Latest, target: &ID3D11RenderTargetView, window: HWND, pid: u32, size: (u32, u32)) {
         if let Err(e) = self.try_draw(gpu, quad, latest, target, window, pid, size) {
-            eprintln!("cursor: {e:#}");
+            log::warn!("cursor: {e:#}");
         }
     }
 
@@ -72,7 +72,7 @@ impl CursorLayer {
     pub(crate) fn draw_on_screen(&mut self, gpu: &Gpu, quad: &Quad, latest: &Latest, target: &ID3D11RenderTargetView, origin: (i32, i32), display: (u32, u32), size: (u32, u32)) {
         let scale = (size.0 as f32 / display.0.max(1) as f32, size.1 as f32 / display.1.max(1) as f32);
         if let Err(e) = self.try_place(gpu, quad, latest, target, POINT { x: origin.0, y: origin.1 }, scale, size) {
-            eprintln!("cursor: {e:#}");
+            log::warn!("cursor: {e:#}");
         }
     }
 

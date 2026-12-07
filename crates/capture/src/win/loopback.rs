@@ -53,6 +53,17 @@ enum Target {
     Endpoint(String),
 }
 
+impl std::fmt::Display for Target {
+    /// As the log says it: "process 16292 and what it started".
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Target::Include(pid) => write!(f, "process {pid} and what it started"),
+            Target::Exclude(pid) => write!(f, "all but process {pid} and what it started"),
+            Target::Endpoint(id) => write!(f, "device {id}"),
+        }
+    }
+}
+
 /// One running process-loopback capture.
 struct Stream {
     stop: Arc<AtomicBool>,
@@ -73,7 +84,7 @@ impl Stream {
                 Ok((client, capture)) => {
                     let _ = ready_tx.send(Ok(()));
                     if let Err(e) = pump(&client, &capture, &feed, &stop2) {
-                        eprintln!("audio capture {target:?} ended: {e}");
+                        log::warn!("audio capture {target:?} ended: {e}");
                     }
                     unsafe {
                         let _ = client.Stop();
@@ -168,7 +179,7 @@ fn process_client(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IAudioClient>
         .map_err(|_| anyhow!("starting process audio capture from a {there} COM thread panicked"))?;
     match again {
         Ok(client) => {
-            eprintln!("audio capture: Windows started process audio capture from a {there} COM thread, having refused from a {here} one: {refused}");
+            log::warn!("audio capture: Windows started process audio capture from a {there} COM thread, having refused from a {here} one: {refused}");
             Ok(client.0.cast()?)
         }
         Err(e) => Err(anyhow!("{} (asked from a {here} COM thread), nor from a {there} one: {e}", not_started(&refused))),
@@ -516,7 +527,8 @@ fn sync_taps(taps: &mut [Tap], start: fn(Target, Arc<SourceFeed>) -> Result<Stre
                     let mut alike: Vec<&str> = tree.iter().map(|p| p.exe.as_str()).filter(|e| !stem.is_empty() && e.to_lowercase().contains(&stem)).collect();
                     alike.sort_unstable();
                     alike.dedup();
-                    log_change(tap, format!("waiting: no process runs {bundle_id} (similar names running: {alike:?})"));
+                    let alike = if alike.is_empty() { String::new() } else { format!(" (running with a name like it: {})", alike.join(", ")) };
+                    log_change(tap, format!("waiting: no process runs {bundle_id}{alike}"));
                     continue;
                 }
                 roots.into_iter().map(Target::Include).collect()
@@ -604,15 +616,14 @@ fn sync_taps(taps: &mut [Tap], start: fn(Target, Arc<SourceFeed>) -> Result<Stre
         let live = !tap.streams.is_empty()
             || (matches!(tap.source.kind, SourceKind::Desktop { .. }) || crate::sources::is_own_app(&tap.source.kind, own_app.as_deref())) && tap.failed.is_empty();
         tap.channel.set_status(if live { SourceStatus::Live } else { SourceStatus::Unavailable });
-        let mut capturing: Vec<String> = tap.streams.keys().map(|t| format!("{t:?}")).collect();
+        let mut capturing: Vec<String> = tap.streams.keys().map(|t| t.to_string()).collect();
         capturing.sort_unstable();
-        let mut failed: Vec<String> = tap.failed.keys().map(|t| format!("{t:?}")).collect();
+        let mut failed: Vec<String> = tap.failed.keys().map(|t| t.to_string()).collect();
         failed.sort_unstable();
-        let what = match &tap.source.kind {
-            SourceKind::App { bundle_id } => format!("app {bundle_id}"),
-            other => format!("{other:?}"),
-        };
-        log_change(tap, format!("{} ({what}): capturing {capturing:?}, failed {failed:?}", if live { "live" } else { "unavailable" }));
+        let what = tap.source.kind.describe();
+        let capturing = if capturing.is_empty() { "nothing".to_owned() } else { capturing.join("; ") };
+        let failed = if failed.is_empty() { String::new() } else { format!("; couldn't capture {}", failed.join("; ")) };
+        log_change(tap, format!("{} ({what}): capturing {capturing}{failed}", if live { "live" } else { "unavailable" }));
     }
 }
 
@@ -629,7 +640,7 @@ fn started(tap: &mut Tap, target: Target, child: Arc<SourceFeed>, outcome: Resul
             let error = format!("{e:#}");
             let last = tap.failed.remove(&target);
             if last.as_ref().is_none_or(|(_, said)| *said != error) {
-                eprintln!("audio source \"{}\": {error}", tap.source.name);
+                log::warn!("audio source \"{}\": {error}", tap.source.name);
             }
             tap.failed.insert(target, (Retry::after(last.map(|(retry, _)| retry), Instant::now()), error));
         }
@@ -668,7 +679,7 @@ fn change_taps(taps: &mut Vec<Tap>, change: TapChange) {
 /// Log what a source is doing when it changes (a line a second otherwise).
 fn log_change(tap: &mut Tap, line: String) {
     if tap.logged != line {
-        eprintln!("{} audio source \"{}\": {line}", chrono::Local::now().format("%H:%M:%S"), tap.source.name);
+        log::info!("audio source \"{}\": {line}", tap.source.name);
         tap.logged = line;
     }
 }

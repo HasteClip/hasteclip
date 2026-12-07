@@ -223,7 +223,6 @@ impl Capture for Session {
             let setup = Setup { fps: r.fps, kbps: r.kbps, hardware: self.hardware, stream: Some(i) };
             let encoder = Encoder::stream(w as usize, h as usize, setup, self.writer_tx.clone())?;
             outs.push(StreamOut::start(every, self.size, (w as usize, h as usize), r.fps, encoder)?);
-            eprintln!("stream: VideoToolbox at {w}×{h}, {} fps, {} kb/s", r.fps, r.kbps);
         }
         *self.ctl.stream.lock().unwrap_or_else(PoisonError::into_inner) = Some(outs);
         Ok(())
@@ -344,7 +343,7 @@ impl Session {
         let (Some(audio), Some(changes)) = (self.audio.as_mut(), &self.mix_changes) else { return false };
         let (added, gone) = audio.set_sources(sources, live);
         for source in gone {
-            eprintln!("audio source \"{}\": taken out while capturing", source.name);
+            log::info!("audio source \"{}\": taken out while capturing", source.name);
             let _ = changes.send(MixChange::Remove(source.id));
         }
         for (source, feed) in added {
@@ -354,13 +353,13 @@ impl Session {
                     Some(OwnTrack { tx, late: true })
                 }
                 Err(e) => {
-                    eprintln!("audio source \"{}\": its own track couldn't start: {e:#}", source.name);
+                    log::warn!("audio source \"{}\": its own track couldn't start: {e:#}", source.name);
                     self.tracks.not_started(&source);
                     None
                 }
             });
             let into = if track.is_some() { "into the mix and a track of its own" } else { "into the mix" };
-            eprintln!("audio source \"{}\": added while capturing, {into}", source.name);
+            log::info!("audio source \"{}\": added while capturing, {into}", source.name);
             let input = MixInput { channel: live.channel(&source.id), id: source.id, feed, in_mix: source.in_mix, track };
             let _ = changes.send(MixChange::Add(input));
         }
@@ -382,7 +381,7 @@ impl Session {
             match Blender::new(self.size.0, self.size.1, shutter.frames_open()) {
                 Ok(b) => Mix::Blend(b),
                 Err(e) => {
-                    eprintln!("frame blending couldn't change: {e:#}");
+                    log::warn!("frame blending couldn't change: {e:#}");
                     return false;
                 }
             }
@@ -710,7 +709,7 @@ impl Tap {
     }
 
     fn say(&self, line: &str) {
-        eprintln!("{} audio source \"{}\": {line}", chrono::Local::now().format("%H:%M:%S"), self.source.name);
+        log::info!("audio source \"{}\": {line}", self.source.name);
     }
 
     /// Stop its stream: it's Off.
@@ -1088,6 +1087,14 @@ impl Encoder {
             if !constant {
                 set(kVTCompressionPropertyKey_AverageBitRate, &CFNumber::new_i64(bitrate));
             }
+            log::info!(
+                "video encoder for {}: VideoToolbox H.264 ({}), {width}×{height} at {} fps, {} kb/s{}",
+                if s.stream.is_some() { "a stream" } else { "the capture" },
+                if s.hardware { "hardware only" } else { "hardware where it can" },
+                s.fps,
+                s.kbps,
+                if constant { ", constant" } else { "" }
+            );
             if s.stream.is_some() && !constant {
                 let limits = CFArray::<CFNumber>::from_retained_objects(&[CFNumber::new_i64(bitrate / 8), CFNumber::new_f64(1.0)]);
                 set(kVTCompressionPropertyKey_DataRateLimits, limits.as_ref());
@@ -1124,7 +1131,7 @@ impl Encoder {
                 // No callback comes for a frame refused outright.
                 sink.in_flight.fetch_sub(1, Ordering::Relaxed);
                 sink.held().since.pop_back();
-                crate::eprintln_later!("VideoToolbox encode error {status}");
+                log::warn!("VideoToolbox encode error {status}");
             }
         }
         true
@@ -1195,7 +1202,7 @@ unsafe extern "C-unwind" fn on_encoded(
                     let _ = tx.send(writer::Command::Media(Media::Stream(frame)));
                 }
             }
-            Err(e) => crate::eprintln_later!("stream: {e:#}"),
+            Err(e) => log::warn!("stream: {e:#}"),
         }
         return;
     }

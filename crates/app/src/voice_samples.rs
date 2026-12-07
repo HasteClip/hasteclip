@@ -147,10 +147,10 @@ pub fn save_new(kind: Kind, score: f32, moment: Option<f32>, samples: &[f32]) {
     })();
     match result {
         Ok(()) => {
-            eprintln!("voice: kept a {kind:?} snippet (score {score:.2}) to review");
+            log::info!("voice: kept a {kind:?} snippet (score {score:.2}) to review");
             prune();
         }
-        Err(e) => eprintln!("voice: couldn't keep a snippet: {e}"),
+        Err(e) => log::warn!("voice: couldn't keep a snippet: {e}"),
     }
 }
 
@@ -182,7 +182,7 @@ pub fn save_meta(meta: &Meta) {
         && let Ok(bytes) = serde_json::to_vec_pretty(meta)
         && let Err(e) = std::fs::write(json, bytes)
     {
-        eprintln!("voice: couldn't save a verdict: {e}");
+        log::warn!("voice: couldn't save a verdict: {e}");
     }
 }
 

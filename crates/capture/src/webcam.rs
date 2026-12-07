@@ -461,7 +461,7 @@ pub(crate) fn apply_remembered(device: &str) {
     let (first, rest): (Vec<_>, Vec<_>) = saved.into_iter().partition(|(id, _)| kind_first(*id));
     for (id, value) in first {
         if let Err(e) = set_camera_control(device, id, value) {
-            eprintln!("camera setting {id:#x}: {e:#}");
+            log::warn!("camera setting {id:#x}: {e:#}");
         }
     }
     // The rest, unless the switches just set leave them doing nothing (a
@@ -473,7 +473,7 @@ pub(crate) fn apply_remembered(device: &str) {
             continue;
         }
         if let Err(e) = set_camera_control(device, id, value) {
-            eprintln!("camera setting {id:#x}: {e:#}");
+            log::warn!("camera setting {id:#x}: {e:#}");
         }
     }
 }

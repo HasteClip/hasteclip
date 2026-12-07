@@ -63,16 +63,16 @@ fn not_installed(exe: &std::path::Path) -> Option<&'static str> {
 pub fn new_install() -> bool {
     let Ok(exe) = std::env::current_exe() else { return true };
     if let Some(why) = not_installed(&exe) {
-        crate::logfile::tell(&format!("Not starting with the computer yet: {why}"));
+        log::info!("Not starting with the computer yet: {why}");
         return false;
     }
     if !crate::tray::available() {
-        crate::logfile::tell("Not starting with the computer: there's no tray here to start in");
+        log::info!("Not starting with the computer: there's no tray here to start in");
         return true;
     }
     match imp::set(true, &exe) {
-        Ok(()) => eprintln!("A new install: \"{}\" is on", label()),
-        Err(e) => crate::logfile::tell(&format!("Couldn't start with the computer: {e}")),
+        Ok(()) => log::info!("A new install: \"{}\" is on", label()),
+        Err(e) => log::warn!("Couldn't start with the computer: {e}"),
     }
     true
 }

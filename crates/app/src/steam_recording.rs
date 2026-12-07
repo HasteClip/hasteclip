@@ -166,7 +166,7 @@ impl Watcher {
         let next = match live {
             None => {
                 if let Some(dir) = was {
-                    crate::logfile::tell(&format!("Steam stopped recording into {}", dir.display()));
+                    log::info!("Steam stopped recording into {}", dir.display());
                 }
                 None
             }
@@ -175,7 +175,7 @@ impl Watcher {
                 // Its game's name, once per recording.
                 let app_id = game_id(&dir);
                 let game = app_id.as_ref().and_then(|id| crate::import_apps::steam_game_names().remove(id));
-                crate::logfile::tell(&format!("Steam is recording {} into {}", game.as_deref().or(app_id.as_deref()).unwrap_or("a game"), dir.display()));
+                log::info!("Steam is recording {} into {}", game.as_deref().or(app_id.as_deref()).unwrap_or("a game"), dir.display());
                 Some((dir, Recording { game }))
             }
         };

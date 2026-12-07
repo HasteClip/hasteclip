@@ -280,7 +280,7 @@ fn works(codec: Codec) -> bool {
     let ok = child.wait().is_ok_and(|s| s.success()) && frames_ok;
     if !ok {
         let why = errors.join().unwrap_or_default();
-        eprintln!("video encoder {} didn't work: {}", codec.ffmpeg_name(), why_encoder_failed(&why));
+        log::warn!("video encoder {} didn't work: {}", codec.ffmpeg_name(), why_encoder_failed(&why));
     }
     ok
 }
@@ -336,12 +336,12 @@ impl Video {
             // No AV1 encoder works here: H.264, at the bitrate that keeps the
             // same detail, rather than no recording.
             Err(e) if s.codec == crate::VideoCodec::Av1 => {
-                eprintln!("{e:#}: recording H.264");
+                log::warn!("{e:#}: recording H.264");
                 (encoder(crate::VideoCodec::H264, s.encoder)?, crate::VideoCodec::Av1.equivalent_kbps(s.video_bitrate_kbps, crate::VideoCodec::H264))
             }
             Err(e) => return Err(e),
         };
-        eprintln!("video encoder: {} ({}x{} at {} fps)", codec.label(), width, height, s.fps);
+        log::info!("video encoder: {} ({}x{} at {} fps)", codec.label(), width, height, s.fps);
         let gop = crate::keyframe_every(s.fps);
         let args = codec.args((width, height), (width, height), s.fps, kbps.max(100), gop, false);
         Self::spawn(codec, args, s.fps, None, out)
@@ -353,7 +353,7 @@ impl Video {
         let kbps = kbps.max(100);
         let args = codec.args(input, output, fps, kbps, fps.max(1) * 2, true);
         let encoder = Self::spawn(codec, args, fps, Some(rendition), out)?;
-        eprintln!("stream: {} at {}x{}, {fps} fps, {kbps} kb/s", codec.label(), output.0, output.1);
+        log::info!("stream: {} at {}x{}, {fps} fps, {kbps} kb/s", codec.label(), output.0, output.1);
         Ok(encoder)
     }
 
@@ -384,7 +384,7 @@ impl Video {
             if let Err(e) = read_video(stdout, codec, fps, &sent, &out, stream) {
                 let detail = errors.join().unwrap_or_default();
                 let what = if stream.is_some() { "the stream's video encoder" } else { "video encoder" };
-                eprintln!("{what} ({}) stopped: {e:#}{}", codec.ffmpeg_name(), detail.map(|d| format!("\n{d}")).unwrap_or_default());
+                log::error!("{what} ({}) stopped: {e:#}{}", codec.ffmpeg_name(), detail.map(|d| format!("\n{d}")).unwrap_or_default());
             }
         })?;
         Ok(Self { tx: Some(tx), spare, spare_tx, feeder: Some(feeder), reader: Some(reader), child })
@@ -606,7 +606,7 @@ pub(crate) fn spawn_aac(track: usize, bitrate: u32, rx: Receiver<TrackBlock>, ou
     Ok(thread::Builder::new().name("aac".into()).spawn(move || {
         if let Err(e) = read_aac(stdout, track, &sound, &out) {
             let detail = errors.join().unwrap_or_default();
-            eprintln!("audio encoder stopped: {e:#}{}", detail.map(|d| format!("\n{d}")).unwrap_or_default());
+            log::error!("audio encoder stopped: {e:#}{}", detail.map(|d| format!("\n{d}")).unwrap_or_default());
         }
         let _ = feeder.join();
         let _ = child.wait();

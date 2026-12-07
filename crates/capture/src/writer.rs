@@ -723,6 +723,7 @@ impl Asked {
 /// starting with silence up to its first packet if it starts after the
 /// clip does.
 fn write_clip(out: &Path, items: &[(f64, Media)], layout: &Layout, roles: &[Role], fps: u32) -> Result<PathBuf> {
+    let began = Instant::now();
     let Some((start, _)) = items.iter().find(|(_, m)| matches!(m, Media::Video { key: true, .. })) else {
         bail!("no buffered footage yet — give it a second");
     };
@@ -736,7 +737,8 @@ fn write_clip(out: &Path, items: &[(f64, Media)], layout: &Layout, roles: &[Role
             first[*track] = Some(first[*track].map_or(packet.frame, |f| f.min(packet.frame)));
         }
     }
-    let (layout, place) = file_layout(layout, roles, &clip_tracks(roles, &sound));
+    let picks = clip_tracks(roles, &sound);
+    let (layout, place) = file_layout(layout, roles, &picks);
     let mut pads = silence_before(&first, &place, (start * RATE as f64).round() as i64);
     let mut w = FileWriter::create(out, &layout, *start, fps, false)?;
     // The file opens at its first picture (on Windows and Linux): the
@@ -761,6 +763,16 @@ fn write_clip(out: &Path, items: &[(f64, Media)], layout: &Layout, roles: &[Role
         w.append_audio(k, &p)?;
     }
     w.finish()?;
+    let end = items.iter().rev().find_map(|(t, m)| matches!(m, Media::Video { .. }).then_some(*t)).unwrap_or(*start);
+    let size = std::fs::metadata(out).map_or(0, |m| m.len());
+    log::info!(
+        "clip written: {:.1} s of video from its first keyframe, {} of the capture's {} sound tracks (those with sound in it), {}, in {}",
+        end - start + 1.0 / f64::from(fps.max(1)),
+        picks.len(),
+        roles.len(),
+        crate::logging::Bytes(size),
+        crate::logging::Ago(began.elapsed())
+    );
     Ok(out.to_path_buf())
 }
 

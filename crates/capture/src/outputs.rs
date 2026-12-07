@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -49,11 +49,23 @@ pub(crate) struct Outputs<C> {
     file: Option<PathBuf>,
     replay_seconds: u32,
     container_ext: String,
+    /// When clipping, recording and streaming started (for how long each
+    /// ran, in the log).
+    since: [Option<Instant>; 3],
+}
+
+/// Where a mode's start is kept in [`Outputs::since`].
+fn slot(mode: Mode) -> usize {
+    match mode {
+        Mode::ReplayBuffer => 0,
+        Mode::Record => 1,
+        Mode::Stream => 2,
+    }
 }
 
 impl<C: Capture> Outputs<C> {
     pub(crate) fn new() -> Self {
-        Self { session: None, running: Running::default(), file: None, replay_seconds: 60, container_ext: "mp4".into() }
+        Self { session: None, running: Running::default(), file: None, replay_seconds: 60, container_ext: "mp4".into(), since: [None; 3] }
     }
 
     pub(crate) fn running(&self) -> Running {
@@ -82,11 +94,20 @@ impl<C: Capture> Outputs<C> {
             } else {
                 s
             };
+            log::info!("capture starts, for {}:\n{}", mode.words(), s.describe());
+            let began = Instant::now();
             self.session = Some(start(s, self.container_ext == "mov")?);
+            log::info!("capture started in {}", crate::logging::Ago(began.elapsed()));
         }
         match self.begin(mode, s) {
             Ok(()) => {
                 self.running = self.running.with(mode, true);
+                self.since[slot(mode)] = Some(Instant::now());
+                match mode {
+                    Mode::ReplayBuffer => log::info!("clipping started: it keeps the last {} s", s.replay_seconds),
+                    Mode::Record => log::info!("recording started, into {}", self.file.as_deref().map_or_else(String::new, |f| f.display().to_string())),
+                    Mode::Stream => log::info!("streaming started"),
+                }
                 Ok(())
             }
             Err(e) => {
@@ -139,6 +160,8 @@ impl<C: Capture> Outputs<C> {
         }
         self.running = self.running.with(mode, false);
         let last = !self.running.any();
+        let ran = self.since[slot(mode)].take().map_or_else(String::new, |t| format!(" after {}", crate::logging::Ago(t.elapsed())));
+        log::info!("{} stops{ran}{}", mode.words(), if last { "; the capture stops with it" } else { "" });
         let mut written: Option<Result<()>> = None;
         if let Some(session) = self.session.as_mut() {
             let tx = session.writer().clone();
@@ -166,7 +189,7 @@ impl<C: Capture> Outputs<C> {
             let finished = self.session.take().map(C::finish);
             match finished {
                 Some(r) if mode == Mode::Record => written = Some(r),
-                Some(Err(e)) => eprintln!("the capture ended with an error: {e:#}"),
+                Some(Err(e)) => log::error!("the capture ended with an error: {e:#}"),
                 _ => {}
             }
         }
@@ -180,13 +203,15 @@ impl<C: Capture> Outputs<C> {
             if !partial.exists() {
                 return Err(e.context("recording failed"));
             }
-            eprintln!("recording ended with an error: {e:#}");
+            log::error!("recording ended with an error: {e:#}");
         }
         if !partial.exists() {
             bail!("recording failed — nothing was written");
         }
         let file = crate::output::destination(&file, dir);
         crate::output::finish_rename(&partial, &file).context("couldn't finish the recording")?;
+        let size = std::fs::metadata(&file).map_or_else(|_| "size not known".to_owned(), |m| crate::logging::Bytes(m.len()).to_string());
+        log::info!("recording saved: {} ({size})", file.display());
         Ok(Some(file))
     }
 
@@ -195,7 +220,7 @@ impl<C: Capture> Outputs<C> {
     pub(crate) fn stop_all(&mut self) {
         for mode in [Mode::Stream, Mode::ReplayBuffer, Mode::Record] {
             if let Err(e) = self.stop(mode, None) {
-                eprintln!("stopping: {e:#}");
+                log::warn!("stopping: {e:#}");
             }
         }
         if let Some(c) = self.session.take() {
@@ -208,7 +233,9 @@ impl<C: Capture> Outputs<C> {
     pub(crate) fn save_clip(&mut self, dir: &Path, seconds: Option<u32>) -> Result<crate::PendingClip> {
         let session = self.session.as_ref().filter(|_| self.running.replay).context("clipping isn't running")?;
         std::fs::create_dir_all(dir)?;
-        writer::request_clip(session.writer(), dir, &self.container_ext, clip_seconds(self.replay_seconds, seconds))
+        let secs = clip_seconds(self.replay_seconds, seconds);
+        log::info!("saving a clip of the last {secs:.0} s{}", if seconds.is_some_and(|s| f64::from(s) > secs) { " (all that's kept: less than asked)" } else { "" });
+        writer::request_clip(session.writer(), dir, &self.container_ext, secs)
     }
 
     /// How far back clipping reaches (and Save clip saves), from now on.

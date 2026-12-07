@@ -49,8 +49,8 @@ impl Frames {
                 self.opened.clear();
             }
             let open = |plane: usize, format: wgpu::TextureFormat, w: u32, h: u32| unsafe { open(&rs.device, &surface, plane, format, w, h) };
-            let y = open(0, wgpu::TextureFormat::R8Unorm, width, height).inspect_err(|e| eprintln!("sharing a frame failed: {e}")).ok()?;
-            let cbcr = open(1, wgpu::TextureFormat::Rg8Unorm, width.div_ceil(2), height.div_ceil(2)).inspect_err(|e| eprintln!("sharing a frame failed: {e}")).ok()?;
+            let y = open(0, wgpu::TextureFormat::R8Unorm, width, height).inspect_err(|e| log::warn!("sharing a frame failed: {e}")).ok()?;
+            let cbcr = open(1, wgpu::TextureFormat::Rg8Unorm, width.div_ceil(2), height.div_ceil(2)).inspect_err(|e| log::warn!("sharing a frame failed: {e}")).ok()?;
             let views = (y.create_view(&Default::default()), cbcr.create_view(&Default::default()));
             self.opened.insert(id, views);
         }

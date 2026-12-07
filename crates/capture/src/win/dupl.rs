@@ -190,7 +190,7 @@ impl DuplCapture {
             let monitor = monitor;
             let result = run(&gpu, monitor.0, &latest, rate, &stop2, &last_picture2, &ready_tx);
             if let Err(e) = &result {
-                eprintln!("desktop duplication: {e:#}");
+                log::warn!("desktop duplication: {e:#}");
                 let _ = ready_tx.send(Err(format!("{e:#}")));
             }
             *ended2.lock().unwrap() = Some(result.map_or_else(|e| format!("{e:#}"), |()| "stopped".into()));
@@ -392,7 +392,7 @@ fn run(gpu: &Gpu, monitor: HMONITOR, latest: &Arc<Latest>, rate: CaptureRate, st
     let quad = Quad::new(gpu)?;
     let target = super::quad::target_view(gpu, &latest.texture)?;
     let mut cursor = super::cursor::CursorLayer::new();
-    eprintln!(
+    log::info!(
         "desktop duplication: {}×{}{}{}",
         d.size.0,
         d.size.1,
@@ -431,9 +431,10 @@ fn run(gpu: &Gpu, monitor: HMONITOR, latest: &Arc<Latest>, rate: CaptureRate, st
     // Its being lost was said, and its working again isn't yet (once it
     // lasts, see `STEADY`).
     let mut said_lost = false;
-    // `HASTECLIP_DUPL_LOG=1`: asks, new pictures, cursor-only updates, since `counted.0`.
+    // Asks, new pictures, cursor-only updates, since `counted.0`, logged at
+    // `debug` (`HASTECLIP_LOG=win::dupl=debug`, or `HASTECLIP_DUPL_LOG=1`).
     let mut counted = (Instant::now(), 0u32, 0u32, 0u32);
-    let log = std::env::var_os("HASTECLIP_DUPL_LOG").is_some();
+    let log = log::log_enabled!(log::Level::Debug);
     while !stop.load(Ordering::Relaxed) {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
@@ -493,7 +494,7 @@ fn run(gpu: &Gpu, monitor: HMONITOR, latest: &Arc<Latest>, rate: CaptureRate, st
             // Said once for a run of them (a game it can't see takes each one
             // away as it starts, ten times a second, see `STEADY`).
             if !said_lost {
-                eprintln!("desktop duplication: lost ({why}); starting again");
+                log::warn!("desktop duplication: lost ({why}); starting again");
                 said_lost = true;
             }
             // Still lost after as long as starting again may take (each one
@@ -567,12 +568,12 @@ fn run(gpu: &Gpu, monitor: HMONITOR, latest: &Arc<Latest>, rate: CaptureRate, st
             }
             if said_lost && got.is_some() && started.elapsed() >= STEADY {
                 said_lost = false;
-                eprintln!("desktop duplication: working again ({}×{})", d.size.0, d.size.1);
+                log::info!("desktop duplication: working again ({}×{})", d.size.0, d.size.1);
             }
         }
         if log && counted.0.elapsed() >= Duration::from_secs(5) {
             let secs = counted.0.elapsed().as_secs_f64();
-            eprintln!(
+            log::debug!(
                 "desktop duplication: {:.0} asks/s, {:.0} new pictures/s, {:.0} cursor moves/s",
                 counted.1 as f64 / secs,
                 counted.2 as f64 / secs,

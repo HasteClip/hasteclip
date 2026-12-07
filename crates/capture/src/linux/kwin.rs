@@ -249,7 +249,7 @@ impl Cast {
             Ok(Err(refused)) => Err(refused),
             Err(e) => {
                 if HELPS.load(Ordering::Relaxed) {
-                    eprintln!("kde screen stream: no helper ({e:#}), so asked here: our windows aren't in it");
+                    log::warn!("kde screen stream: no helper ({e:#}), so asked here: our windows aren't in it");
                 }
                 let session = Session::connect()?;
                 let output = session.output(id)?;
@@ -393,6 +393,8 @@ pub fn helper() -> bool {
         return false;
     }
     let id = args.next().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+    // Its stderr is the app's: its lines go in the app's log.
+    crate::logging::to_stderr();
     let say = |what: &str, why: &str| {
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "{what} {}", why.replace(['\n', '\r'], " "));

@@ -642,7 +642,7 @@ impl App {
                     moved.push(path.clone());
                 }
                 // Not now (in use): looked at again in a moment.
-                Err(e) => eprintln!("couldn't put {} in the Bin as it was deleted everywhere: {e}", path.display()),
+                Err(e) => log::warn!("couldn't put {} in the Bin as it was deleted everywhere: {e}", path.display()),
             }
         }
         if moved.is_empty() {

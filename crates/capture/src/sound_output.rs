@@ -168,7 +168,7 @@ pub fn keep<S>(name: &str, heard: &Heard, wake: &Receiver<Wake>, keeping: Keepin
             match open(opened) {
                 Ok((s, what)) => {
                     if std::mem::take(&mut lost) {
-                        eprintln!("{} {name}: open again, on {what}", clock_time());
+                        log::info!("{name}: open again, on {what}");
                     }
                     said.clear();
                     (ever, failing_since) = (true, None);
@@ -179,7 +179,7 @@ pub fn keep<S>(name: &str, heard: &Heard, wake: &Receiver<Wake>, keeping: Keepin
                 }
                 Err(e) => {
                     if e != said {
-                        eprintln!("{} {name}: {e}", clock_time());
+                        log::warn!("{name}: {e}");
                         said = e.clone();
                     }
                     next_try = Instant::now() + backoff(&mut wait);
@@ -200,7 +200,7 @@ pub fn keep<S>(name: &str, heard: &Heard, wake: &Receiver<Wake>, keeping: Keepin
             Ok(Wake::Error(n, e)) if stream.as_ref().is_some_and(|(m, ..)| *m == n) => match e.kind() {
                 cpal::ErrorKind::Xrun => continue,
                 cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {
-                    eprintln!("{} {name}: {e}", clock_time());
+                    log::warn!("{name}: {e}");
                     continue;
                 }
                 _ => format!("stopped ({e})"),
@@ -227,14 +227,9 @@ pub fn keep<S>(name: &str, heard: &Heard, wake: &Receiver<Wake>, keeping: Keepin
             } else {
                 backoff(&mut wait)
             };
-        eprintln!("{} {name} {why}. Opening it again on the default device.", clock_time());
+        log::info!("{name} {why}. Opening it again on the default device.");
         lost = true;
     }
-}
-
-/// The time of day, for the log.
-fn clock_time() -> impl std::fmt::Display {
-    chrono::Local::now().format("%H:%M:%S")
 }
 
 #[cfg(test)]

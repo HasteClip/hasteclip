@@ -132,7 +132,7 @@ impl Drop for ContextLock {
 fn raise_gpu_priority(device: &ID3D11Device) -> Option<Arc<Raised>> {
     let raise = !std::env::var_os("HASTECLIP_NO_GPU_PRIORITY").is_some_and(|v| v != "0");
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| eprintln!("{}", gpu_line(device, raise)));
+    SAID.call_once(|| log::info!("{}", gpu_line(device, raise)));
     if !raise {
         return None;
     }
@@ -146,7 +146,7 @@ fn raise_gpu_priority(device: &ID3D11Device) -> Option<Arc<Raised>> {
     if let Ok(dxgi) = device.cast::<IDXGIDevice>()
         && let Err(e) = unsafe { dxgi.SetGPUThreadPriority(7) }
     {
-        eprintln!("couldn't raise the GPU thread priority: {e}");
+        log::warn!("couldn't raise the GPU thread priority: {e}");
     }
     Some(Arc::new(Raised))
 }
@@ -245,7 +245,7 @@ fn set_gpu_priority_class(class: i32) {
     }
     let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(windows::Win32::System::Threading::GetCurrentProcess(), class) };
     if status != 0 {
-        eprintln!("couldn't set the GPU priority to {class} (status {status:#x})");
+        log::warn!("couldn't set the GPU priority to {class} (status {status:#x})");
     }
 }
 
@@ -778,7 +778,7 @@ impl Latest {
         self.has_frame.store(true, Ordering::Release);
         if queue && self.wants_queue() {
             if let Err(e) = self.queue_picture(size, at) {
-                eprintln!("frame blending: {e:#}");
+                log::warn!("frame blending: {e:#}");
             }
         }
         self.note_frame_at(at);
@@ -1189,16 +1189,17 @@ impl Capture {
             if let Err(e) = &copied
                 && !failed.swap(true, Ordering::Relaxed)
             {
-                eprintln!("windows' capture: couldn't copy a frame: {e:#}");
+                log::warn!("windows' capture: couldn't copy a frame: {e:#}");
             }
             if matches!(copied, Ok(true)) {
-                // `HASTECLIP_WGC_LOG=1`: how many frames arrive each second.
+                // How many frames arrive each second (`HASTECLIP_LOG=win::d3d=debug`,
+                // or `HASTECLIP_WGC_LOG=1`).
                 static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *LOG.get_or_init(|| std::env::var_os("HASTECLIP_WGC_LOG").is_some()) {
+                if *LOG.get_or_init(|| log::log_enabled!(log::Level::Debug)) {
                     let mut c = counted2.lock().unwrap();
                     c.1 += 1;
                     if c.0.elapsed() >= std::time::Duration::from_secs(1) {
-                        eprintln!("wgc: {} frames in {:.2?}", c.1, c.0.elapsed());
+                        log::debug!("wgc: {} frames in {:.2?}", c.1, c.0.elapsed());
                         *c = (std::time::Instant::now(), 0);
                     }
                 }
@@ -1609,7 +1610,7 @@ impl Converter {
             }
             match Layer::new(&self.gpu, &self.video, &picture, &self.targets, self.yuv, self.width, self.height, self.fps) {
                 Ok(layer) => next.push((l.id, layer)),
-                Err(e) => eprintln!("can't draw a layer: {e:#}"),
+                Err(e) => log::warn!("can't draw a layer: {e:#}"),
             }
         }
         *drawn = (generation, next);
@@ -1689,7 +1690,7 @@ impl Converter {
                         result = Err(e);
                         break;
                     }
-                    Err(e) => eprintln!("couldn't draw a layer: {e}"),
+                    Err(e) => log::warn!("couldn't draw a layer: {e}"),
                     Ok(()) => {}
                 }
             }
@@ -1747,7 +1748,7 @@ impl Converter {
                 }
                 let Some((_, layer)) = c.layers.iter().find(|(id, _)| *id == p.id) else { continue };
                 if let Err(e) = layer.draw(&self.video, 0, p.source, p.dest, p.dest, p.turns, p.mirror) {
-                    eprintln!("couldn't draw a layer: {e}");
+                    log::warn!("couldn't draw a layer: {e}");
                 }
             }
         }

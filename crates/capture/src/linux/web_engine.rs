@@ -128,7 +128,7 @@ pub(crate) fn started() {
 fn fetch() {
     let result = fetch_into();
     if let Err(e) = &result {
-        eprintln!("web engine: {e:#}");
+        log::warn!("web engine: {e:#}");
     }
     with_state(|s| *s = result.map_or_else(|e| Engine::Failed(format!("Chromium couldn't be downloaded: {e:#}")), Engine::Ready));
 }

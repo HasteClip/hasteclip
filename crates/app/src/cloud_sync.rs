@@ -201,7 +201,7 @@ impl App {
             match self.place_clip_as(ctx, &clip.path, &dest, false) {
                 Ok(()) => at = dest,
                 Err(e) => {
-                    eprintln!("couldn't move {} as another computer did: {e}", clip.path.display());
+                    log::warn!("couldn't move {} as another computer did: {e}", clip.path.display());
                     return None;
                 }
             }

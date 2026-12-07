@@ -52,10 +52,12 @@ const COPY_WAIT: Duration = Duration::from_millis(500);
 /// should exit); else nothing (false). First thing at launch.
 pub fn helper() -> bool {
     if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(ARG)) {
+        // Its stderr is the app's: its lines go in the app's log.
+        crate::logging::to_stderr();
         let code = match run() {
             Ok(()) => 0,
             Err(e) => {
-                eprintln!("web pages: {e:#}");
+                log::warn!("web pages: {e:#}");
                 1
             }
         };
@@ -66,11 +68,12 @@ pub fn helper() -> bool {
         return false;
     }
     // One of CEF's own processes: it runs in here till it's done.
+    crate::logging::to_stderr();
     let code = match Lib::load(&Path::new(&dir).join("libcef.so")) {
         // SAFETY: CEF's entry point, with this process's arguments.
         Ok(lib) => unsafe { (lib.execute_process)(main_args(), null_mut(), null_mut()) },
         Err(e) => {
-            eprintln!("web pages: can't load the engine: {e:#}");
+            log::warn!("web pages: can't load the engine: {e:#}");
             1
         }
     };
@@ -259,7 +262,7 @@ fn read() {
                     }
                 }
                 Ok(m) => post(move || command(m)),
-                Err(e) => eprintln!("web pages: {e:#}"),
+                Err(e) => log::warn!("web pages: {e:#}"),
             },
             Ok(None) | Err(_) => {
                 post(quit);
@@ -851,7 +854,7 @@ unsafe extern "C" fn on_render_process_terminated(h: *mut cef_request_handler_t,
     unsafe {
         let page = page_of(h, REQUEST);
         let n = page.crashes.fetch_add(1, Ordering::Relaxed) + 1;
-        eprintln!("web page {}: its renderer stopped ({status}, {code}: {})", page.id, cef_string_t::read(why));
+        log::warn!("web page {}: its renderer stopped ({status}, {code}: {})", page.id, cef_string_t::read(why));
         if n <= 3 && !page.closing.load(Ordering::Relaxed) {
             ((*browser).reload.expect("reload"))(browser);
         }

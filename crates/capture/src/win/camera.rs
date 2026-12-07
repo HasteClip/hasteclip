@@ -240,7 +240,7 @@ fn run(feed: Arc<CameraFeed>) {
                     let bgra = std::mem::take(&mut rows);
                     *feed.frame.lock().unwrap() = Some(Arc::new(Frame { seq, width, height, bgra }));
                 }
-                Err(e) => eprintln!("webcam frame: {e:#}"),
+                Err(e) => log::warn!("webcam frame: {e:#}"),
             }
         }
         *feed.settings.lock().unwrap() = None;
@@ -785,7 +785,7 @@ pub fn open_camera_settings(device: String, name: String) {
             Ok(())
         })();
         if let Err(e) = result {
-            eprintln!("camera settings: {e:#}");
+            log::warn!("camera settings: {e:#}");
         }
     });
 }

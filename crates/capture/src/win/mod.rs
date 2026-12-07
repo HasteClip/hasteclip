@@ -69,7 +69,7 @@ use crate::outputs::{Capture, Outputs};
 use crate::sources::{AudioCapture, AudioSource, CaptureTracks, mix_inputs, sort_tracks, start_tracks};
 use crate::stream::StreamSettings;
 use crate::writer::{self, NewTrack, TrackSound, Writer};
-use crate::{BlendShape, EncodeSettings, Mode, Recorder, Running, VideoSource, eprintln_later};
+use crate::{BlendShape, EncodeSettings, Mode, Recorder, Running, VideoSource};
 use aac::AacEncoder;
 use crate::mp4file::Layout;
 
@@ -280,7 +280,7 @@ impl StreamOut {
             }
             Err(e) => {
                 self.encoder.pool.give(slot);
-                eprintln_later!("stream: {e:#}");
+                log::warn!("stream: {e:#}");
             }
         }
     }
@@ -370,7 +370,6 @@ impl Capture for Session {
             } else {
                 None
             };
-            eprintln!("stream: {} at {width}×{height}, {} fps, {} kb/s", encoder.name, r.fps, r.kbps);
             outs.push(StreamOut { direct, blended, encoder, size: (width, height), every, dropped: 0 });
         }
         *self.stream_ctl.lock().unwrap() = Some(outs);
@@ -526,7 +525,7 @@ impl Session {
         let source = match PictureSource::plan(&sw.source) {
             Ok((source, _)) => source,
             Err(e) => {
-                eprintln!("can't start the capture again: {e:#}");
+                log::error!("can't start the capture again: {e:#}");
                 return;
             }
         };
@@ -544,7 +543,7 @@ impl Session {
                 self.video = Some(v);
                 self.apps = apps;
             }
-            Err(e) => eprintln!("can't start the capture again: {e:#}"),
+            Err(e) => log::error!("can't start the capture again: {e:#}"),
         }
     }
 
@@ -566,7 +565,7 @@ impl Session {
         let source = match PictureSource::plan(video) {
             Ok((source, _)) => source,
             Err(e) => {
-                eprintln!("can't switch what's recorded: {e:#}");
+                log::warn!("can't switch what's recorded: {e:#}");
                 return false;
             }
         };
@@ -583,7 +582,7 @@ impl Session {
                 true
             }
             Err(e) => {
-                eprintln!("can't switch what's recorded: {e:#}");
+                log::warn!("can't switch what's recorded: {e:#}");
                 // Back to what it was recording.
                 if let Ok((old, _)) = PictureSource::plan(&sw.source) {
                     self.apps = old.apps();
@@ -601,7 +600,7 @@ impl Session {
         let (Some(audio), Some(changes)) = (self.audio.as_mut(), &self.mix_changes) else { return false };
         let (added, gone) = audio.set_sources(sources, live);
         for source in gone {
-            eprintln!("audio source \"{}\": taken out while capturing", source.name);
+            log::info!("audio source \"{}\": taken out while capturing", source.name);
             let _ = changes.send(MixChange::Remove(source.id));
         }
         for (source, feed) in added {
@@ -611,13 +610,13 @@ impl Session {
                     Some(OwnTrack { tx, late: true })
                 }
                 Err(e) => {
-                    eprintln!("audio source \"{}\": its own track couldn't start: {e:#}", source.name);
+                    log::warn!("audio source \"{}\": its own track couldn't start: {e:#}", source.name);
                     self.tracks.not_started(&source);
                     None
                 }
             });
             let into = if track.is_some() { "into the mix and a track of its own" } else { "into the mix" };
-            eprintln!("audio source \"{}\": added while capturing, {into}", source.name);
+            log::info!("audio source \"{}\": added while capturing, {into}", source.name);
             let input = MixInput { channel: live.channel(&source.id), id: source.id, feed, in_mix: source.in_mix, track };
             let _ = changes.send(MixChange::Add(input));
         }
@@ -627,10 +626,10 @@ impl Session {
     /// Stop capturing and finish what the writer was doing (a recording's
     /// file; the ring's let go).
     fn end(mut self) -> Result<()> {
-        // Each step logged with its time: a step that never ends is a frozen
-        // quit, and the log then says which.
-        let t = Instant::now();
-        let step = |what: &str| eprintln!("stopping capture: {what} ({} ms)", t.elapsed().as_millis());
+        // Each step's time in one line; a step that never ends (a frozen
+        // stop or quit) is said by name after 5 s.
+        const STEPS: [&str; 6] = ["the frame pacer", "video capture", "audio capture", "the mixer", "the audio encoders", "the file writer"];
+        let mut steps = crate::logging::Steps::start(module_path!(), "stopping capture", &STEPS, Duration::from_secs(5));
         // The pacer flushes the video encoder on its way out.
         if let Some((stop, handle)) = self.pacer.take() {
             stop.store(true, Ordering::Relaxed);
@@ -642,29 +641,30 @@ impl Session {
         for s in pending.into_iter().flatten() {
             s.encoder.finish();
         }
-        step("frame pacer stopped");
+        steps.step();
         if let Some(video) = self.video.take() {
             video.stop();
         }
-        step("video capture stopped");
+        steps.step();
         if let Some(audio) = self.audio.take() {
             audio.stop();
         }
-        step("audio capture stopped");
+        steps.step();
         // The mixer writes what's left and drops its senders; the AAC threads then
         // flush and exit.
         if let Some((stop, handle)) = self.mixer.take() {
             stop.store(true, Ordering::Relaxed);
             let _ = handle.join();
         }
-        step("mixer stopped");
+        steps.step();
         for h in self.encoders.drain(..) {
             let _ = h.join();
         }
-        step("audio encoders stopped");
+        steps.step();
         drop(self.writer_tx);
         let r = self.writer.take().map_or(Ok(()), Writer::join);
-        step("file writer done");
+        steps.step();
+        steps.finish();
         r
     }
 }
@@ -847,7 +847,7 @@ impl PreviewCapture {
             while !stop2.load(Ordering::Relaxed) {
                 feeds.update();
                 if let Err(e) = preview.submit() {
-                    eprintln!("preview: {e:#}");
+                    log::warn!("preview: {e:#}");
                 }
                 n += 1;
                 let wait = t0 + n as f64 * every - host_now();
@@ -982,7 +982,7 @@ fn gpu_meter() -> Option<gpu::GpuUse> {
     let found = gpu::GpuUse::new();
     if found.is_none() {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| eprintln!("can't tell how busy games keep the graphics card (Windows' GPU counters): a fullscreen game Windows can't see won't switch to the game capture hook"));
+        SAID.call_once(|| log::warn!("can't tell how busy games keep the graphics card (Windows' GPU counters): a fullscreen game Windows can't see won't switch to the game capture hook"));
     }
     found
 }
@@ -1060,7 +1060,7 @@ impl Sight {
                 Err(why) => {
                     // Once: it's the same each time a game comes up.
                     static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| eprintln!("can't look at the display with Desktop Duplication ({why}): a fullscreen game Windows' capture can't see is told by its frames alone, which moving the cursor brings too"));
+                    SAID.call_once(|| log::warn!("can't look at the display with Desktop Duplication ({why}): a fullscreen game Windows' capture can't see is told by its frames alone, which moving the cursor brings too"));
                     self.cannot = true;
                     return Some(own.min(up));
                 }
@@ -1345,7 +1345,7 @@ fn follow_window(gpu: &d3d::Gpu, app: &str, hook: &AtomicBool, latest: &Arc<d3d:
                 let launch = system::launch_of(*h);
                 hook_failures.failed(h.0 as usize, now, launch, end.kept_out);
                 let next = if hook_failures.given_up(launch) { "till the game starts again: it keeps the hook out" } else { "till it's tried again" };
-                eprintln!("{name}: the game capture hook stopped ({}); recording it with Windows' capture {next}", end.why);
+                log::warn!("{name}: the game capture hook stopped ({}); recording it with Windows' capture {next}", end.why);
             }
             current = None;
         }
@@ -1354,7 +1354,7 @@ fn follow_window(gpu: &d3d::Gpu, app: &str, hook: &AtomicBool, latest: &Arc<d3d:
         if let Some((h, WindowCapture::Wgc(..))) = &current
             && hook_failures.due(h.0 as usize, now)
         {
-            eprintln!("{name}: trying the game capture hook again");
+            log::info!("{name}: trying the game capture hook again");
             current = None;
         }
         // Windows' capture of a fullscreen game in focus gets nothing from
@@ -1375,9 +1375,9 @@ fn follow_window(gpu: &d3d::Gpu, app: &str, hook: &AtomicBool, latest: &Arc<d3d:
         if let Some((percent, blocked)) = unseen {
             frozen = true;
             match blocked {
-                Some(why) => eprintln!("{name}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen, but game capture can't be used on it ({why:?}); it stays as Windows' capture has it"),
+                Some(why) => log::warn!("{name}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen, but game capture can't be used on it ({why:?}); it stays as Windows' capture has it"),
                 None => {
-                    eprintln!("{name}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; switching to the game capture hook");
+                    log::info!("{name}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; switching to the game capture hook");
                     current = None;
                 }
             }
@@ -1398,14 +1398,14 @@ fn follow_window(gpu: &d3d::Gpu, app: &str, hook: &AtomicBool, latest: &Arc<d3d:
             });
             match started {
                 Ok((h, capture, how)) => {
-                    eprintln!("{name}: {how}");
+                    log::info!("{name}: {how}");
                     failed = None;
                     current = Some((h, capture));
                 }
                 Err(e) => {
                     let why = format!("{e:#}");
                     if failed.as_ref() != Some(&why) {
-                        eprintln!("{name}: {why}");
+                        log::info!("{name}: {why}");
                         failed = Some(why);
                     }
                     // Left out meanwhile, not its last picture.
@@ -1464,16 +1464,16 @@ impl DisplayCapture {
     ) -> Result<Self> {
         let (method, why) = dupl::choose(choice, gpu, monitor);
         if method == dupl::Method::Wgc {
-            eprintln!("recording the display with Windows' capture ({why})");
+            log::info!("recording the display with Windows' capture ({why})");
             return Self::wgc(gpu, item, monitor, latest, rate, by, false);
         }
         match Self::duplicate(gpu, monitor, latest, rate, by) {
             Ok(c) => {
-                eprintln!("recording the display with Desktop Duplication ({why})");
+                log::info!("recording the display with Desktop Duplication ({why})");
                 Ok(c)
             }
             Err(e) => {
-                eprintln!("can't record the display with Desktop Duplication ({e:#}); using Windows' capture until it can");
+                log::warn!("can't record the display with Desktop Duplication ({e:#}); using Windows' capture until it can");
                 Self::wgc(gpu, item, monitor, latest, rate, by, true)
             }
         }
@@ -1597,7 +1597,7 @@ impl Video {
                         let launch = system::launch_of(*h);
                         hook_failures.failed(h.0 as usize, Instant::now(), launch, end.kept_out);
                         let next = if hook_failures.given_up(launch) { "till the game starts again: it keeps the hook out" } else { "till it's tried again" };
-                        eprintln!("{app}: the game capture hook stopped ({}); recording it with Windows' capture {next}", end.why);
+                        log::warn!("{app}: the game capture hook stopped ({}); recording it with Windows' capture {next}", end.why);
                     }
                     current = None;
                 }
@@ -1606,7 +1606,7 @@ impl Video {
                 if let Some((h, app, WindowCapture::Wgc(..))) = &current
                     && hook_failures.due(h.0 as usize, Instant::now())
                 {
-                    eprintln!("{app}: trying the game capture hook again");
+                    log::info!("{app}: trying the game capture hook again");
                     current = None;
                 }
                 // Windows' capture of a fullscreen game in focus gets nothing
@@ -1630,9 +1630,9 @@ impl Video {
                 if let Some((app, percent, blocked)) = unseen {
                     frozen.insert(app.to_lowercase());
                     match blocked {
-                        Some(why) => eprintln!("{app}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen, but game capture can't be used on it ({why:?}); it stays as Windows' capture has it"),
+                        Some(why) => log::warn!("{app}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen, but game capture can't be used on it ({why:?}); it stays as Windows' capture has it"),
                         None => {
-                            eprintln!("{app}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; switching to the game capture hook");
+                            log::info!("{app}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; switching to the game capture hook");
                             current = None;
                         }
                     }
@@ -1672,7 +1672,7 @@ impl Video {
                             }
                             Some((h, app)) => {
                                 let (plan, why) = window_plan(&app, h, &config.hook, frozen.contains(&app.to_lowercase()), &hook_failures);
-                                eprintln!("recording {app} with {} ({why})", if plan == hook::Plan::Hook { "the game capture hook" } else { "Windows' capture" });
+                                log::info!("recording {app} with {} ({why})", if plan == hook::Plan::Hook { "the game capture hook" } else { "Windows' capture" });
                                 match WindowCapture::start(&gpu, h, plan, &latest, rate) {
                                     Ok(capture) => {
                                         latest.set_app(Some(app.clone()));
@@ -1682,7 +1682,7 @@ impl Video {
                                         held = false;
                                     }
                                     Err(e) => {
-                                        eprintln!("can't record {app}'s window: {e:#}");
+                                        log::warn!("can't record {app}'s window: {e:#}");
                                         failed = Some(h);
                                     }
                                 }
@@ -1822,7 +1822,7 @@ impl Video {
                     {
                         locked = now;
                         if locked {
-                            eprintln!("{} the PC was locked", system::time_of_day());
+                            log::info!("the PC was locked");
                         } else {
                             redo.get_or_insert("the PC was unlocked");
                         }
@@ -1830,7 +1830,7 @@ impl Video {
                     match system::connected_monitor(&id) {
                         None => {
                             if !std::mem::replace(&mut gone, true) {
-                                eprintln!("{} the display went away: its last picture stays until it's back", system::time_of_day());
+                                log::warn!("the display went away: its last picture stays until it's back");
                             }
                         }
                         Some(now) => {
@@ -1840,13 +1840,13 @@ impl Video {
                             if let Some(why) = redo {
                                 match d3d::monitor_item(now) {
                                     Ok(again) => {
-                                        eprintln!("{} {why}: capturing it again", system::time_of_day());
+                                        log::info!("{why}: capturing it again");
                                         (item, monitor, redo, said) = (again, now, None, false);
                                         display = None;
                                     }
                                     Err(e) => {
                                         if !std::mem::replace(&mut said, true) {
-                                            eprintln!("{} {why}, but it can't be captured: {e:#}", system::time_of_day());
+                                            log::warn!("{why}, but it can't be captured: {e:#}");
                                         }
                                     }
                                 }
@@ -1864,7 +1864,7 @@ impl Video {
                         .entry(h.0 as usize)
                         .or_insert_with(|| {
                             let (plan, why) = hook::plan(exe, *h, &settings);
-                            eprintln!("{exe} fullscreen: {} ({why})", if plan == hook::Plan::Hook { "the game capture hook" } else { "the display's capture" });
+                            log::info!("{exe} fullscreen: {} ({why})", if plan == hook::Plan::Hook { "the game capture hook" } else { "the display's capture" });
                             plan
                         })
                         .clone()
@@ -1878,7 +1878,7 @@ impl Video {
                         let launch = system::launch_of(*h);
                         hook_failures.failed(h.0 as usize, Instant::now(), launch, end.kept_out);
                         let next = if hook_failures.given_up(launch) { "till the game starts again: it keeps the hook out" } else { "till it's tried again" };
-                        eprintln!("{exe}: the game capture hook stopped ({}); recording the display {next}", end.why);
+                        log::warn!("{exe}: the game capture hook stopped ({}); recording the display {next}", end.why);
                     }
                     hooked = None;
                 }
@@ -1893,11 +1893,11 @@ impl Video {
                         } else {
                             hooked = None;
                             display = None;
-                            eprintln!("recording {exe} with the game capture hook while it's fullscreen");
+                            log::info!("recording {exe} with the game capture hook while it's fullscreen");
                             match hook::HookCapture::start(&gpu, *h, &latest, rate) {
                                 Ok(capture) => hooked = Some((*h, exe.clone(), capture)),
                                 Err(e) => {
-                                    eprintln!("{exe}: can't start the game capture hook: {e:#}");
+                                    log::warn!("{exe}: can't start the game capture hook: {e:#}");
                                     hook_failures.failed(h.0 as usize, Instant::now(), launch, false);
                                 }
                             }
@@ -1911,8 +1911,8 @@ impl Video {
                 if let Some(DisplayCapture::Dupl(c)) = &display
                     && let Some(why) = c.ended()
                 {
-                    eprintln!("desktop duplication stopped ({why}); recording the display with Windows' capture until it can start again");
-                    display = DisplayCapture::wgc(&gpu, &item, monitor, &latest, rate, by, true).map_err(|e| eprintln!("can't record the display: {e:#}")).ok();
+                    log::warn!("desktop duplication stopped ({why}); recording the display with Windows' capture until it can start again");
+                    display = DisplayCapture::wgc(&gpu, &item, monitor, &latest, rate, by, true).map_err(|e| log::error!("can't record the display: {e:#}")).ok();
                     retry.0 = Instant::now() + retry.1;
                 }
                 if hooked.is_none() && display.is_none() {
@@ -1923,7 +1923,7 @@ impl Video {
                             }
                             display = Some(c);
                         }
-                        Err(e) => eprintln!("can't record the display: {e:#}"),
+                        Err(e) => log::error!("can't record the display: {e:#}"),
                     }
                 }
                 // Desktop Duplication tried again, Windows' capture standing in
@@ -1933,12 +1933,12 @@ impl Video {
                 {
                     match DisplayCapture::duplicate(&gpu, monitor, &latest, rate, by) {
                         Ok(c) => {
-                            eprintln!("recording the display with Desktop Duplication again");
+                            log::info!("recording the display with Desktop Duplication again");
                             display = Some(c);
                             retry.1 = RETRY_DUPLICATION.0;
                         }
                         Err(e) => {
-                            eprintln!("desktop duplication still can't start ({e:#})");
+                            log::warn!("desktop duplication still can't start ({e:#})");
                             retry.1 = (retry.1 * 2).min(RETRY_DUPLICATION.1);
                         }
                     }
@@ -1962,7 +1962,7 @@ impl Video {
                                         hook::Plan::Blocked { why, .. } => format!("but game capture can't be used on it ({why:?}); it stays as the display has it"),
                                         _ => "switching to the game capture hook".to_owned(),
                                     };
-                                    eprintln!("{exe}: drawing ({percent:.1}% of the graphics card) but the display's capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; {then}");
+                                    log::info!("{exe}: drawing ({percent:.1}% of the graphics card) but the display's capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; {then}");
                                     frozen.insert(exe.to_lowercase());
                                 } else {
                                     // Nothing to see: it doesn't draw.
@@ -2270,7 +2270,7 @@ impl FrameBlend {
                     match made {
                         Ok(l) => Some(l),
                         Err(e) => {
-                            eprintln_later!("frame blending: {e:#}");
+                            log::warn!("frame blending: {e:#}");
                             return None;
                         }
                     }
@@ -2412,7 +2412,7 @@ impl FrameBlend {
                     .and_then(|t| Ok((quad::shader_view_srgb(&self.gpu, &t)?, t)))
                 {
                     Ok((srgb_view, texture)) => s.kept = Some((texture, srgb_view)),
-                    Err(e) => eprintln_later!("frame timing: {e:#}"),
+                    Err(e) => log::warn!("frame timing: {e:#}"),
                 }
             }
             if let Some((texture, srgb_view)) = &s.kept {
@@ -2572,11 +2572,14 @@ struct Source {
     /// `BlendPacer::told`).
     rate: Rate,
     stats: SourceStats,
+    /// Its blending summed up for the log.
+    rates: crate::rates::Rates,
 }
 
 impl Source {
     /// Its looks from look `next` on, starting at `phase`.
     fn new(id: u64, name: String, latest: Arc<d3d::Latest>, blend: FrameBlend, phase: f64, next: i64) -> Self {
+        let rates = crate::rates::Rates::new(if id == 0 { "the main capture".to_owned() } else { name.clone() });
         Self {
             id,
             name,
@@ -2593,6 +2596,7 @@ impl Source {
             different: 0,
             rate: Rate::default(),
             stats: SourceStats::new(),
+            rates,
         }
     }
 
@@ -2708,8 +2712,8 @@ struct PacerCtl {
     stream: Arc<std::sync::Mutex<Option<Vec<StreamOut>>>>,
 }
 
-/// Where frames wait, logged for every 5 s in which frames were skipped
-/// (every 5 s with `HASTECLIP_ENCODE_LOG=1`), so a log from a PC that can't
+/// Where frames wait, logged (a warning) for every 5 s in which frames were
+/// skipped (every 5 s at `debug`: `HASTECLIP_ENCODE_LOG=1`), so a log from a PC that can't
 /// keep up says what it's short of: how late the pacer closed frames and how
 /// long closing took (CPU), and which of its steps the slowest one's time
 /// went to, how long the GPU took to finish a frame's work after it was
@@ -2773,7 +2777,7 @@ impl std::fmt::Display for CloseSteps {
 impl EncodeDiag {
     fn new() -> Self {
         Self {
-            verbose: std::env::var_os("HASTECLIP_ENCODE_LOG").is_some(),
+            verbose: log::log_enabled!(log::Level::Debug),
             since: Instant::now(),
             frames: 0,
             late_max: 0.0,
@@ -2834,11 +2838,12 @@ impl EncodeDiag {
         let held_n = encode::HELD_N.swap(0, Relaxed).max(1);
         let held_avg = encode::HELD_SUM_US.swap(0, Relaxed) as f64 / 1000.0 / held_n as f64;
         let held_peak = encode::HELD_PEAK.swap(encode::HELD_NOW.load(Relaxed), Relaxed);
-        if self.verbose || self.pool_empty + self.queue_full + self.caught_up > 0 {
+        let skipped = self.pool_empty + self.queue_full + self.caught_up > 0;
+        if self.verbose || skipped {
             self.gpu_ms.sort_by(f64::total_cmp);
             let pct = |p: f64| self.gpu_ms.get(((self.gpu_ms.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(f64::NAN);
-            // On the pacer: written by another thread.
-            eprintln_later!(
+            log::log!(
+                if skipped { log::Level::Warn } else { log::Level::Debug },
                 "encode: {} frames; closed up to {:.1} ms late, closing took up to {:.1} ms ({}); GPU done after {:.1}/{:.1}/{:.1} ms (median/99%/max), {} unfinished; encoder held frames {:.1} ms avg, {:.1} max, up to {} at once; fewest free frames {}; skipped {} (no free frame) + {} (queue full) + {} (caught up)",
                 self.frames,
                 self.late_max * 1000.0,
@@ -2952,7 +2957,7 @@ impl BlendPacer {
         self.follow_due = true;
         crate::blending(self.fps, looks);
         self.say_sources();
-        eprintln_later!("{}", if looks > 1 { format!("frame blending: {looks} looks a frame from now on") } else { "frame blending: off from now on".to_owned() });
+        log::info!("{}", if looks > 1 { format!("frame blending: {looks} looks a frame from now on") } else { "frame blending: off from now on".to_owned() });
     }
 
     /// The stream started or stopped, if the session says so. A stopped
@@ -2967,7 +2972,7 @@ impl BlendPacer {
         let _ = thread::Builder::new().name("stream-end".into()).spawn(move || {
             for s in old {
                 if s.dropped > 0 {
-                    eprintln!("stream: its encoder couldn't take {} frames", s.dropped);
+                    log::warn!("stream: its encoder couldn't take {} frames", s.dropped);
                 }
                 s.encoder.finish();
             }
@@ -2993,7 +2998,7 @@ impl BlendPacer {
                 continue;
             }
             let s = self.sources.remove(i);
-            eprintln_later!("frame blending: {} isn't shown, no longer blended", s.name);
+            log::info!("frame blending: {} isn't shown, no longer blended", s.name);
             self.let_go(s);
         }
         for (id, latest, name) in want {
@@ -3012,10 +3017,10 @@ impl BlendPacer {
                     let main = &self.sources[0];
                     let mut s = Source::new(id, name, latest, blend, main.phase, main.next);
                     s.hold_newest(&self.quad);
-                    eprintln_later!("frame blending: {} shown, blended on its own", s.name);
+                    log::info!("frame blending: {} shown, blended on its own", s.name);
                     self.sources.push(s);
                 }
-                Err(e) => eprintln_later!("frame blending of {name}: {e:#}"),
+                Err(e) => log::warn!("frame blending of {name}: {e:#}"),
             }
         }
         // The recording's own capture, while the scene shows it: else its
@@ -3178,7 +3183,7 @@ impl BlendPacer {
                     }
                     Err(e) => {
                         self.encoder.pool.give(slot);
-                        eprintln_later!("{e:#}");
+                        log::warn!("a frame for the video encoder: {e:#}");
                     }
                 }
             }
@@ -3206,7 +3211,7 @@ impl BlendPacer {
         }
         let _ = took();
         if let Err(e) = self.preview.submit() {
-            eprintln_later!("preview: {e:#}");
+            log::warn!("preview: {e:#}");
         }
         steps.preview = took();
         self.diag.frame(&self.sources[0].blend.gpu, late, started.elapsed(), steps);
@@ -3290,9 +3295,10 @@ impl BlendPacer {
     }
 }
 
-/// What the blending saw, printed every few seconds (to the log), a line
-/// for each source the frames showed (see [`SourceStats`]); and the frames
-/// skipped to catch up (and how far behind it was at most).
+/// What the blending saw, counted every few seconds, for each source the
+/// frames showed (see [`SourceStats`]; summed up in the log by
+/// `crate::rates`); and the frames skipped to catch up (and how far behind
+/// it was at most).
 struct BlendStats {
     since: Instant,
     caught_up: u32,
@@ -3311,12 +3317,12 @@ struct SourceStats {
     fewest: u32,
     most: u32,
     late: u32,
-    /// When its pictures came, with `HASTECLIP_BLEND_LOG=1`.
+    /// When its pictures came (logged at `debug`: `HASTECLIP_BLEND_LOG=1`).
     timing: Timing,
 }
 
-/// When a source's pictures came against the looks (`HASTECLIP_BLEND_LOG=1`
-/// logs it): how far apart, in looks (a quarter of one each), where between
+/// When a source's pictures came against the looks (logged at `debug`,
+/// `HASTECLIP_BLEND_LOG=1`): how far apart, in looks (a quarter of one each), where between
 /// two looks each fell (a picture halfway between is right for the looks
 /// either side of it), and how many came before the one before them.
 #[derive(Default)]
@@ -3366,48 +3372,45 @@ impl BlendStats {
         self.behind = self.behind.max(behind);
     }
 
-    /// Every few seconds: a line for each source the frames showed (and,
-    /// with `HASTECLIP_BLEND_LOG=1`, when its pictures came), then it
-    /// counts afresh. `told`: the source whose pictures the capture's
-    /// health tells.
+    /// Every few seconds: each source the frames showed is counted into
+    /// its summary for the log (and at `debug`, when its pictures came is
+    /// said), then it counts afresh. `told`: the source whose pictures the
+    /// capture's health tells.
     fn log(&mut self, sources: &mut [Source], looks: u32, told: u64) {
         let gone = self.since.elapsed();
         if gone < Duration::from_secs(5) {
             return;
         }
-        let kind = if looks == 1 { "frame timing" } else { "frame blending" };
         for s in sources.iter_mut() {
             let st = std::mem::replace(&mut s.stats, SourceStats::new());
             if st.frames == 0 {
                 continue;
             }
-            let who = if s.id == 0 { format!("{kind}: the game") } else { format!("{kind} of {}: it", s.name) };
-            static TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *TIMING.get_or_init(|| std::env::var_os("HASTECLIP_BLEND_LOG").is_some()) {
+            if log::log_enabled!(log::Level::Debug) {
                 let t = &st.timing;
-                eprintln_later!(
-                    "{who}: its pictures by how far apart they came, in quarters of a look's time (0 to 8 and more), {:?}; by where between two looks each fell, in quarters from halfway between them (the middle two are near a look), {:?}; {} came before the one before{}",
+                log::debug!(
+                    "frame blending of {}: its pictures by how far apart they came, in quarters of a look's time (0 to 8 and more), {:?}; by where between two looks each fell, in quarters from halfway between them (the middle two are near a look), {:?}; {} came before the one before{}",
+                    if s.id == 0 { "the main capture" } else { &s.name },
                     t.apart,
                     t.within,
                     t.backwards,
                     if s.id == told { "; its pictures are told" } else { "" }
                 );
             }
-            // On the pacer: written by another thread.
-            eprintln_later!(
-                "{who} showed {:.0} pictures/s; {looks} looks per frame, {}-{} different pictures in each, {:.0}% of frames with {looks}; {} pictures too late (waited up to {:.0} ms), over {} frames{}",
-                st.pictures as f64 / gone.as_secs_f64(),
-                st.fewest,
-                st.most,
-                st.full as f64 * 100.0 / st.frames as f64,
-                st.late,
-                self.wait * 1000.0,
-                st.frames,
-                match self.caught_up {
-                    n if n > 0 && s.id == 0 => format!("; fell up to {:.2} s behind, skipped {n} frames to catch up", self.behind),
-                    _ => String::new(),
-                }
-            );
+            let (caught_up, behind) = if s.id == 0 { (self.caught_up, self.behind) } else { (0, 0.0) };
+            let window = crate::rates::Window {
+                secs: gone.as_secs_f64(),
+                pictures: st.pictures,
+                frames: st.frames,
+                full: st.full,
+                fewest: st.fewest,
+                most: st.most,
+                late: st.late,
+                waited: Some(self.wait),
+                caught_up,
+                behind,
+            };
+            s.rates.add(window, looks);
         }
         *self = Self::new();
     }
@@ -3516,7 +3519,7 @@ fn skipped(dropped: &mut u64, n: u64) {
     *dropped += n;
     crate::count_skipped(n);
     if n > 0 && (before == 0 || dropped.ilog2() > before.ilog2()) {
-        eprintln_later!("video is behind: {dropped} frames skipped");
+        log::warn!("video is behind: {dropped} frames skipped");
     }
 }
 

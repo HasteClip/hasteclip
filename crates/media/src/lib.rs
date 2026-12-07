@@ -5,6 +5,9 @@
 //! the render live is the app's business; this crate only probes and renders.
 //!
 //! Backed by the `ffmpeg`/`ffprobe` binaries ([`ffmpeg`], [`ffprobe`]).
+// What it says goes through the log (`log`'s macros; see
+// capture::logging's guide), never straight to stderr or stdout: clippy.toml.
+#![deny(clippy::print_stderr, clippy::print_stdout)]
 
 mod mp4;
 pub mod pcm;
@@ -1411,7 +1414,7 @@ pub fn render_with_progress(
     let edit = if output == edit.output {
         edit
     } else {
-        eprintln!("export: {}, so H.264", if ext.eq_ignore_ascii_case("mov") { "a MOV file can't hold AV1" } else { "no AV1 encoder works here" });
+        log::warn!("export: {}, so H.264", if ext.eq_ignore_ascii_case("mov") { "a MOV file can't hold AV1" } else { "no AV1 encoder works here" });
         instead = Edit { output, ..edit.clone() };
         &instead
     };
@@ -1730,7 +1733,7 @@ fn render_video(source: &Path, info: &ClipInfo, edit: &Edit, pieces: &[Piece], w
             match capture::export::render_video(&job, out, progress) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
-                Err(e) => eprintln!("export: the graphics card couldn't make it ({e:#}); ffmpeg does"),
+                Err(e) => log::warn!("export: the graphics card couldn't make it ({e:#}); ffmpeg does"),
             }
         }
         return encode(&parts, out, progress);

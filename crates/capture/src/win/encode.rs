@@ -106,7 +106,7 @@ impl Encoder {
         let queue = queue_len(setup.fps);
         let pool = TexturePool::new(gpu, width, height, queue + 8)?;
         let (tx, rx) = mpsc::sync_channel::<Frame>(queue);
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, Setup)>>();
         let failed = Arc::new(AtomicBool::new(false));
         let (gpu2, pool2, failed2) = (gpu.clone(), pool.clone(), failed.clone());
         let thread = thread::spawn(move || {
@@ -121,7 +121,7 @@ impl Encoder {
                     return;
                 }
             };
-            let _ = ready_tx.send(Ok(name));
+            let _ = ready_tx.send(Ok((name, setup)));
             let mut run = Run {
                 gpu: gpu2,
                 pool: pool2,
@@ -137,11 +137,22 @@ impl Encoder {
                 stream: setup.stream,
             };
             if let Err(e) = run.run(backend, rx) {
-                eprintln!("video encoder stopped: {e:#}");
+                log::error!("video encoder stopped: {e:#}");
                 failed2.store(true, Ordering::Relaxed);
             }
         });
-        let name = ready_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| anyhow!("the video encoder didn't start"))??;
+        let (name, used) = ready_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| anyhow!("the video encoder didn't start"))??;
+        let what = match (used.export, used.stream) {
+            (true, _) => "the export",
+            (false, Some(_)) => "a stream",
+            (false, None) => "the capture",
+        };
+        let how = if used.export {
+            String::new()
+        } else {
+            format!(", {} frames queued at most{}", queue, if low_latency(&used) { ", low latency (it reordered frames before)" } else { "" })
+        };
+        log::info!("video encoder for {what}: {name}, {} {width}×{height} at {} fps, {} kb/s{how}", used.codec.label(), used.fps, used.kbps);
         Ok(Self { tx: Some(tx), thread: Some(thread), pool, name, failed })
     }
 
@@ -182,7 +193,7 @@ impl Encoder {
             if t.is_finished() {
                 let _ = t.join();
             } else {
-                eprintln!("video encoder didn't finish in 5 s; left behind");
+                log::warn!("video encoder didn't finish in 5 s; left behind");
                 return false;
             }
         }
@@ -281,7 +292,7 @@ fn open(gpu: &Gpu, width: u32, height: u32, s: &mut Setup) -> Result<(Backend, S
             );
         }
         if !errors.is_empty() {
-            eprintln!("hardware {} encoders failed, using software: {}", s.codec.label(), errors.join("; "));
+            log::warn!("hardware {} encoders failed, using software: {}", s.codec.label(), errors.join("; "));
         }
     }
 
@@ -310,7 +321,7 @@ fn open(gpu: &Gpu, width: u32, height: u32, s: &mut Setup) -> Result<(Backend, S
                     () if errors.is_empty() => "no graphics card encoder for it".to_owned(),
                     () => errors.join("; "),
                 };
-                eprintln!("no AV1 encoder works here ({card}, and this ffmpeg has no SVT-AV1): recording H.264");
+                log::info!("no AV1 encoder works here ({card}, and this ffmpeg has no SVT-AV1): recording H.264");
                 s.kbps = VideoCodec::Av1.equivalent_kbps(s.kbps, VideoCodec::H264);
                 s.codec = VideoCodec::H264;
                 return open(gpu, width, height, s);
@@ -903,7 +914,7 @@ impl Run {
                     bail!("the encoder gave frame {n} after frame {last}: B-frames, though asked for none");
                 }
                 if !REORDERED.swap(true, Ordering::Relaxed) {
-                    eprintln!("the encoder gave frame {n} after frame {last}: B-frames, though asked for none; from the next recording on, it works in low latency");
+                    log::warn!("the encoder gave frame {n} after frame {last}: B-frames, though asked for none; from the next recording on, it works in low latency");
                 }
             }
             self.last_out = Some(n);
