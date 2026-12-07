@@ -124,7 +124,7 @@ impl Tray {
             let tray = match built {
                 Ok(t) => t,
                 Err(e) => {
-                    eprintln!("no tray icon: {e}");
+                    log::warn!("no tray icon: {e}");
                     return None;
                 }
             };
@@ -453,7 +453,7 @@ mod linux {
     /// Put the item in the tray. `None` where nothing shows tray icons.
     pub fn spawn(ctx: &egui::Context, tx: mpsc::Sender<Cmd>, quick: crate::service::QuickSave) -> Option<ksni::blocking::Handle<Item>> {
         if !host_present() {
-            eprintln!("no tray icon: this desktop doesn't show tray icons (on GNOME, the AppIndicator extension adds them); closing the window quits");
+            log::warn!("no tray icon: this desktop doesn't show tray icons (on GNOME, the AppIndicator extension adds them); closing the window quits");
             return None;
         }
         // The glyph alone, as the tray's other icons are (and as on Windows),
@@ -475,7 +475,7 @@ mod linux {
         match item.spawn() {
             Ok(handle) => Some(handle),
             Err(e) => {
-                eprintln!("no tray icon: {e}");
+                log::warn!("no tray icon: {e}");
                 None
             }
         }
@@ -499,7 +499,6 @@ const PORT: u16 = 52131;
 
 /// Another HasteClip runs (or something else has its port): asked before
 /// [`claim`], which may then show that one and exit.
-#[cfg(any(windows, target_os = "linux"))]
 pub fn another_running() -> bool {
     std::net::TcpListener::bind(("127.0.0.1", PORT)).is_err()
 }
@@ -513,7 +512,7 @@ fn claim_on(port: u16) -> Option<Option<std::net::TcpListener>> {
             Ok(running) if from_build_folder() => take_over(running, port),
             Ok(mut running) => {
                 let _ = running.write_all(b"show");
-                eprintln!("HasteClip is already running: showed that one instead");
+                log::warn!("HasteClip is already running: showed that one instead");
                 None
             }
             // Something else has the port: run anyway, alone.
@@ -562,12 +561,12 @@ fn take_over(mut running: std::net::TcpStream, port: u16) -> Option<Option<std::
         while Instant::now() < until {
             std::thread::sleep(Duration::from_millis(100));
             if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-                crate::logfile::tell("HasteClip was already running: it quit, so this one runs");
+                log::info!("HasteClip was already running: it quit, so this one runs");
                 return Some(Some(listener));
             }
         }
     }
-    crate::logfile::tell("HasteClip is already running, and this build of your own can't start beside it. Quit HasteClip from the tray, then run this again.");
+    log::error!("HasteClip is already running, and this build of your own can't start beside it. Quit HasteClip from the tray, then run this again.");
     None
 }
 

@@ -50,7 +50,7 @@ pub(crate) fn monitors() -> Vec<Monitor> {
     match x11rb::connect(None) {
         Ok((conn, screen)) => monitors_on(&conn, screen),
         Err(e) => {
-            eprintln!("X11: can't connect to the X server: {e}");
+            log::warn!("X11: can't connect to the X server: {e}");
             Vec::new()
         }
     }
@@ -129,7 +129,7 @@ impl Grab {
         // XFixes, too, wants our version first.
         let pointer = conn.xfixes_query_version(4, 0).ok().and_then(|c| c.reply().ok()).is_some_and(|v| v.major_version >= 1);
         let size = area.width as usize * area.height as usize * 4;
-        let shm = Shm::attach(&conn, size).inspect_err(|e| eprintln!("X11: no shared memory ({e:#}): reading the screen the slow way")).ok();
+        let shm = Shm::attach(&conn, size).inspect_err(|e| log::warn!("X11: no shared memory ({e:#}): reading the screen the slow way")).ok();
         Ok(Self { conn, root, area, order, shm, pointer, last: Vec::new(), last_pointer: None })
     }
 

@@ -2,6 +2,8 @@
 //! `webcam_track_bench`): what a save-time render costs, and what a second
 //! encoder costs while capturing. Built from the recorder's own pieces
 //! (decoder, compositor, encoder, writer), so the numbers are the app's.
+//! They're printed: what the example is run for, not log lines.
+#![allow(clippy::print_stdout)]
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

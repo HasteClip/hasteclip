@@ -51,6 +51,25 @@ pub enum SourceKind {
     Video { id: String },
 }
 
+impl SourceKind {
+    /// What it records, in words, for the log: "everything the computer
+    /// plays, apps with a source of their own left out, leaving out
+    /// FXSound.exe".
+    pub fn describe(&self) -> String {
+        match self {
+            SourceKind::Microphone { device } => format!("microphone {device}"),
+            SourceKind::Desktop { exclude_app_sources, leave_out } => {
+                let apps = if *exclude_app_sources { ", apps with a source of their own left out" } else { "" };
+                let out = if leave_out.is_empty() { String::new() } else { format!(", leaving out {}", leave_out.join(", ")) };
+                format!("everything the computer plays{apps}{out}")
+            }
+            SourceKind::Output { device } => format!("output device {device}"),
+            SourceKind::App { bundle_id } => format!("app {bundle_id}"),
+            SourceKind::Video { .. } => "a video source's sound".to_owned(),
+        }
+    }
+}
+
 /// One source to capture, and where its audio goes in the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSource {
@@ -386,12 +405,12 @@ impl Mic {
         }
     }
 
-    /// Log `line` about this mic, unless it's what was said last. Through
-    /// [`crate::log_later`]: the mics are locked meanwhile, and a mic switch
-    /// or stopping would wait for a line that waits for stderr.
+    /// Log `line` about this mic, unless it's what was said last (the
+    /// logger never waits for where its lines go: the mics are locked
+    /// meanwhile).
     fn say(&mut self, line: String) {
         if line != self.said {
-            crate::eprintln_later!("{} microphone \"{}\": {line}", chrono::Local::now().format("%H:%M:%S"), self.device);
+            log::info!("microphone \"{}\": {line}", self.device);
             self.said = line;
         }
     }
@@ -796,7 +815,7 @@ impl AudioCapture {
                 if self.system.is_none() {
                     match SystemAudio::start(Vec::new()) {
                         Ok(system) => self.system = Some(system),
-                        Err(e) => eprintln!("audio source \"{}\": {e:#}", source.name),
+                        Err(e) => log::warn!("audio source \"{}\": {e:#}", source.name),
                     }
                 }
                 match self.system.as_mut() {
@@ -968,10 +987,8 @@ fn mic_errors(name: String, health: Arc<MicHealth>) -> impl FnMut(cpal::Error) +
 /// starts as a gap (an "underrun or overrun"), which isn't lost audio: that's
 /// ignored. A real dropout later — the mic's buffer filled before it was read,
 /// usually because the PC was too busy — is reported, at most once a minute.
-/// It runs on the thread that reads the mic, so its lines go to the log
-/// through [`crate::log_later`]: a line written straight to stderr waits for
-/// wherever that goes (11-20 ms to a file, as long as text is selected in a
-/// terminal), and the mic isn't read meanwhile.
+/// It runs on the thread that reads the mic, which mustn't wait: the
+/// logger hands its lines to a thread of its own (`crate::logging`).
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn quiet_xruns(name: String) -> impl FnMut(cpal::Error) + Send + 'static {
     let started = std::time::Instant::now();
@@ -979,7 +996,7 @@ pub(crate) fn quiet_xruns(name: String) -> impl FnMut(cpal::Error) + Send + 'sta
     let mut reported: Option<std::time::Instant> = None;
     move |e| {
         if !matches!(e.kind(), cpal::ErrorKind::Xrun) {
-            crate::eprintln_later!("microphone \"{name}\": {e}");
+            log::warn!("microphone \"{name}\": {e}");
             return;
         }
         if started.elapsed() < std::time::Duration::from_secs(1) {
@@ -987,7 +1004,7 @@ pub(crate) fn quiet_xruns(name: String) -> impl FnMut(cpal::Error) + Send + 'sta
         }
         dropouts += 1;
         if reported.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
-            crate::eprintln_later!("microphone \"{name}\": {dropouts} short dropout(s) — it wasn't read in time (the PC was busy)");
+            log::warn!("microphone \"{name}\": {dropouts} short dropout(s) — it wasn't read in time (the PC was busy)");
             reported = Some(std::time::Instant::now());
             dropouts = 0;
         }

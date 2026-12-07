@@ -126,21 +126,18 @@ fn already_read(path: &Path, kept: &Kept) -> bool {
 /// Read the clip and start decoding its sound, but for what's `kept`.
 fn load(source: &Path, kept: &mut Kept) -> Result<Loaded, String> {
     let info = kept.probe(source).map_err(|e| e.to_string())?;
+    crate::handoff::log_opening("player", source, &info);
     // Track 1 is the mix in our clips; in any other file it's simply the
     // first. Playing starts with what's decoded: no waiting for the whole
     // file to be read.
     let tracks: Vec<usize> = info.audio.first().map(|a| a.index).into_iter().collect();
-    if crate::player::debug() {
-        eprintln!("{:>8.3} viewer: clip read", crate::player::uptime());
-    }
+    log::debug!("viewer: clip read");
     let pcm = kept.sound(source, &tracks, || {
         media::pcm::decode_streaming(source, &tracks, info.duration, |result| {
             if let Err(e) = result {
-                eprintln!("decoding the sound: {e:#}");
+                log::warn!("decoding the sound: {e:#}");
             }
-            if crate::player::debug() {
-                eprintln!("{:>8.3} viewer: sound all decoded", crate::player::uptime());
-            }
+            log::debug!("viewer: sound all decoded");
         })
     });
     let span = recording_span(source, info.duration, kept);
@@ -257,7 +254,7 @@ impl Viewer {
         std::thread::spawn(move || {
             let result = crate::cloud::play_links(&i).and_then(|(url, _)| load(Path::new(&url), &mut kept));
             if let Err(e) = &result {
-                eprintln!("couldn't play cloud clip {i}: {e}");
+                log::warn!("couldn't play cloud clip {i}: {e}");
             }
             let _ = tx.send((result, kept));
             repaint.request_repaint();
@@ -267,9 +264,7 @@ impl Viewer {
 
     /// Play `clip` from `source` (the clip itself, or a copy of it).
     fn open_from(ctx: &egui::Context, clip: &Path, source: &Path, cloud: Option<&str>, resume: Option<Resume>, mut handoff: Handoff) -> Self {
-        if crate::player::debug() {
-            eprintln!("{:>8.3} viewer: opening {}", crate::player::uptime(), clip.display());
-        }
+        log::debug!("viewer: opening {}", clip.display());
         let state = if already_read(source, &handoff.kept) {
             match load(source, &mut handoff.kept) {
                 Ok(l) => State::Ready(Box::new(Ready::new(ctx, clip, l, resume, &mut handoff))),
@@ -286,7 +281,7 @@ impl Viewer {
             std::thread::spawn(move || {
                 let result = load(&src, &mut kept);
                 if let Err(e) = &result {
-                    eprintln!("couldn't open {} in the player: {e}", src.display());
+                    log::warn!("couldn't open {} in the player: {e}", src.display());
                 }
                 let _ = tx.send((result, kept));
                 repaint.request_repaint();

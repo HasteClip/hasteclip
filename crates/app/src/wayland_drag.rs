@@ -45,7 +45,7 @@ static DRAG: OnceLock<Option<Drag>> = OnceLock::new();
 /// drag is heard). Whether it can be done here: a Wayland session whose
 /// compositor has a data device.
 pub fn prepare(frame: &eframe::Frame) -> bool {
-    DRAG.get_or_init(|| setup(frame).inspect_err(|e| eprintln!("dragging clips out: {e}")).ok()).is_some()
+    DRAG.get_or_init(|| setup(frame).inspect_err(|e| log::warn!("dragging clips out: {e}")).ok()).is_some()
 }
 
 fn setup(frame: &eframe::Frame) -> Result<Drag, String> {

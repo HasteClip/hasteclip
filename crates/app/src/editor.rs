@@ -73,18 +73,15 @@ struct Loaded {
 /// follow once it's all there.
 fn load(source: &Path, kept: &mut Kept) -> Result<Loaded, String> {
     let info = kept.probe(source).map_err(|e| e.to_string())?;
+    crate::handoff::log_opening("editor", source, &info);
     let tracks: Vec<usize> = info.source_tracks().iter().map(|t| t.index).collect();
-    if crate::player::debug() {
-        eprintln!("{:>8.3} editor: clip read, decoding {} tracks", crate::player::uptime(), tracks.len());
-    }
+    log::debug!("editor: clip read, decoding {} tracks", tracks.len());
     let pcm = kept.sound(source, &tracks, || {
         media::pcm::decode_streaming(source, &tracks, info.duration, |result| {
             if let Err(e) = result {
-                eprintln!("decoding the sound: {e:#}");
+                log::warn!("decoding the sound: {e:#}");
             }
-            if crate::player::debug() {
-                eprintln!("{:>8.3} editor: sound all decoded", crate::player::uptime());
-            }
+            log::debug!("editor: sound all decoded");
         })
     });
     Ok(Loaded { info, pcm })

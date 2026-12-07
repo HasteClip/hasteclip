@@ -469,7 +469,7 @@ fn capture_loop(target: &Target, shared: &CaptureShared) {
                 // Once each time it's another reason.
                 let why = format!("{e:#}");
                 if said.as_ref() != Some(&why) {
-                    eprintln!("{name}: {why}");
+                    log::info!("{name}: {why}");
                     said = Some(why);
                 }
                 wait(Duration::from_secs(if matches!(target, Target::Window(_)) { 1 } else { 3 }));
@@ -545,7 +545,7 @@ impl VideoFeed {
         let size = fit_within((size.0.max(2), size.1.max(2)), MAX_VIDEO);
         let _ = thread::Builder::new().name("video layer".into()).spawn(move || {
             if let Err(e) = play_video(&path, size, fps, sound, &shared2) {
-                eprintln!("video layer {}: {e:#}", path.display());
+                log::warn!("video layer {}: {e:#}", path.display());
             }
         });
         Self { shared }
@@ -581,7 +581,7 @@ fn play_video(path: &Path, size: (u32, u32), fps: f64, sound: Option<String>, sh
     let mut sound = sound.and_then(|id| match Sound::open(path, &id) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("video layer {}: no sound ({e:#})", path.display());
+            log::warn!("video layer {}: no sound ({e:#})", path.display());
             None
         }
     });
@@ -799,7 +799,7 @@ impl Sound {
         self.held = None;
         self.ended = false;
         if let Err(e) = self.reader.rewind() {
-            eprintln!("video sound: {e:#}");
+            log::warn!("video sound: {e:#}");
             self.ended = true;
         }
     }

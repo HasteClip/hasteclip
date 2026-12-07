@@ -61,7 +61,7 @@ fn show(visible: bool) {
     );
     std::thread::spawn(move || {
         if let Err(e) = pollster::block_on(run(&script)) {
-            eprintln!("KWin couldn't {} the window: {e}", if visible { "show" } else { "hide" });
+            log::warn!("KWin couldn't {} the window: {e}", if visible { "show" } else { "hide" });
         }
     });
 }

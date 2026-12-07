@@ -51,11 +51,11 @@ const NEAR: usize = 2 * PREVIEW_RATE as usize;
 /// starts over there.
 const SETTLE: Duration = Duration::from_millis(120);
 
-/// Debug log (`HASTECLIP_DEBUG_VIDEO`, as the player's): when runs start
-/// and how soon the sound they're for is there.
+/// Whether the debug log has when runs start and how soon the sound
+/// they're for is there (`HASTECLIP_LOG=media::pcm=debug`, or
+/// `HASTECLIP_DEBUG_VIDEO=1` with the player's).
 fn debug() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some())
+    log::log_enabled!(log::Level::Debug)
 }
 
 /// Seconds a frame of the sound is at.
@@ -87,12 +87,14 @@ pub fn busy() -> bool {
     DECODING.load(Ordering::Relaxed) > 0
 }
 
-/// One track: stereo at [`PREVIEW_RATE`], each frame as two 16-bit samples
-/// in one atomic (left in the low half). Half the memory of 32-bit floats
-/// (a 10-minute clip's four tracks took 920 MB in the editor), and plenty
-/// for listening: [`SCALE`] keeps one bit of headroom, so sound over full
-/// scale (AAC can decode past it) isn't clipped, with its steps at -84 dBFS,
-/// under the AAC sound's own noise.
+/// One track: stereo at [`PREVIEW_RATE`], frame `i` the sound heard `i` /
+/// [`PREVIEW_RATE`] seconds into the clip (from the file's start, as `-ss`
+/// counts: silence before the track's own start, see [`crate::IN_PLACE`]).
+/// Each frame is two 16-bit samples in one atomic (left in the low half):
+/// half the memory of 32-bit floats (a 10-minute clip's four tracks took
+/// 920 MB in the editor), and plenty for listening: [`SCALE`] keeps one bit
+/// of headroom, so sound over full scale (AAC can decode past it) isn't
+/// clipped, with its steps at -84 dBFS, under the AAC sound's own noise.
 pub struct PcmTrack {
     frames: Box<[AtomicU32]>,
     /// A bit for each block of [`BLOCK`] frames: decoded.
@@ -313,34 +315,7 @@ pub fn decode_streaming(source: &Path, indices: &[usize], duration: f64, finishe
     std::thread::Builder::new()
         .name("decode audio".into())
         .spawn(move || {
-            // Where each track's sound starts in the file's time, which a run
-            // starting part way needs (see `Run::start`): asked of ffprobe
-            // now, beside the first run, not once a jump wants it. Then a
-            // jump waited for it: 0.7 s, 1.2 s on a hard drive busy with the
-            // clip (measured).
-            let starts = Arc::new(std::sync::OnceLock::new());
-            let read_starts = {
-                let (source, indices) = (source.clone(), indices.clone());
-                move || {
-                    let t0 = Instant::now();
-                    let starts = sound_starts(&source, &indices);
-                    if debug() {
-                        eprintln!("sound: where each track starts, by ffprobe, in {} ms", t0.elapsed().as_millis());
-                    }
-                    starts
-                }
-            };
-            {
-                let (starts, read_starts) = (starts.clone(), read_starts.clone());
-                let _ = std::thread::Builder::new().name("sound starts".into()).spawn(move || {
-                    starts.get_or_init(read_starts);
-                });
-            }
-            let result = fill(&indices, &weak, &cancel, &|start| {
-                // (Waits for the read above if it's still going.)
-                let starts = if start * BLOCK > PREROLL { starts.get_or_init(read_starts.clone()).as_slice() } else { &[] };
-                Run::start(&source, &indices, start, starts, &weak, &cancel)
-            });
+            let result = fill(&indices, &weak, &cancel, &|start| Run::start(&source, &indices, start, &weak, &cancel));
             RUNNING.lock().unwrap().retain(|(_, c)| !Arc::ptr_eq(c, &cancel));
             DECODING.fetch_sub(1, Ordering::Relaxed);
             if let Some(pcm) = weak.upgrade() {
@@ -383,7 +358,7 @@ fn fill<R: Running>(indices: &[usize], pcm: &Weak<Pcm>, cancel: &AtomicBool, sta
             Err(e) => return Some(Err(e)),
         };
         if debug() {
-            eprintln!("sound: run from {:.2} s started in {} ms", secs(from * BLOCK), began.elapsed().as_millis());
+            log::debug!("sound: run from {:.2} s started in {} ms", secs(from * BLOCK), began.elapsed().as_millis());
         }
         // Its first block, in every track (debug log).
         let mut first = !debug();
@@ -400,7 +375,7 @@ fn fill<R: Running>(indices: &[usize], pcm: &Weak<Pcm>, cancel: &AtomicBool, sta
             };
             if !first && !p.missing(from) {
                 first = true;
-                eprintln!("sound: {:.2} s there {} ms after its run began", secs(from * BLOCK), began.elapsed().as_millis());
+                log::debug!("sound: {:.2} s there {} ms after its run began", secs(from * BLOCK), began.elapsed().as_millis());
             }
             let at = p.at.load(Ordering::Relaxed);
             let coming = at >= from * BLOCK && at <= run.at().saturating_add(NEAR);
@@ -419,7 +394,7 @@ fn fill<R: Running>(indices: &[usize], pcm: &Weak<Pcm>, cancel: &AtomicBool, sta
                 // (measured). What it still stores is right anyway.
                 run.stop();
                 if debug() {
-                    eprintln!("sound: playhead at {:.2} s ({}): run stopped", secs(at), if p.playing.load(Ordering::Relaxed) { "playing" } else { "settled" });
+                    log::debug!("sound: playhead at {:.2} s ({}): run stopped", secs(at), if p.playing.load(Ordering::Relaxed) { "playing" } else { "settled" });
                 }
                 // Stopped for the playhead: not a fault.
                 break None;
@@ -435,44 +410,6 @@ fn fill<R: Running>(indices: &[usize], pcm: &Weak<Pcm>, cancel: &AtomicBool, sta
             _ => fruitless = 0,
         }
     }
-}
-
-/// Where each of these audio streams (`indices`, as `0:a:<index>`) starts
-/// in `source`'s time (frames after the file's start, which `-ss` counts
-/// from): a stream decoded from the start begins with its first sample,
-/// which may come after the picture's first (18 ms in some of our clips).
-/// Zero for any ffprobe doesn't say.
-fn sound_starts(source: &Path, indices: &[usize]) -> Vec<usize> {
-    #[derive(serde::Deserialize)]
-    struct Probe {
-        #[serde(default)]
-        streams: Vec<Stream>,
-        format: Option<Format>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Stream {
-        start_time: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Format {
-        start_time: Option<String>,
-    }
-    let out = crate::ffprobe()
-        .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=start_time:format=start_time", "-of", "json"])
-        .arg(source)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let probe: Option<Probe> = out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok());
-    let secs = |s: &Option<String>| s.as_deref().and_then(|s| s.parse::<f64>().ok());
-    let file = probe.as_ref().and_then(|p| p.format.as_ref()).and_then(|f| secs(&f.start_time)).unwrap_or(0.0);
-    indices
-        .iter()
-        .map(|&i| {
-            let start = probe.as_ref().and_then(|p| p.streams.get(i)).and_then(|s| secs(&s.start_time)).unwrap_or(file);
-            ((start - file) * PREVIEW_RATE as f64).round().max(0.0) as usize
-        })
-        .collect()
 }
 
 /// What a run did, in all its tracks.
@@ -508,9 +445,7 @@ struct Run {
 
 impl Run {
     /// Decode `source`'s tracks (`indices`) into `pcm` from block `start`.
-    /// `starts`: where each track's sound starts in the file's time (frames,
-    /// see [`sound_starts`]), for a run that starts part way.
-    fn start(source: &Path, indices: &[usize], start: usize, starts: &[usize], pcm: &Weak<Pcm>, cancel: &Arc<AtomicBool>) -> Result<Self> {
+    fn start(source: &Path, indices: &[usize], start: usize, pcm: &Weak<Pcm>, cancel: &Arc<AtomicBool>) -> Result<Self> {
         let at_frame = start * BLOCK;
         // From a little before (thrown away), unless from the very start.
         let from = at_frame.saturating_sub(PREROLL);
@@ -522,17 +457,18 @@ impl Run {
             let mut cmd = crate::ffmpeg();
             cmd.args(["-hide_banner", "-loglevel", "error", "-vn"]);
             if from > 0 {
-                // A track is stored from its own first sound (frame 0 is its
-                // first sample, as decoding from the start gives it), and
-                // `-ss` goes by the file's time: where its sound starts is
-                // added (a clip's sound can start 18 ms after its picture).
-                let at = from + starts.get(k).copied().unwrap_or(0);
-                cmd.args(["-ss", &format!("{:.6}", at as f64 / PREVIEW_RATE as f64)]);
+                // By the file's time, as a track's frames are (`IN_PLACE`
+                // below): the same frames as a run from the start.
+                cmd.args(["-ss", &format!("{:.6}", secs(from))]);
             }
             let mut child = cmd
                 .arg("-i")
                 .arg(source)
-                .args(["-map", &format!("0:a:{i}"), "-ac", "2", "-ar", &PREVIEW_RATE.to_string()])
+                // Frame `i` is the sound `i` / PREVIEW_RATE seconds from where
+                // ffmpeg counts (the file's start, or where `-ss` sought to),
+                // silence before the track's own start (up to 21 ms in our
+                // clips): it plays with its picture.
+                .args(["-map", &format!("0:a:{i}"), "-af", crate::IN_PLACE, "-ac", "2", "-ar", &PREVIEW_RATE.to_string()])
                 .args(["-f", "f32le", "-"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -864,9 +800,9 @@ mod tests {
 
     /// The sound decoded from part way is the sound decoded from the start,
     /// sample for sample: a run starting at a click joins up with the rest
-    /// without a seam. Also where the sound starts after the picture (18 ms
-    /// in some of our clips; here 79 ms: offset 0.1 s, less the AAC
-    /// encoder's own delay), whose start `-ss` counts from.
+    /// without a seam. Also where the sound starts after the picture (here
+    /// 79 ms: offset 0.1 s, less the AAC encoder's own delay): both count
+    /// from the file's start ([`crate::IN_PLACE`]), as `-ss` does.
     #[test]
     fn decoding_from_part_way_matches_from_the_start() {
         let dir = std::env::temp_dir().join(format!("hc-pcm-{}", std::process::id()));
@@ -897,22 +833,54 @@ mod tests {
             part.playing_at(307_200, true);
             let (weak, cancel) = (Arc::downgrade(&part), Arc::new(AtomicBool::new(false)));
             let starts = std::sync::Mutex::new(Vec::new());
-            let offsets = sound_starts(&file, &[0]);
-            assert_eq!(offsets, [if k == 0 { 0 } else { 3776 }], "where the sound starts");
             let start = |b: usize| {
                 starts.lock().unwrap().push(b);
-                Run::start(&file, &[0], b, &offsets, &weak, &cancel)
+                Run::start(&file, &[0], b, &weak, &cancel)
             };
             assert!(matches!(fill(&[0], &weak, &cancel, &start), Some(Ok(()))));
             assert_eq!(*starts.lock().unwrap(), [300, 0]);
             let (a, b) = (&whole.tracks()[0], &part.tracks()[0]);
-            assert_eq!(a.end(), b.end(), "sound starting at {offset} s ({offsets:?})");
+            assert_eq!(a.end(), b.end(), "sound starting at {offset} s");
             let end = a.end().unwrap();
             assert!(end > 9 * 48_000, "{end}");
             let (a, b) = (a.to_vec(), b.to_vec());
             let worst = a.iter().zip(&b).enumerate().map(|(i, (x, y))| ((x - y).abs(), i / 2)).fold((0.0f32, 0), |m, d| if d.0 > m.0 { d } else { m });
             assert!(worst.0 < 1e-3, "sound starting at {offset} s: frame {} differs by {}", worst.1, worst.0);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sound that starts after its picture in the file (79 ms here, up to
+    /// 21 ms in our clips) is played where the file puts it, with its
+    /// picture: frame `i` of a track is heard at `i` / [`PREVIEW_RATE`]
+    /// seconds into the clip, silence before the sound starts. From its
+    /// first sample on, it was a whole start early. A run from part way (a
+    /// click) puts it in the same place.
+    #[test]
+    fn late_sound_is_heard_with_its_picture() {
+        let dir = std::env::temp_dir().join(format!("hc-pcm-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("late.mp4");
+        crate::test_clips::late_sound(&src, 0.1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pcm = decode_streaming(&src, &[0], 3.1, move |r| {
+            let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap().unwrap();
+        let track = &pcm.tracks()[0];
+        let at = crate::test_clips::burst_at(&track.to_vec());
+        println!("the burst heard at {:.1} ms, the flash at 1000.0 ms ({:+.1} ms)", at * 1000.0, (at - 1.0) * 1000.0);
+        assert!((at - 1.0).abs() < 0.002, "the sound {:+.1} ms off its picture", (at - 1.0) * 1000.0);
+        // Silence before it starts.
+        assert_eq!(track.frame(100), Some((0.0, 0.0)));
+        // From a click at 0.5 s: there too.
+        let part = empty_pcm(4 * 48_000);
+        let (weak, cancel) = (Arc::downgrade(&part), Arc::new(AtomicBool::new(false)));
+        let run = Run::start(&src, &[0], 24_000 / BLOCK, &weak, &cancel).unwrap();
+        assert!(run.wait(Duration::from_secs(30)).is_some_and(|o| o.ended), "decoded to its end");
+        let at = crate::test_clips::burst_at(&part.tracks()[0].to_vec());
+        assert!((at - 1.0).abs() < 0.002, "from part way, the sound {:+.1} ms off its picture", (at - 1.0) * 1000.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

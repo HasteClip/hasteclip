@@ -7,10 +7,15 @@
 //! from cpal on macOS and Windows, from PipeWire on Linux, and are mixed in
 //! `mixer`.
 
+// What it says goes through the log (`log`'s macros; see
+// crate::logging's guide), never straight to stderr or stdout: clippy.toml.
+#![deny(clippy::print_stderr, clippy::print_stdout)]
+
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 mod aac;
+pub mod about;
 pub mod audio;
 #[cfg(target_os = "macos")]
 mod avwriter;
@@ -35,6 +40,9 @@ pub mod output;
 /// changes (the app's player; "Listen" outside Linux).
 pub mod sound_output;
 pub mod layers;
+pub mod logging;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod rates;
 pub mod preview;
 pub mod webcam;
 pub mod sources;
@@ -80,6 +88,8 @@ pub use linux::LinuxRecorder;
 /// The capture backend for this platform. `live` gets the meters and supplies
 /// each source's volume.
 pub fn default_recorder(live: std::sync::Arc<mixer::LiveAudio>) -> Box<dyn Recorder> {
+    // A test's or a tool's lines to stderr (the app has its log started).
+    logging::to_stderr();
     #[cfg(target_os = "macos")]
     {
         Box::new(SckRecorder::new(live))
@@ -1325,45 +1335,6 @@ pub struct Devices {
     pub apps: Vec<Device>,
 }
 
-/// Write `line` to stderr (the log) from a thread that can't wait for it: it's
-/// handed to a thread of its own that writes it. The frame pacer has a few
-/// milliseconds between the game's pictures, and a line written straight to
-/// stderr waits for wherever it goes: measured, the pacer's stats (written
-/// every 5 s) took 11-20 ms to reach a file, held the pacer up 43 ms, and the
-/// pictures that came up meanwhile were too late for their frames (one
-/// repeated, the next skipped). A terminal holds a writer for as long as text
-/// in it is selected.
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
-pub(crate) fn log_later(line: String) {
-    static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<String>>> = std::sync::OnceLock::new();
-    let writer = WRITER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let spawned = std::thread::Builder::new().name("log".into()).spawn(move || {
-            for line in rx {
-                eprintln!("{line}");
-            }
-        });
-        spawned.ok().map(|_| tx)
-    });
-    match writer {
-        Some(tx) => {
-            let _ = tx.send(line);
-        }
-        // No thread for it: written here after all.
-        None => eprintln!("{line}"),
-    }
-}
-
-/// `eprintln!` through [`log_later`].
-#[cfg_attr(not(target_os = "windows"), allow(unused_macros))]
-macro_rules! eprintln_later {
-    ($($arg:tt)*) => {
-        $crate::log_later(format!($($arg)*))
-    };
-}
-#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
-pub(crate) use eprintln_later;
-
 /// One second of the running capture: frames handed to the video encoder
 /// and frames skipped, and (frame blending) each blended source's new
 /// pictures and those that missed their frame.
@@ -1771,6 +1742,106 @@ pub struct EncodeSettings {
     pub sources: Vec<sources::AudioSource>,
     /// Where to stream, and how: for [`Mode::Stream`].
     pub stream: Option<stream::StreamSettings>,
+}
+
+impl Mode {
+    /// What it's called in the log: "clipping", "recording", "streaming".
+    pub fn words(self) -> &'static str {
+        match self {
+            Mode::ReplayBuffer => "clipping",
+            Mode::Record => "recording",
+            Mode::Stream => "streaming",
+        }
+    }
+}
+
+impl EncodeSettings {
+    /// What a capture starts with, for the log: a line each for its video,
+    /// its picture (every layer, bottom first), its sound (each source and
+    /// where it goes) and where it goes. What decides most of what a
+    /// recording turns out like, and so much of what a report asks (a
+    /// source in front of the blended screen wasn't blended: issue #73).
+    /// Nothing secret: a stream's places by name, never their address.
+    pub fn describe(&self) -> String {
+        let size = match (self.size.exact, self.size.short_side) {
+            (Some((w, h)), _) => format!("exactly {w}×{h}"),
+            (None, Some(side)) => format!("{side}p"),
+            (None, None) => "the screen's own size".to_owned(),
+        };
+        let shape = self.size.shape.map_or(String::new(), |s| format!(" in {}:{} ({})", s.w, s.h, format!("{:?}", s.framing).to_lowercase()));
+        let encoder = match self.encoder {
+            EncoderMode::Auto => "hardware first",
+            EncoderMode::HardwareOnly => "hardware only",
+            EncoderMode::Software => "software",
+        };
+        let blend = if self.blend_samples > 1 { format!("frame blending {} looks a frame ({})", self.blend_samples, format!("{:?}", self.blend_shape).to_lowercase()) } else { "no frame blending".to_owned() };
+        let video = format!("video: {size}{shape} at {} fps, {} at {} kb/s ({encoder}), {blend}", self.fps, self.codec.label(), self.video_bitrate_kbps);
+        let hook = |h: &GameHook| if h.auto { "game capture on" } else { "game capture off" };
+        let display = |id: &str| if id.is_empty() { "the main display".to_owned() } else { format!("display {id}") };
+        let main = match &self.video {
+            VideoSource::Screen { id, hook: h, method } if cfg!(windows) => {
+                let how = match method {
+                    ScreenCapture::Auto => "the capture Windows suits",
+                    ScreenCapture::Duplication => "Desktop Duplication",
+                    ScreenCapture::Wgc => "Windows' capture",
+                };
+                format!("{} ({how}, {})", display(id), hook(h))
+            }
+            VideoSource::Screen { id, .. } => display(id),
+            VideoSource::Apps { ids, away_when_unfocused, hook: h } => {
+                let away = if *away_when_unfocused { "the away screen while none is in focus" } else { "the last picture while none is in focus" };
+                format!("games and apps {} ({away}, {})", if ids.is_empty() { "(none chosen)".to_owned() } else { ids.join(", ") }, hook(h))
+            }
+        };
+        let layers = self.layers.lock().map(|l| l.clone()).unwrap_or_default();
+        let picture = if layers.is_empty() {
+            format!("picture: {main}{}", self.webcam.as_ref().map_or(String::new(), |w| format!(", webcam {}", w.device)))
+        } else {
+            let each: Vec<String> = layers
+                .iter()
+                .map(|l| {
+                    let what = match &l.source {
+                        layers::LayerSource::Main => format!("the main picture, {main}"),
+                        layers::LayerSource::Camera { device, .. } => format!("webcam {device}"),
+                        layers::LayerSource::Display { id, .. } => format!("display {id}"),
+                        layers::LayerSource::Window { app, hook: h, .. } => format!("window {app} ({})", hook(h)),
+                        layers::LayerSource::Picture { .. } => "a picture".to_owned(),
+                        layers::LayerSource::Colour { .. } => "a colour".to_owned(),
+                        layers::LayerSource::Browser { width, height, .. } => format!("a web page, {width}×{height}"),
+                        layers::LayerSource::Animation { .. } => "a moving picture".to_owned(),
+                        layers::LayerSource::Video { path, .. } => format!("video {}", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())),
+                    };
+                    if l.shown() { what } else { format!("{what} (hidden)") }
+                })
+                .collect();
+            format!("picture, bottom first: {}{}", each.join("; "), if self.away_screen.is_some() { "; an away screen" } else { "" })
+        };
+        let sound = if self.sources.is_empty() {
+            "sound: none".to_owned()
+        } else {
+            let each: Vec<String> = self
+                .sources
+                .iter()
+                .map(|s| {
+                    let what = s.kind.describe();
+                    let goes = match (s.in_mix, s.own_track) {
+                        (true, true) => "in the mix and on its own track",
+                        (true, false) => "in the mix",
+                        (false, true) => "on its own track only",
+                        (false, false) => "nowhere",
+                    };
+                    format!("\"{}\" ({what}): {goes}", s.name)
+                })
+                .collect();
+            format!("sound: {}", each.join("; "))
+        };
+        let places = self.stream.as_ref().map_or(String::new(), |st| {
+            let names: Vec<String> = st.destinations.iter().map(|d| format!("{} ({}, {} fps, {} kb/s)", d.name, d.quality.short_side.map_or_else(|| "as captured".to_owned(), |s| format!("{s}p")), d.quality.fps, d.quality.kbps)).collect();
+            if names.is_empty() { String::new() } else { format!("; streams to {}", names.join(", ")) }
+        });
+        let files = format!("files: {} into {}, clipping keeps {} s{places}", self.container_ext.to_uppercase(), self.output_dir.display(), self.replay_seconds);
+        format!("{video}\n{picture}\n{sound}\n{files}")
+    }
 }
 
 /// A replay clip being saved: what it shows is settled, the file is still

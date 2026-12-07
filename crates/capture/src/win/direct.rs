@@ -296,8 +296,8 @@ impl Inner {
         let s = self.index.samples[i];
         let t0 = std::time::Instant::now();
         self.blocks.fill(s.offset, s.size)?;
-        if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() && t0.elapsed().as_millis() >= 20 {
-            eprintln!("direct decode: frame {i} waited {:.0} ms for the file", t0.elapsed().as_secs_f64() * 1000.0);
+        if t0.elapsed().as_millis() >= 20 {
+            log::debug!("direct decode: frame {i} waited {:.0} ms for the file", t0.elapsed().as_secs_f64() * 1000.0);
         }
         let data = self.blocks.slice(s.offset, s.size);
         unsafe {
@@ -586,10 +586,10 @@ unsafe fn try_open_decoder(
             let set = mft.cast::<ICodecAPI>().and_then(|api| {
                 api.SetValue(&CODECAPI_AVLowLatencyMode, &windows::Win32::System::Variant::VARIANT::from(1u32))
             });
-            if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() {
+            if log::log_enabled!(log::Level::Debug) {
                 match set {
-                    Ok(()) => eprintln!("decoder: low-latency mode"),
-                    Err(e) => eprintln!("decoder: no low-latency mode ({e})"),
+                    Ok(()) => log::debug!("decoder: low-latency mode"),
+                    Err(e) => log::debug!("decoder: no low-latency mode ({e})"),
                 }
             }
         }

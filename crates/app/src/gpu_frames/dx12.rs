@@ -70,7 +70,7 @@ impl Frames {
                 })
             },
         };
-        let (textures, planes) = opened.inspect_err(|e| eprintln!("sharing a frame failed: {e}")).ok()?;
+        let (textures, planes) = opened.inspect_err(|e| log::warn!("sharing a frame failed: {e}")).ok()?;
         self.opened.insert(s.key(), (textures, planes.clone()));
         Some(Shown { key: s.key(), planes })
     }
@@ -114,7 +114,7 @@ impl Frames {
             let opened = unsafe {
                 rs.device.as_hal::<wgpu::hal::api::Dx12>().and_then(|d| {
                     let mut fence: Option<ID3D12Fence> = None;
-                    d.raw_device().OpenSharedHandle(HANDLE(handle as *mut _), &mut fence).inspect_err(|e| eprintln!("sharing the decoder's fence failed: {}", e.message())).ok()?;
+                    d.raw_device().OpenSharedHandle(HANDLE(handle as *mut _), &mut fence).inspect_err(|e| log::warn!("sharing the decoder's fence failed: {}", e.message())).ok()?;
                     fence
                 })
             };

@@ -1097,7 +1097,7 @@ pub(crate) fn spawn_changing_mixer(
                 break;
             }
             if tick.elapsed() > Duration::from_millis(500) {
-                eprintln!("mixer: one pass took {:.2} s (a source's audio held it up)", tick.elapsed().as_secs_f32());
+                log::warn!("mixer: one pass took {:.2} s (a source's audio held it up)", tick.elapsed().as_secs_f32());
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -1234,7 +1234,7 @@ impl Mixing {
             if !self.said_stuck {
                 self.said_stuck = true;
                 let arrived: Vec<Option<i64>> = self.inputs.iter().map(|i| i.mix.feed.arrived()).collect();
-                eprintln!(
+                log::warn!(
                     "meters: stuck for {:.1} s at frame {}, aiming at {target} ({at:.3} s since the start), mixed to {:?}; newest audio per source: {arrived:?}",
                     self.moved.elapsed().as_secs_f32(),
                     self.metered.unwrap_or(0),
@@ -1243,7 +1243,7 @@ impl Mixing {
             }
         } else if self.said_stuck && self.moved.elapsed() < Duration::from_secs(1) {
             self.said_stuck = false;
-            eprintln!("meters: moving again");
+            log::info!("meters: moving again");
         }
     }
 

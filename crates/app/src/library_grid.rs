@@ -15,7 +15,7 @@
 //!   ones fade in where they land; gone ones go at once.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Pos2, Vec2, vec2};
 
@@ -132,7 +132,7 @@ pub struct Inputs<'a> {
 impl Shown {
     /// Worked out again if anything it's made from changed. `length`: a
     /// clip's length, if known (for the Longest order).
-    pub fn update(&mut self, inp: Inputs, folded_today: bool, mut length: impl FnMut(&Clip) -> Option<std::time::Duration>) -> bool {
+    pub fn update(&mut self, inp: Inputs, folded_today: bool, length: impl FnMut(&Clip) -> Option<std::time::Duration>) -> bool {
         let today = chrono::Local::now().date_naive();
         let query = inp.query.trim().to_lowercase();
         let key = ShownKey {
@@ -170,15 +170,7 @@ impl Shown {
         }
         let filtered: Vec<usize> = (0..clips.len()).filter(|&i| in_filter(&clips[i])).collect();
         let mut shown: Vec<usize> = filtered.iter().copied().filter(|&i| matches(&clips[i])).collect();
-        match inp.sort {
-            LibrarySort::Newest => {}
-            LibrarySort::Oldest => shown.reverse(),
-            LibrarySort::Longest => {
-                let lengths: HashMap<usize, Option<std::time::Duration>> = shown.iter().map(|&i| (i, length(&clips[i]))).collect();
-                shown.sort_by(|a, b| lengths[b].cmp(&lengths[a]));
-            }
-            LibrarySort::Largest => shown.sort_by(|&a, &b| clips[b].size_bytes.cmp(&clips[a].size_bytes)),
-        }
+        order(&mut shown, clips, inp.sort, length);
         let old = std::mem::take(&mut self.groups);
         self.before = old.iter().map(|g| g.items.iter().map(|it| (key_for(it, clips, inp.renders), it.clone())).collect()).collect();
         self.groups = group(clips, &shown, inp.sort, &query, inp.placeholders, &inp.new_renders, today);
@@ -196,6 +188,36 @@ impl Shown {
         self.key = Some(key);
         self.version += 1;
         true
+    }
+
+    /// What the player's Previous and Next step through from the clip at
+    /// `current`: the clips shown, in their order, when it's one of them;
+    /// every clip, in the same order, when it isn't (taken out of the
+    /// collection meanwhile, or opened from elsewhere). Indices into `clips`,
+    /// which are what this was last worked out from; `length` as for
+    /// [`Shown::update`].
+    pub fn steps(&self, clips: &[Clip], current: &Path, length: impl FnMut(&Clip) -> Option<std::time::Duration>) -> Vec<usize> {
+        if self.clips.iter().any(|&i| clips.get(i).is_some_and(|c| c.path == current)) {
+            return self.clips.clone();
+        }
+        let mut all: Vec<usize> = (0..clips.len()).collect();
+        order(&mut all, clips, self.key.as_ref().map(|k| k.sort).unwrap_or_default(), length);
+        all
+    }
+}
+
+/// Puts clips (indices into `clips`, the library's list, which is newest
+/// first) in `sort`'s order. `length`: a clip's length, if known (for the
+/// Longest order; unknown ones go last).
+fn order(list: &mut [usize], clips: &[Clip], sort: LibrarySort, mut length: impl FnMut(&Clip) -> Option<std::time::Duration>) {
+    match sort {
+        LibrarySort::Newest => {}
+        LibrarySort::Oldest => list.reverse(),
+        LibrarySort::Longest => {
+            let lengths: HashMap<usize, Option<std::time::Duration>> = list.iter().map(|&i| (i, length(&clips[i]))).collect();
+            list.sort_by(|a, b| lengths[b].cmp(&lengths[a]));
+        }
+        LibrarySort::Largest => list.sort_by(|&a, &b| clips[b].size_bytes.cmp(&clips[a].size_bytes)),
     }
 }
 
@@ -804,5 +826,38 @@ mod tests {
         assert!(!shown.update(inp(""), false, |_| None));
         assert!(shown.update(inp("12"), false, |_| None));
         assert_eq!(shown.version, 2);
+    }
+
+    /// The player steps through what the library shows, in the order picked
+    /// there (Largest first: the next clip is the next smaller one), only
+    /// what a game or a search shows, and through every clip in that order
+    /// when the one playing isn't shown.
+    #[test]
+    fn player_steps_in_the_order_shown() {
+        // The library's list is newest first; sizes and lengths out of step with it.
+        let sizes = [30, 10, 50, 20, 40];
+        let lengths = [Some(5), None, Some(20), Some(10), Some(1)];
+        let clips: Vec<Clip> = (0..5).map(|i| Clip { size_bytes: sizes[i], ..clip(i, if i < 3 { "osu!" } else { "CS2" }) }).collect();
+        let length = |c: &Clip| lengths[clips.iter().position(|d| d.path == c.path).unwrap()].map(std::time::Duration::from_secs);
+        let cols = Collections::default();
+        let links = crate::links::Links::default();
+        let steps = |sort, filter: &Filter, query: &str, playing: usize| {
+            let mut shown = Shown::default();
+            shown.update(Inputs { clips: &clips, library_version: 1, collections: &cols, filter, kind: ShowKind::All, links: &links, query, sort, lengths_version: 0, placeholders: 0, new_renders: Vec::new(), renders: &[] }, false, length);
+            shown.steps(&clips, &clips[playing].path, length)
+        };
+        let (all, cs2) = (Filter::All, Filter::Folder("CS2".into()));
+        assert_eq!(steps(LibrarySort::Newest, &all, "", 0), [0, 1, 2, 3, 4]);
+        assert_eq!(steps(LibrarySort::Oldest, &all, "", 0), [4, 3, 2, 1, 0]);
+        // From the 30-byte clip, Next is the 20-byte one and Previous the 40.
+        assert_eq!(steps(LibrarySort::Largest, &all, "", 0), [2, 4, 0, 3, 1]);
+        // Unknown lengths last.
+        assert_eq!(steps(LibrarySort::Longest, &all, "", 0), [2, 3, 0, 4, 1]);
+        // A game's clips, and what a search found: only those, in that order.
+        assert_eq!(steps(LibrarySort::Largest, &cs2, "", 3), [4, 3]);
+        assert_eq!(steps(LibrarySort::Largest, &all, "osu", 0), [2, 0, 1]);
+        // The one playing isn't shown: every clip, in the order picked.
+        assert_eq!(steps(LibrarySort::Largest, &cs2, "", 0), [2, 4, 0, 3, 1]);
+        assert_eq!(steps(LibrarySort::Oldest, &all, "cs2", 1), [4, 3, 2, 1, 0]);
     }
 }

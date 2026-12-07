@@ -48,7 +48,7 @@ pub fn load(ctx: &egui::Context, path: &Path) -> Receiver<Result<Loaded, String>
             Ok(Loaded { image, glow, pixels, bytes })
         })();
         if let Err(e) = &result {
-            eprintln!("couldn't open {} in the viewer: {e}", path.display());
+            log::warn!("couldn't open {} in the viewer: {e}", path.display());
         }
         let _ = tx.send(result);
         ctx.request_repaint();

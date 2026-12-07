@@ -62,17 +62,15 @@ impl Video {
     fn set_skips(&self, _: Vec<(u64, u64)>) { match *self {} }
 }
 
-/// `HASTECLIP_DEBUG_VIDEO=1`: log what playback does, with times.
-pub fn debug() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some())
+/// Whether what playback does is logged (`HASTECLIP_LOG=player=debug`, or
+/// `HASTECLIP_DEBUG_VIDEO=1`).
+fn debug() -> bool {
+    log::log_enabled!(log::Level::Debug)
 }
 
 macro_rules! trace {
     ($($arg:tt)*) => {
-        if debug() {
-            eprintln!("{:>8.3} player: {}", crate::player::uptime(), format!($($arg)*));
-        }
+        log::debug!($($arg)*)
     };
 }
 
@@ -145,8 +143,8 @@ const UNSEEN: std::time::Duration = std::time::Duration::from_secs(1);
 /// `since` (on the UI thread, that's a frame or more held up).
 pub fn slow(what: &str, since: std::time::Instant) {
     let took = since.elapsed();
-    if debug() && took >= std::time::Duration::from_millis(15) {
-        eprintln!("{:>8.3} SLOW: {what} took {:.1} ms", uptime(), took.as_secs_f64() * 1000.0);
+    if took >= std::time::Duration::from_millis(15) {
+        trace!("SLOW: {what} took {:.1} ms", took.as_secs_f64() * 1000.0);
     }
 }
 
@@ -1998,7 +1996,7 @@ fn open_engine(ctx: &egui::Context, source: &Path, info: &ClipInfo) -> Receiver<
         }
     });
     if let Err(e) = opened {
-        eprintln!("scrubbing through the playback decoder: no thread for the scrub engine ({e})");
+        log::warn!("scrubbing through the playback decoder: no thread for the scrub engine ({e})");
     }
     rx
 }

@@ -54,12 +54,12 @@ body:
     attributes:
       label: Log
       description: |
-        Drag the log file in here, if you can.
+        Drag the log file in here, if you can (Feedback → Report a bug shows it in a folder).
 
         - Windows: `%LOCALAPPDATA%\hasteclip\logs\hasteclip.log`
+        - macOS: `~/Library/Logs/HasteClip/hasteclip.log`
         - Linux: `~/.local/share/hasteclip/logs/hasteclip.log`
-        - macOS: there's no log file, so skip this.
 
-        If HasteClip crashed, send `hasteclip.previous.log` too.
+        It's from the HasteClip running now. If the problem was in an earlier one (it crashed, or you've restarted it since), send the one from then too: `hasteclip.previous.log` is the one before, `hasteclip.previous-2.log` to `-4` the ones before that. Your home folder shows as `~` in them, and stream keys and tokens are never in them.
     validations:
       required: false

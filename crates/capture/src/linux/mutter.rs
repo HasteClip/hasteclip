@@ -62,7 +62,7 @@ pub(crate) struct Monitor {
 
 /// The monitors in use, the main one first. Empty if Mutter can't be asked.
 pub(crate) fn monitors() -> Vec<Monitor> {
-    pollster::block_on(monitors_async()).inspect_err(|e| eprintln!("GNOME: can't list the monitors: {e:#}")).unwrap_or_default()
+    pollster::block_on(monitors_async()).inspect_err(|e| log::warn!("GNOME: can't list the monitors: {e:#}")).unwrap_or_default()
 }
 
 /// A monitor's description in `GetCurrentState`: connector, vendor,

@@ -52,27 +52,8 @@ impl App {
             // New cards (a recording, a clip being saved) belong to today: it opens.
             self.folded.set(chrono::Local::now().date_naive(), false);
         }
-        let thumbs = &mut self.thumbs;
-        let lengths_version = thumbs.lengths_version();
+        self.update_shown();
         let render_dests: Vec<PathBuf> = self.renders.iter().map(|r| r.dest.clone()).collect();
-        self.shown.update(
-            crate::library_grid::Inputs {
-                clips: &self.clips,
-                library_version: self.library_version,
-                collections: &self.collections,
-                filter: &self.library_filter,
-                kind: self.library_kind,
-                links: &self.links,
-                query: &self.library_query,
-                sort: self.settings.library_sort,
-                lengths_version,
-                placeholders,
-                new_renders: new_renders.clone(),
-                renders: &render_dests,
-            },
-            false,
-            |c| thumbs.duration(c),
-        );
         let (games, collections) = (self.shown.games.clone(), self.shown.collections.clone());
         let mut folders: Vec<String> = games.iter().filter_map(|c| if let Filter::Folder(f) = &c.filter { Some(f.clone()) } else { None }).collect();
         folders.sort_by_key(|f| f.to_lowercase());
@@ -398,6 +379,45 @@ impl App {
         }
         let shown: Vec<clips::Clip> = if action.is_some() { self.shown.clips.iter().map(|&i| self.clips[i].clone()).collect() } else { Vec::new() };
         self.do_action(ui.ctx(), frame, action, &shown);
+    }
+
+    /// What the library shows (see `library_grid`), worked out again only
+    /// when something it's made of changed: the grid's cards, and what the
+    /// player steps through.
+    pub(crate) fn update_shown(&mut self) {
+        let placeholders = usize::from(self.rec_state.recording) + self.saving;
+        let new_renders: Vec<usize> = (0..self.renders.len()).filter(|&i| self.renders[i].as_new).collect();
+        let render_dests: Vec<PathBuf> = self.renders.iter().map(|r| r.dest.clone()).collect();
+        let thumbs = &mut self.thumbs;
+        let lengths_version = thumbs.lengths_version();
+        self.shown.update(
+            crate::library_grid::Inputs {
+                clips: &self.clips,
+                library_version: self.library_version,
+                collections: &self.collections,
+                filter: &self.library_filter,
+                kind: self.library_kind,
+                links: &self.links,
+                query: &self.library_query,
+                sort: self.settings.library_sort,
+                lengths_version,
+                placeholders,
+                new_renders,
+                renders: &render_dests,
+            },
+            false,
+            |c| thumbs.duration(c),
+        );
+    }
+
+    /// What the player's Previous and Next step through from `clip`: the
+    /// clips the library shows (its game or collection, its search), in the
+    /// order picked there; see `library_grid::Shown::steps`. Indices into
+    /// `clips`.
+    pub(crate) fn steps(&mut self, clip: &std::path::Path) -> Vec<usize> {
+        self.update_shown();
+        let thumbs = &mut self.thumbs;
+        self.shown.steps(&self.clips, clip, |c| thumbs.duration(c))
     }
 
     /// What a filter is called.

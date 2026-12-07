@@ -208,7 +208,7 @@ impl Build {
     /// Keep a JPEG made for slot(s) to come; where it went (`None`: it
     /// couldn't be written, so it's left out).
     fn write(&self, jpeg: &[u8]) -> Option<Spot> {
-        self.data.get()?.append(jpeg).inspect_err(|e| eprintln!("scrub proxy: couldn't write a frame: {e}")).ok()
+        self.data.get()?.append(jpeg).inspect_err(|e| log::warn!("scrub proxy: couldn't write a frame: {e}")).ok()
     }
 
     /// The pass ended: keep the proxy if every frame is in.
@@ -220,9 +220,9 @@ impl Build {
             // the player reads it every frame.
             let frames = self.frames.lock().unwrap().frames.clone();
             match cache::finish(data, &frames, path) {
-                Err(e) => eprintln!("scrub proxy: couldn't keep it: {e}"),
-                Ok(()) if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() => {
-                    eprintln!("{:>8.3} scrub proxy: kept on disk in {:.0} ms", crate::player::uptime(), t.elapsed().as_secs_f64() * 1000.0);
+                Err(e) => log::warn!("scrub proxy: couldn't keep it: {e}"),
+                Ok(()) if log::log_enabled!(log::Level::Debug) => {
+                    log::debug!("scrub proxy: kept on disk in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
                 }
                 Ok(()) => {}
             }
@@ -297,9 +297,7 @@ fn start(ctx: &egui::Context, b: &Arc<Build>) {
     if let Some(path) = &b.cache {
         let t = std::time::Instant::now();
         if let Some((data, store)) = cache::load(path, b.total) {
-            if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() {
-                eprintln!("{:>8.3} scrub proxy: {} frames from the cache in {:.0} ms", crate::player::uptime(), store.ready, t.elapsed().as_secs_f64() * 1000.0);
-            }
+            log::debug!("scrub proxy: {} frames from the cache in {:.0} ms", store.ready, t.elapsed().as_secs_f64() * 1000.0);
             let _ = b.data.set(data);
             *b.frames.lock().unwrap() = store;
             b.done.store(true, Ordering::Relaxed);
@@ -310,7 +308,7 @@ fn start(ctx: &egui::Context, b: &Arc<Build>) {
     // Where the frames go while it's built: beside the kept ones (it becomes
     // one when complete), else in the temporary folder.
     let made = Data::create(cache::partial_path(b.cache.as_deref())).or_else(|e| {
-        eprintln!("scrub proxy: can't write beside the kept ones ({e}); using the temporary folder");
+        log::warn!("scrub proxy: can't write beside the kept ones ({e}); using the temporary folder");
         Data::create(cache::partial_path(None))
     });
     match made {
@@ -318,7 +316,7 @@ fn start(ctx: &egui::Context, b: &Arc<Build>) {
             let _ = b.data.set(d);
         }
         Err(e) => {
-            eprintln!("scrub proxy: nowhere to keep frames: {e}");
+            log::warn!("scrub proxy: nowhere to keep frames: {e}");
             b.done.store(true, Ordering::Relaxed);
             return;
         }
@@ -568,21 +566,21 @@ mod hw {
     /// Start building; false if the decoder can't open the clip.
     pub fn build(ctx: &egui::Context, b: &Arc<Build>) -> bool {
         let (source, fps, total) = (&b.source, b.fps, b.total);
-        let debug = std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some();
+        let debug = log::log_enabled!(log::Level::Debug);
         if debug {
-            eprintln!("{:>8.3} scrub proxy: opening the decoder", crate::player::uptime());
+            log::debug!("scrub proxy: opening the decoder");
         }
         // Open here, so a clip the decoder can't read falls back to ffmpeg.
         let mut dec = match Decoder::open_rgba(source, width_for(total)) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("scrub proxy: hardware decoder unavailable, using ffmpeg: {e:#}");
+                log::warn!("scrub proxy: hardware decoder unavailable, using ffmpeg: {e:#}");
                 return false;
             }
         };
         dec.set_fps(fps);
         if debug {
-            eprintln!("{:>8.3} scrub proxy: decoder open", crate::player::uptime());
+            log::debug!("scrub proxy: decoder open");
         }
         // Decoding on one thread, compressing on a few (it's the slower part),
         // then put back in order on another.
@@ -611,7 +609,7 @@ mod hw {
                 };
                 let (start, end) = (c * CHUNK, ((c + 1) * CHUNK).min(total));
                 if debug {
-                    eprintln!("{:>8.3} scrub proxy: building frames {start}..{end}", crate::player::uptime());
+                    log::debug!("scrub proxy: building frames {start}..{end}");
                 }
                 let asked = std::time::Instant::now();
                 let first = match carry.take() {
@@ -619,7 +617,7 @@ mod hw {
                     _ => dec.frame(start as u64),
                 };
                 if debug {
-                    eprintln!("{:>8.3} scrub proxy: first frame of {start} decoded in {:.0} ms", crate::player::uptime(), asked.elapsed().as_secs_f64() * 1000.0);
+                    log::debug!("scrub proxy: first frame of {start} decoded in {:.0} ms", asked.elapsed().as_secs_f64() * 1000.0);
                 }
                 let mut got = first;
                 let mut n = 0u32;
@@ -644,7 +642,7 @@ mod hw {
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            eprintln!("scrub proxy: {e:#}");
+                            log::warn!("scrub proxy: {e:#}");
                             break 'chunks;
                         }
                     }
@@ -658,7 +656,7 @@ mod hw {
                     let now_at = (focus.load(Ordering::Relaxed) as usize).min(total.saturating_sub(1)) / CHUNK;
                     if now_at != c && !built[now_at] {
                         if debug {
-                            eprintln!("{:>8.3} scrub proxy: left frames {start}..{end} for {}", crate::player::uptime(), now_at * CHUNK);
+                            log::debug!("scrub proxy: left frames {start}..{end} for {}", now_at * CHUNK);
                         }
                         carry = None;
                         continue 'chunks;
@@ -731,7 +729,7 @@ mod hw {
                                 urgent_repaint = true;
                             }
                             if debug && first {
-                                eprintln!("{:>8.3} scrub proxy: first frame in", crate::player::uptime());
+                                log::debug!("scrub proxy: first frame in");
                                 first = false;
                             }
                             c.frame(&mut frames.lock().unwrap(), index, spot);
@@ -752,7 +750,7 @@ mod hw {
             }
             if debug {
                 let bytes = b.data.get().map_or(0, Data::bytes);
-                eprintln!("scrub proxy: {} frames in {:.1} s, {} MB", frames.lock().unwrap().ready, started.elapsed().as_secs_f64(), bytes / 1_000_000);
+                log::debug!("scrub proxy: {} frames in {:.1} s, {} MB", frames.lock().unwrap().ready, started.elapsed().as_secs_f64(), bytes / 1_000_000);
             }
             b.finish();
             ctx.request_repaint();

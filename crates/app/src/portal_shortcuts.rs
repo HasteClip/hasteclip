@@ -46,7 +46,7 @@ pub const APP_ID: &str = "io.github.kaillr.HasteClip";
 pub fn register_app() {
     let Ok(id) = ashpd::AppID::try_from(APP_ID) else { return };
     if let Err(e) = pollster::block_on(ashpd::register_host_app(id)) {
-        eprintln!("desktop portal: couldn't register the app ({e}); global shortcuts may not be remembered");
+        log::warn!("desktop portal: couldn't register the app ({e}); global shortcuts may not be remembered");
     }
 }
 
@@ -139,7 +139,7 @@ impl Portal {
                                 Some(None) if !ours => {}
                                 _ => match kde::set(&conn, *action, &name(*action, &all), mine).await {
                                     Ok(()) => kept = mine,
-                                    Err(e) => eprintln!("KDE shortcuts: couldn't set the keys for {}: {e}", name(*action, &all)),
+                                    Err(e) => log::warn!("KDE shortcuts: couldn't set the keys for {}: {e}", name(*action, &all)),
                                 },
                             }
                         }
@@ -192,7 +192,7 @@ impl Portal {
                             if configure2.swap(false, Ordering::Relaxed)
                                 && let Err(e) = proxy.configure_shortcuts(&session, None, Default::default()).await
                             {
-                                eprintln!("desktop portal: couldn't open the shortcut settings: {e}");
+                                log::warn!("desktop portal: couldn't open the shortcut settings: {e}");
                             }
                         }
                     }
@@ -356,7 +356,7 @@ mod kde {
         if !plasma {
             return None;
         }
-        zbus::Connection::session().await.inspect_err(|e| eprintln!("KDE shortcuts: {e}")).ok()
+        zbus::Connection::session().await.inspect_err(|e| log::warn!("KDE shortcuts: {e}")).ok()
     }
 
     /// Its id there: our app, the shortcut's id, and their names (`name`,

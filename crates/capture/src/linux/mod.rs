@@ -392,7 +392,7 @@ impl Recorder for LinuxRecorder {
         match feed.switch(video, session.away_screen.as_deref()) {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("can't switch what's recorded: {e:#}");
+                log::warn!("can't switch what's recorded: {e:#}");
                 false
             }
         }
@@ -788,7 +788,7 @@ impl Session {
         let (Some(audio), Some(changes)) = (self.audio.as_mut(), &self.mix_changes) else { return false };
         let (added, gone) = audio.set_sources(sources, live);
         for source in gone {
-            eprintln!("audio source \"{}\": taken out while capturing", source.name);
+            log::info!("audio source \"{}\": taken out while capturing", source.name);
             let _ = changes.send(MixChange::Remove(source.id));
         }
         for (source, feed) in added {
@@ -798,13 +798,13 @@ impl Session {
                     Some(OwnTrack { tx, late: true })
                 }
                 Err(e) => {
-                    eprintln!("audio source \"{}\": its own track couldn't start: {e:#}", source.name);
+                    log::warn!("audio source \"{}\": its own track couldn't start: {e:#}", source.name);
                     self.tracks.not_started(&source);
                     None
                 }
             });
             let into = if track.is_some() { "into the mix and a track of its own" } else { "into the mix" };
-            eprintln!("audio source \"{}\": added while capturing, {into}", source.name);
+            log::info!("audio source \"{}\": added while capturing, {into}", source.name);
             let input = MixInput { channel: live.channel(&source.id), id: source.id, feed, in_mix: source.in_mix, track };
             let _ = changes.send(MixChange::Add(input));
         }
@@ -1018,7 +1018,7 @@ fn skipped(dropped: &mut u64, n: u64) {
     *dropped += n;
     crate::count_skipped(n);
     if before.checked_ilog2() != dropped.checked_ilog2() {
-        eprintln!("video encoder is behind: {dropped} frames skipped");
+        log::warn!("video encoder is behind: {dropped} frames skipped");
     }
 }
 
@@ -1050,12 +1050,12 @@ impl VideoEncoder {
                 match nvenc::Nvenc::start(width, height, s.fps, s.video_bitrate_kbps, crate::VideoCodec::Av1, out.clone(), gpu_picture, false) {
                     Ok(Some(e)) => return Ok(Self::Nvenc(e)),
                     Ok(None) => {}
-                    Err(e) => eprintln!("NVIDIA's AV1 encoder didn't start: {e:#}"),
+                    Err(e) => log::warn!("NVIDIA's AV1 encoder didn't start: {e:#}"),
                 }
             }
             match ffmpeg::encoder(crate::VideoCodec::Av1, s.encoder) {
                 Ok(_) => return Ok(Self::Ffmpeg(ffmpeg::Video::start(width, height, s, out)?)),
-                Err(e) => eprintln!("{e:#}: recording H.264"),
+                Err(e) => log::warn!("{e:#}: recording H.264"),
             }
             let kbps = crate::VideoCodec::Av1.equivalent_kbps(s.video_bitrate_kbps, crate::VideoCodec::H264);
             h264 = EncodeSettings { codec: crate::VideoCodec::H264, video_bitrate_kbps: kbps, ..s.clone() };
@@ -1067,14 +1067,14 @@ impl VideoEncoder {
             match nvenc::Nvenc::start(width, height, s.fps, s.video_bitrate_kbps, crate::VideoCodec::H264, out.clone(), gpu_picture, false) {
                 Ok(Some(e)) => return Ok(Self::Nvenc(e)),
                 Ok(None) => {}
-                Err(e) => eprintln!("NVIDIA's video encoder didn't start: {e:#}"),
+                Err(e) => log::warn!("NVIDIA's video encoder didn't start: {e:#}"),
             }
         }
         if let (true, true, Some(p)) = (hardware, wanted("vulkan"), picture) {
             match vkenc::VkEncoder::start(width, height, s.fps, s.video_bitrate_kbps, out.clone(), p, false) {
                 Ok(Some(e)) => return Ok(Self::Vulkan(e)),
                 Ok(None) => {}
-                Err(e) => eprintln!("the card's video encoder (Vulkan Video) didn't start: {e:#}"),
+                Err(e) => log::warn!("the card's video encoder (Vulkan Video) didn't start: {e:#}"),
             }
         }
         Ok(Self::Ffmpeg(ffmpeg::Video::start(width, height, s, out)?))
@@ -1233,7 +1233,7 @@ impl StreamOut {
     /// Encode what's handed in and wait for the last frame.
     fn finish(self) {
         if self.dropped > 0 {
-            eprintln!("stream: {} frames left out, its encoder behind", self.dropped);
+            log::warn!("stream: {} frames left out, its encoder behind", self.dropped);
         }
         self.encoder.finish();
     }
@@ -1270,7 +1270,7 @@ impl Pace {
         if !self.ended
             && let Some(why) = self.picture.feed.ended()
         {
-            eprintln!("{why}");
+            log::warn!("{why}");
             self.ended = true;
         }
     }
@@ -1302,13 +1302,13 @@ impl Timing {
     fn change(&mut self, pace: &mut Pace, looks: u32, shape: BlendShape) {
         let mut looks = looks.max(1);
         if looks > 1 && pace.picture.gpu.is_none() {
-            eprintln!("frame blending needs the graphics card to take the screen's pictures: recording without it");
+            log::warn!("frame blending needs the graphics card to take the screen's pictures: recording without it");
             looks = 1;
         }
         let shutter = Shutter::new(looks, shape);
         let new = match self {
             Timing::Plain { next } if looks > 1 => {
-                crate::eprintln_later!("frame blending: {looks} looks a frame");
+                log::info!("frame blending: {looks} looks a frame");
                 Some(Timing::Blend(blend::Blending::start(pace, looks, shutter, *next)))
             }
             Timing::Plain { .. } => None,
@@ -1321,7 +1321,7 @@ impl Timing {
                 // the picture that's up, even a still one.
                 pace.picture.shows = None;
                 crate::blending(pace.fps, 1);
-                crate::eprintln_later!("frame blending: off from now on");
+                log::info!("frame blending: off from now on");
                 Some(Timing::Plain { next: b.closed() + 1 })
             }
             Timing::Blend(b) => {
@@ -1486,7 +1486,7 @@ impl PreviewCapture {
     /// switches). False if it isn't open yet, or couldn't.
     pub(crate) fn update(&self, source: &VideoSource) -> bool {
         let Some(feed) = self.feed.lock().unwrap().clone() else { return false };
-        feed.switch(source, self.away_screen.as_deref()).inspect_err(|e| eprintln!("preview: can't switch: {e:#}")).is_ok()
+        feed.switch(source, self.away_screen.as_deref()).inspect_err(|e| log::warn!("preview: can't switch: {e:#}")).is_ok()
     }
 
     pub(crate) fn error(&self) -> Option<String> {

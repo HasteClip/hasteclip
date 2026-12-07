@@ -331,7 +331,7 @@ impl Demo {
         let script: Script = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         let out = path.parent().unwrap_or(std::path::Path::new(".")).join(&script.out);
         hide_saves(&script.saves);
-        eprintln!("demo: {} steps → {}", script.steps.len(), out.display());
+        log::info!("demo: {} steps → {}", script.steps.len(), out.display());
         ctx.request_repaint();
         Some(Self {
             steps: script.steps,
@@ -423,7 +423,7 @@ impl Demo {
                     }
                 }
                 let _ = std::fs::remove_dir(waiting_room());
-                eprintln!("demo: done");
+                log::info!("demo: done");
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             return;
@@ -529,7 +529,7 @@ impl Demo {
                 if pull >= secs + 0.05 {
                     raw.events.push(Event::PointerButton { pos: self.pointer, button: PointerButton::Primary, pressed: false, modifiers });
                     self.down = false;
-                    eprintln!("demo: trim {trim} pulled {:.0} points in {secs:.2} s", grab.distance(end));
+                    log::info!("demo: trim {trim} pulled {:.0} points in {secs:.2} s", grab.distance(end));
                     next(self);
                 }
             }
@@ -918,7 +918,7 @@ pub(crate) fn capture_thread(rx: mpsc::Receiver<crate::service::Cmd>, tx: mpsc::
 }
 
 fn fail(msg: &str) -> ! {
-    eprintln!("demo: {msg}");
+    log::info!("demo: {msg}");
     std::process::exit(2)
 }
 
@@ -942,7 +942,7 @@ impl Recorder {
             for (image, at) in rx {
                 let size = image.size;
                 let (child, want) = ffmpeg.get_or_insert_with(|| {
-                    eprintln!("demo: recording {}×{} at {fps} fps", size[0], size[1]);
+                    log::info!("demo: recording {}×{} at {fps} fps", size[0], size[1]);
                     let child = media::ffmpeg()
                         .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s"])
                         .arg(format!("{}x{}", size[0], size[1]))
@@ -983,7 +983,7 @@ impl Recorder {
             if let Some((mut child, _)) = ffmpeg {
                 drop(child.stdin.take());
                 let _ = child.wait();
-                eprintln!("demo: {written} frames ({:.1} s), {fresh} new from the app, {} held over ({extra} extra pictures left out)", written as f64 / f64::from(fps), written - fresh);
+                log::warn!("demo: {written} frames ({:.1} s), {fresh} new from the app, {} held over ({extra} extra pictures left out)", written as f64 / f64::from(fps), written - fresh);
             }
         });
         Self { tx: Some(tx), thread: Some(thread) }

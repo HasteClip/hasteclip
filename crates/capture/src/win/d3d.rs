@@ -130,7 +130,10 @@ impl Drop for ContextLock {
 /// ones decoding for the player, scrubbing, thumbnails and exports, which
 /// came first too.
 fn raise_gpu_priority(device: &ID3D11Device) -> Option<Arc<Raised>> {
-    if std::env::var_os("HASTECLIP_NO_GPU_PRIORITY").is_some_and(|v| v != "0") {
+    let raise = !std::env::var_os("HASTECLIP_NO_GPU_PRIORITY").is_some_and(|v| v != "0");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| log::info!("{}", gpu_line(device, raise)));
+    if !raise {
         return None;
     }
     {
@@ -143,9 +146,88 @@ fn raise_gpu_priority(device: &ID3D11Device) -> Option<Arc<Raised>> {
     if let Ok(dxgi) = device.cast::<IDXGIDevice>()
         && let Err(e) = unsafe { dxgi.SetGPUThreadPriority(7) }
     {
-        eprintln!("couldn't raise the GPU thread priority: {e}");
+        log::warn!("couldn't raise the GPU thread priority: {e}");
     }
     Some(Arc::new(Raised))
+}
+
+/// The graphics card a capture runs on, for the log (once): whether Windows
+/// schedules its work itself (hardware-accelerated GPU scheduling) and how
+/// finely it can stop a program's work for another's. On a card that can't
+/// schedule itself and stops compute work only between whole command buffers
+/// (an AMD RX 6000, issue #127), a game at 100% holds every bit of a
+/// capture's work up, whatever its priority.
+fn gpu_line(device: &ID3D11Device, raised: bool) -> String {
+    let desc = device.cast::<IDXGIDevice>().and_then(|d| unsafe { d.GetAdapter()?.GetDesc() });
+    let Ok(desc) = desc else { return "graphics card: unknown".into() };
+    let name = String::from_utf16_lossy(&desc.Description[..desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len())]);
+    let (hags, preemption) = scheduling(desc.AdapterLuid);
+    let hags = match hags {
+        Some(caps) if caps & 2 != 0 => "hardware-accelerated GPU scheduling on",
+        Some(caps) if caps & 1 != 0 => "hardware-accelerated GPU scheduling off",
+        Some(_) => "no hardware-accelerated GPU scheduling",
+        None => "hardware-accelerated GPU scheduling unknown",
+    };
+    let preemption = preemption.map_or_else(String::new, |(graphics, compute)| {
+        let graphics = match graphics {
+            100 => "command buffers",
+            200 => "primitives",
+            300 => "triangles",
+            400 => "pixels",
+            500 => "shaders",
+            _ => "none",
+        };
+        let compute = match compute {
+            100 => "command buffers",
+            200 => "dispatches",
+            300 => "thread groups",
+            400 => "threads",
+            500 => "shaders",
+            _ => "none",
+        };
+        format!("; stops drawing between {graphics}, compute between {compute}")
+    });
+    let priority = if raised { "a capture's GPU priority raised" } else { "GPU priority left as it is (HASTECLIP_NO_GPU_PRIORITY)" };
+    format!("graphics card: {name} ({hags}{preemption}); {priority}")
+}
+
+/// The card's hardware scheduling caps (bit 0 supported, bit 1 on) and its
+/// preemption granularity (drawing, compute: D3DKMDT_*_PREEMPTION_GRANULARITY),
+/// where Windows says.
+fn scheduling(luid: windows::Win32::Foundation::LUID) -> (Option<u32>, Option<(u32, u32)>) {
+    #[repr(C)]
+    struct OpenAdapter {
+        luid: windows::Win32::Foundation::LUID,
+        adapter: u32,
+    }
+    #[repr(C)]
+    struct Query {
+        adapter: u32,
+        kind: i32,
+        data: *mut std::ffi::c_void,
+        size: u32,
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn D3DKMTOpenAdapterFromLuid(open: *mut OpenAdapter) -> i32;
+        fn D3DKMTQueryAdapterInfo(query: *const Query) -> i32;
+        fn D3DKMTCloseAdapter(close: *const u32) -> i32;
+    }
+    // KMTQAITYPE_WDDM_2_7_CAPS, KMTQAITYPE_WDDM_1_2_CAPS.
+    const WDDM_2_7_CAPS: i32 = 70;
+    const WDDM_1_2_CAPS: i32 = 17;
+    let mut open = OpenAdapter { luid, adapter: 0 };
+    if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) } != 0 {
+        return (None, None);
+    }
+    let query = |kind: i32, data: *mut std::ffi::c_void, size: usize| unsafe { D3DKMTQueryAdapterInfo(&Query { adapter: open.adapter, kind, data, size: size as u32 }) } == 0;
+    let mut hags = 0u32;
+    let hags = query(WDDM_2_7_CAPS, (&raw mut hags).cast(), 4).then_some(hags);
+    // D3DKMT_WDDM_1_2_CAPS: the preemption caps, then flags.
+    let mut caps = [0u32; 3];
+    let preemption = query(WDDM_1_2_CAPS, caps.as_mut_ptr().cast(), 12).then_some((caps[0], caps[1]));
+    unsafe { D3DKMTCloseAdapter(&open.adapter) };
+    (hags, preemption)
 }
 
 /// Captures' devices alive, which keep the process's GPU priority raised.
@@ -163,7 +245,7 @@ fn set_gpu_priority_class(class: i32) {
     }
     let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(windows::Win32::System::Threading::GetCurrentProcess(), class) };
     if status != 0 {
-        eprintln!("couldn't set the GPU priority to {class} (status {status:#x})");
+        log::warn!("couldn't set the GPU priority to {class} (status {status:#x})");
     }
 }
 
@@ -696,7 +778,7 @@ impl Latest {
         self.has_frame.store(true, Ordering::Release);
         if queue && self.wants_queue() {
             if let Err(e) = self.queue_picture(size, at) {
-                eprintln!("frame blending: {e:#}");
+                log::warn!("frame blending: {e:#}");
             }
         }
         self.note_frame_at(at);
@@ -1107,16 +1189,17 @@ impl Capture {
             if let Err(e) = &copied
                 && !failed.swap(true, Ordering::Relaxed)
             {
-                eprintln!("windows' capture: couldn't copy a frame: {e:#}");
+                log::warn!("windows' capture: couldn't copy a frame: {e:#}");
             }
             if matches!(copied, Ok(true)) {
-                // `HASTECLIP_WGC_LOG=1`: how many frames arrive each second.
+                // How many frames arrive each second (`HASTECLIP_LOG=win::d3d=debug`,
+                // or `HASTECLIP_WGC_LOG=1`).
                 static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *LOG.get_or_init(|| std::env::var_os("HASTECLIP_WGC_LOG").is_some()) {
+                if *LOG.get_or_init(|| log::log_enabled!(log::Level::Debug)) {
                     let mut c = counted2.lock().unwrap();
                     c.1 += 1;
                     if c.0.elapsed() >= std::time::Duration::from_secs(1) {
-                        eprintln!("wgc: {} frames in {:.2?}", c.1, c.0.elapsed());
+                        log::debug!("wgc: {} frames in {:.2?}", c.1, c.0.elapsed());
                         *c = (std::time::Instant::now(), 0);
                     }
                 }
@@ -1527,7 +1610,7 @@ impl Converter {
             }
             match Layer::new(&self.gpu, &self.video, &picture, &self.targets, self.yuv, self.width, self.height, self.fps) {
                 Ok(layer) => next.push((l.id, layer)),
-                Err(e) => eprintln!("can't draw a layer: {e:#}"),
+                Err(e) => log::warn!("can't draw a layer: {e:#}"),
             }
         }
         *drawn = (generation, next);
@@ -1607,7 +1690,7 @@ impl Converter {
                         result = Err(e);
                         break;
                     }
-                    Err(e) => eprintln!("couldn't draw a layer: {e}"),
+                    Err(e) => log::warn!("couldn't draw a layer: {e}"),
                     Ok(()) => {}
                 }
             }
@@ -1665,7 +1748,7 @@ impl Converter {
                 }
                 let Some((_, layer)) = c.layers.iter().find(|(id, _)| *id == p.id) else { continue };
                 if let Err(e) = layer.draw(&self.video, 0, p.source, p.dest, p.dest, p.turns, p.mirror) {
-                    eprintln!("couldn't draw a layer: {e}");
+                    log::warn!("couldn't draw a layer: {e}");
                 }
             }
         }

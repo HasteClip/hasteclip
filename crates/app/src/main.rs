@@ -9,6 +9,9 @@
 // egui's own inputs, turned away by clippy.toml: values are entered with
 // ui_kit's controls ("Inputs guide" in ui_kit.rs).
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+// What it says goes through the log (`capture::logging`), never straight to
+// stderr or stdout: see clippy.toml.
+#![deny(clippy::print_stderr, clippy::print_stdout)]
 
 mod account;
 mod account_ui;
@@ -123,22 +126,6 @@ use handoff::Handoff;
 use service::{CaptureService, Evt};
 use settings::{RecordSettings, SourceKind, VideoCodec};
 
-/// `HASTECLIP_DEBUG_GPU=1`: print the renderer's (wgpu's) warnings and
-/// errors, which are otherwise silent: a failed draw just leaves the window blank.
-struct GpuLog;
-
-impl log::Log for GpuLog {
-    fn enabled(&self, m: &log::Metadata) -> bool {
-        m.level() <= log::Level::Warn && (m.target().starts_with("wgpu") || m.target().starts_with("naga") || m.target().starts_with("egui"))
-    }
-    fn log(&self, r: &log::Record) {
-        if self.enabled(r.metadata()) {
-            eprintln!("[{} {}] {}", r.level(), r.target(), r.args());
-        }
-    }
-    fn flush(&self) {}
-}
-
 fn main() -> eframe::Result<()> {
     // Started again by itself to draw web pages (the web page host, or one
     // of Chromium's own processes under it): does only that, and exits.
@@ -152,10 +139,10 @@ fn main() -> eframe::Result<()> {
     if capture::linux::kde_stream_helper() {
         return Ok(());
     }
-    if std::env::var_os("HASTECLIP_DEBUG_GPU").is_some() {
-        static LOGGER: GpuLog = GpuLog;
-        let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Warn));
-    }
+    // Everything logged from here on is timed and kept (see
+    // `capture::logging`): to the terminal, and once it's started, the log
+    // file. `HASTECLIP_LOG` can ask for more.
+    capture::logging::start(std::env::var("HASTECLIP_LOG").ok().as_deref());
     // A development test instance (opened on a page or clip by a dev hook)
     // runs beside the real one, and leaves its single-instance lock, its log
     // and its kept files alone.
@@ -163,18 +150,17 @@ fn main() -> eframe::Result<()> {
         let k = k.to_string_lossy();
         ["HASTECLIP_OPEN_", "HASTECLIP_DEMO_", "HASTECLIP_LIBRARY", "HASTECLIP_SETTINGS"].iter().any(|p| k.starts_with(p))
     });
-    // An installed app has no console: what it prints goes to its log file
-    // (`HASTECLIP_LOG=1` does the same in a development build, or a test
+    // An installed app has no console: what it logs goes to its log file
+    // (`HASTECLIP_LOG` does the same in a development build, or a test
     // instance, to check it). Not yet while another HasteClip runs: a log
     // starting moves the one before aside, and a second launch (which only
     // shows that one) left it logging to `hasteclip.previous.log`, with the
     // second launch's few lines as the log. Once this one is sure to run.
-    #[cfg(any(windows, target_os = "linux"))]
     let log_later = {
         let logs = (cfg!(not(debug_assertions)) && !test_instance) || std::env::var_os("HASTECLIP_LOG").is_some();
         let later = logs && !test_instance && tray::another_running();
         if logs && !later {
-            logfile::start();
+            logfile::start(test_instance);
         }
         later
     };
@@ -188,16 +174,18 @@ fn main() -> eframe::Result<()> {
     velopack::VelopackApp::build()
         .on_before_uninstall_fast_callback(|_| {
             if let Err(e) = autostart::set(false) {
-                eprintln!("couldn't take HasteClip off the startup list: {e}");
+                log::warn!("couldn't take HasteClip off the startup list: {e}");
             }
         })
         .run();
     #[cfg(target_os = "linux")]
     if update_linux::apply_pending_at_launch() {
+        capture::logging::flush();
         return Ok(());
     }
     #[cfg(target_os = "macos")]
     if update_mac::apply_pending_at_launch() {
+        capture::logging::flush();
         return Ok(());
     }
     // One HasteClip at a time: another launch shows the running one and
@@ -208,13 +196,15 @@ fn main() -> eframe::Result<()> {
     } else {
         match tray::claim() {
             Some(listener) => listener,
-            None => return Ok(()),
+            None => {
+                capture::logging::flush();
+                return Ok(());
+            }
         }
     };
     // It took over from the one running (a build of your own): its log now.
-    #[cfg(any(windows, target_os = "linux"))]
     if log_later {
-        logfile::start();
+        logfile::start(test_instance);
     }
     // Scrub frames kept from before scrubbing decoded live. (Not from a test
     // instance: the real one beside it may be an older build using them.)
@@ -226,6 +216,7 @@ fn main() -> eframe::Result<()> {
     // are read before the window opens.
     let settings = RecordSettings::load();
     let background = std::env::args().any(|a| a == autostart::BACKGROUND) && settings.start_in_tray && tray::available();
+    logfile::header(background, &settings.output_dir);
     // Before anything talks to the desktop portal (screen capture, shortcuts),
     // which wants to know who we are, and needs our `.desktop` file for that.
     #[cfg(target_os = "linux")]
@@ -292,8 +283,15 @@ fn main() -> eframe::Result<()> {
                 shell::cloak(cc, true);
             }
             gpu_frames::init(cc.wgpu_render_state.as_ref(), &cc.egui_ctx);
-            if let Some(render) = cc.wgpu_render_state.as_ref() {
-                feedback::note_gpu(render.adapter.get_info().name);
+            match cc.wgpu_render_state.as_ref() {
+                Some(render) => {
+                    let a = render.adapter.get_info();
+                    let driver = [a.driver.as_str(), a.driver_info.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
+                    let driver = if driver.is_empty() { String::new() } else { format!(", driver {driver}") };
+                    log::info!(target: "hasteclip::system", "the window draws with {} ({:?}, {:?}{driver})", a.name, a.backend, a.device_type);
+                    feedback::note_gpu(a.name);
+                }
+                None => log::warn!(target: "hasteclip::system", "the window draws without a graphics card: video can't be shown on it"),
             }
             #[cfg(target_os = "macos")]
             shell::centre_window_buttons(cc);
@@ -309,7 +307,7 @@ fn main() -> eframe::Result<()> {
         // The library is named in the inner error, which only the debug form shows.
         let text = format!("{e:?}");
         if let Some(lib) = text.split(|c: char| c.is_whitespace() || c == '(' || c == ':').find(|w| w.starts_with("lib") && w.contains(".so")) {
-            eprintln!(
+            log::error!(
                 "HasteClip can't open its window: {lib} is missing. Install your distro's package for it \
                  (libXcursor, libXrandr, libXi, libxkbcommon-x11 and Vulkan or OpenGL drivers are needed on X11)."
             );
@@ -319,6 +317,11 @@ fn main() -> eframe::Result<()> {
     // capture keeps running in the background, then an update can go in.
     capture::shutdown();
     update::apply_queued();
+    if let Err(e) = &result {
+        log::error!("the window ended with an error: {e}");
+    }
+    log::info!("HasteClip quit");
+    capture::logging::flush();
     result
 }
 
@@ -350,10 +353,11 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
             Err(_) if cfg!(windows) => new.instance_descriptor.backends = eframe::wgpu::Backends::DX12,
             Err(_) => {}
         }
-        // A development build has the GPU driver check every call (wgpu's
-        // default), but what it finds is only printed with HASTECLIP_DEBUG_GPU:
-        // without that, the checks just cost 170-190 MB of memory.
-        // (`WGPU_VALIDATION=1` still turns them on.)
+        // A development build would have the GPU driver check every call
+        // (wgpu's default): only with HASTECLIP_DEBUG_GPU, as without
+        // someone looking at what it finds (logged as wgpu's warnings and
+        // errors, which are always kept), the checks just cost 170-190 MB
+        // of memory. (`WGPU_VALIDATION=1` still turns them on.)
         if std::env::var_os("HASTECLIP_DEBUG_GPU").is_none() {
             let checks = eframe::wgpu::InstanceFlags::VALIDATION | eframe::wgpu::InstanceFlags::GPU_BASED_VALIDATION;
             new.instance_descriptor.flags = eframe::wgpu::InstanceFlags::from_build_config().difference(checks).with_env();
@@ -468,7 +472,9 @@ pub(crate) fn test_instance() -> bool {
 /// hidden, when the loop doesn't run): stop capturing, finish the file, and
 /// exit.
 pub(crate) fn quit_now() {
+    log::info!("quitting now (asked from outside the window: a signal, or the tray)");
     service::stop_all_and_wait(std::time::Duration::from_secs(10));
+    capture::logging::flush();
     // Without running the C library's exit handlers: they unload the
     // graphics driver while the UI thread may still be drawing with it,
     // which crashed (NVIDIA on Linux). The recording is already written.
@@ -1437,7 +1443,7 @@ impl App {
                 if !self.settings.switch_scene(id) {
                     return;
                 }
-                eprintln!("scene: {}", self.settings.scene().map_or("?", |s| s.name.as_str()));
+                log::info!("scene shown: {}", self.settings.scene().map_or("?", |s| s.name.as_str()));
             }
             Switch::Preset { id, restart } => {
                 let restart = restart && self.rec_state == RecState { clipping: true, ..Default::default() };
@@ -1445,6 +1451,7 @@ impl App {
                     return;
                 }
                 if restart {
+                    log::info!("clipping stops to start again with another preset");
                     self.stop_clipping();
                 }
                 let switched = self.settings.switch_preset(id);
@@ -1483,7 +1490,7 @@ impl App {
         self.listening = None;
         self.canvas.selected = None;
         self.sources_view.editing = None;
-        eprintln!("preset: {}", self.settings.preset().map_or("?", |p| p.name.as_str()));
+        log::info!("preset in use: {}", self.settings.preset().map_or("?", |p| p.name.as_str()));
         self.after_scene_switch();
     }
 
@@ -1578,7 +1585,7 @@ impl eframe::App for App {
         // Debug log: playing a clip, a long wait between one UI update
         // starting and the next (the update itself is timed by `laps`; this
         // counts what runs around it too, as `logic`).
-        if player::debug() {
+        if log::log_enabled!(log::Level::Debug) {
             static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
             let mut last = LAST.lock().unwrap();
             let playing = self.page == Page::View && self.viewer.as_ref().and_then(viewer::Viewer::at).is_some_and(|r| r.playing);
@@ -1586,7 +1593,7 @@ impl eframe::App for App {
                 && t.elapsed() >= Duration::from_millis(50)
                 && playing
             {
-                eprintln!("{:>8.3} SLOW: {:.0} ms from one UI update to the next", player::uptime(), t.elapsed().as_secs_f64() * 1000.0);
+                log::debug!("SLOW: {:.0} ms from one UI update to the next", t.elapsed().as_secs_f64() * 1000.0);
             }
             *last = Some(Instant::now());
         }
@@ -1791,7 +1798,7 @@ impl eframe::App for App {
             && !self.quitting
             && launched.elapsed().as_secs_f64() > secs
         {
-            eprintln!("dev: quitting");
+            log::info!("dev: quitting");
             self.quit(ctx);
         }
         // `HASTECLIP_DEV_SAVE=<secs>`: save a clip once, that long after
@@ -1803,7 +1810,7 @@ impl eframe::App for App {
             && self.rec_state.clipping
             && !SAVED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
-            eprintln!("dev: saving a clip");
+            log::info!("dev: saving a clip");
             self.save_clip();
         }
         // `HASTECLIP_DEV_CAMERA_PANEL`: open on Sources with the camera panel
@@ -1829,7 +1836,7 @@ impl eframe::App for App {
             let step = (launched.elapsed().as_secs_f64() / every) as u64;
             if STEP.swap(step, std::sync::atomic::Ordering::Relaxed) != step && step > 0 {
                 self.page = [Page::Sources, Page::Settings, Page::Clips][(step as usize - 1) % 3];
-                eprintln!("dev: to {:?}", self.page);
+                log::info!("dev: to {:?}", self.page);
             }
         }
         // `HASTECLIP_DEV_SCREENSHOT=<secs>`: take a screenshot every so many
@@ -1838,7 +1845,7 @@ impl eframe::App for App {
             static STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let step = (launched.elapsed().as_secs_f64() / every) as u64;
             if STEP.swap(step, std::sync::atomic::Ordering::Relaxed) != step && step > 0 {
-                eprintln!("dev: taking a screenshot");
+                log::info!("dev: taking a screenshot");
                 if !self.quick_save.screenshot() {
                     self.take_screenshot();
                 }
@@ -1855,13 +1862,13 @@ impl eframe::App for App {
             let step = (launched.elapsed().as_secs_f64() / every) as u64;
             if STEP.swap(step, std::sync::atomic::Ordering::Relaxed) != step && step > 0 {
                 let apps = matches!(self.settings.capture, settings::CaptureTarget::Apps { .. });
-                eprintln!("dev: switching to {}", if apps { "the whole screen" } else { "games and apps" });
+                log::info!("dev: switching to {}", if apps { "the whole screen" } else { "games and apps" });
                 self.settings.capture = if apps { settings::CaptureTarget::Screen } else { settings::CaptureTarget::Apps { apps: vec![settings::CaptureApp { id: "com.apple.Terminal".into(), name: "Terminal".into() }], away_screen: true } };
             }
             let quit_at = std::env::var("HASTECLIP_DEV_BUFFER_QUIT").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(f64::MAX);
             static SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if launched.elapsed().as_secs_f64() > quit_at - 1.5 && !SAVED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!("dev: saving a clip");
+                log::info!("dev: saving a clip");
                 self.save_clip();
             }
         }
@@ -1879,7 +1886,7 @@ impl eframe::App for App {
                 let scenes = &self.settings.scenes;
                 let at = scenes.iter().position(|s| s.id == self.settings.active_scene).unwrap_or(0);
                 let next = scenes[(at + 1) % scenes.len()].id;
-                eprintln!("dev: the next scene");
+                log::info!("dev: the next scene");
                 self.show_scene(next);
             }
         }
@@ -1908,7 +1915,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
-        eprintln!("quitting");
+        log::info!("quitting");
         self.cloud.index.save_used();
         // A downloaded update goes in once we're gone: the next launch is the new version.
         self.updater.install_on_exit(false);
@@ -1982,6 +1989,7 @@ impl App {
         // Persist settings as they change; no Save button to forget.
         let json = self.settings.to_json();
         if json != self.saved_settings && self.persist_settings {
+            settings::log_changes(&self.saved_settings, &json);
             RecordSettings::save_json(&json);
             self.saved_settings = json;
         }
@@ -2030,9 +2038,7 @@ impl App {
         // as the decoders close (each finishes the frame it's on first).
         let now = Instant::now();
         if let_go {
-            if player::debug() {
-                eprintln!("{:>8.3} app: decoders let go of, settling the renderer", player::uptime());
-            }
+            log::debug!("app: decoders let go of, settling the renderer");
             self.settle_until = Some(now + Duration::from_secs(3));
         }
         if window == player::Window::Hidden && self.settle_until.is_some_and(|t| now < t) {
@@ -2661,25 +2667,27 @@ impl App {
                 links::LinkState::Shared => (icon::LINK, "Shared".to_owned(), "Shared with a link: its link, and who's watched it"),
             }
         });
+        // Neighbours among the clips shown in the library (a game's, a
+        // collection's; clips, screenshots or both; found by its search), in
+        // the order picked there, to step through; all clips in that order
+        // when this one isn't among them (taken out of the collection
+        // meanwhile).
+        let current = self.viewer.as_ref().map(|v| v.clip().to_path_buf());
+        let list = current.map(|c| self.steps(&c)).unwrap_or_default();
         let Some(v) = &mut self.viewer else {
             self.page = Page::Clips;
             return;
         };
-        // Neighbours among the clips shown in the library (a game's, a
-        // collection's; clips, screenshots or both), newest first, to step
-        // through; all clips when this one isn't among them (taken out of the
-        // collection meanwhile).
-        let shown: Vec<&clips::Clip> = self.clips.iter().filter(|c| self.library_filter.matches(c, &self.collections, &self.links) && self.library_kind.matches(c)).collect();
-        let list: Vec<&clips::Clip> = if shown.iter().any(|c| c.path == v.clip()) { shown } else { self.clips.iter().collect() };
-        let at = list.iter().position(|c| c.path == v.clip());
+        let at = list.iter().position(|&i| self.clips[i].path == v.clip());
+        let path = |i: usize| self.clips[list[i]].path.clone();
         let mut collections: Vec<(String, String, bool)> =
             self.collections.list().iter().map(|c| (c.id.clone(), c.name.clone(), self.collections.contains(&c.id, v.clip()))).collect();
         collections.sort_by_key(|(_, name, _)| name.to_lowercase());
         // Played from Recently deleted.
         let deleted = v.cloud_id().is_some_and(|id| self.cloud.remote_of(id).is_some_and(|r| r.deleted_at.is_some()));
         let nav = viewer::Nav {
-            previous: at.and_then(|i| i.checked_sub(1)).map(|i| list[i].path.clone()),
-            next: at.and_then(|i| list.get(i + 1)).map(|c| c.path.clone()),
+            previous: at.and_then(|i| i.checked_sub(1)).map(path),
+            next: at.map(|i| i + 1).filter(|&i| i < list.len()).map(path),
             position: at.map(|i| (i + 1, list.len())),
             collections,
             delete_label,
@@ -2918,6 +2926,15 @@ impl App {
         let tx = self.render_tx.clone();
         let ctx = self.ctx();
         let permanently = self.settings.delete_permanently;
+        // What's saved, how, and how it went (an edit that never finishes
+        // is one that's in the log as started and nothing after).
+        log::info!(
+            "saving an edit of {}: {}{}",
+            target.clip.display(),
+            new_dest.as_ref().map_or_else(|| "over the clip".to_owned(), |d| format!("as a new clip, {}", d.display())),
+            then.map_or(String::new(), |how| format!(", then freeing up space ({how:?})"))
+        );
+        let started = Instant::now();
         std::thread::spawn(move || {
             let report = |f: f32| {
                 progress.store(f.to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -2935,6 +2952,13 @@ impl App {
                     })
                 }
             };
+            match &result {
+                Ok(path) => {
+                    let size = std::fs::metadata(path).map_or_else(|_| "size not known".to_owned(), |m| capture::logging::Bytes(m.len()).to_string());
+                    log::info!("edit saved in {}: {} ({size})", capture::logging::Ago(started.elapsed()), path.display());
+                }
+                Err(e) => log::error!("saving the edit failed after {}: {e}", capture::logging::Ago(started.elapsed())),
+            }
             // Saved: now the original it keeps can be trimmed or deleted.
             let freed = match (&result, then) {
                 (Ok(_), Some(how)) => Some((how, store::free_up(&store::EditTarget::of(&target.clip), how, permanently))),
@@ -3049,7 +3073,7 @@ fn keep_date(path: &std::path::Path, made: Option<std::time::SystemTime>) {
     if let Some(made) = made
         && let Err(e) = std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(made))
     {
-        eprintln!("couldn't keep the clip's date on {}: {e}", path.display());
+        log::warn!("couldn't keep the clip's date on {}: {e}", path.display());
     }
 }
 
@@ -3274,8 +3298,14 @@ impl App {
         self.games.watch(watching);
         match self.sessions.step(watching, self.games.listed_open(), self.rec_state.recording, Instant::now()) {
             // Clipping goes on beside it.
-            sessions::Do::Record => self.start_recording(),
-            sessions::Do::Stop => self.stop_recording(),
+            sessions::Do::Record => {
+                log::info!("recording starts: a game on the list opened (Record whole sessions)");
+                self.start_recording();
+            }
+            sessions::Do::Stop => {
+                log::info!("recording stops: the games on the list closed (Record whole sessions)");
+                self.stop_recording();
+            }
             sessions::Do::Nothing => {}
         }
     }
@@ -3295,10 +3325,11 @@ impl App {
             self.steam.look();
             if self.steam.recording().is_some() {
                 self.steam_pause.wait();
-                logfile::tell("Clipping waits for Steam's recording to end");
+                log::info!("clipping waits for Steam's recording to end (Pause while Steam records)");
                 return;
             }
         }
+        log::info!("clipping starts as HasteClip opens (Start clipping when HasteClip opens)");
         self.start_replay_buffer();
     }
 
@@ -3311,11 +3342,11 @@ impl App {
         let steam = on && self.steam.recording().is_some();
         match self.steam_pause.step(on, steam, self.rec_state.clipping, self.saving == 0) {
             steam_recording::Do::Pause => {
-                logfile::tell("Clipping paused: Steam is recording");
+                log::info!("clipping paused: Steam is recording (Pause while Steam records)");
                 self.stop_clipping();
             }
             steam_recording::Do::Resume => {
-                logfile::tell(if on { "Clipping starts again: Steam's recording ended" } else { "Clipping starts again: Pause while Steam records was turned off" });
+                log::info!("{}", if on { "clipping starts again: Steam's recording ended" } else { "clipping starts again: Pause while Steam records was turned off" });
                 self.start_replay_buffer();
             }
             steam_recording::Do::Nothing => {}
@@ -3544,8 +3575,18 @@ impl Laps {
         if total < slow {
             return;
         }
+        // Said at most every 10 s (a window that's slow every frame would say
+        // it a few times a second), with how many weren't.
+        static SAID: std::sync::Mutex<(Option<Instant>, u32)> = std::sync::Mutex::new((None, 0));
+        let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if said.0.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            said.1 += 1;
+            return;
+        }
+        let more = if said.1 > 0 { format!("; {} more slow ones since the last said", said.1) } else { String::new() };
+        *said = (Some(Instant::now()), 0);
         let parts: Vec<String> = self.laps.iter().filter(|(_, d)| *d >= Duration::from_millis(5)).map(|(w, d)| format!("{w} {} ms", d.as_millis())).collect();
-        eprintln!("{} slow UI update: {} ms ({})", chrono::Local::now().format("%H:%M:%S"), total.as_millis(), parts.join(", "));
+        log::warn!("slow UI update: {} ms ({}){more}", total.as_millis(), parts.join(", "));
     }
 }
 

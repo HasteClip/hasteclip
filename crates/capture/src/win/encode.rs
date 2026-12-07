@@ -106,7 +106,7 @@ impl Encoder {
         let queue = queue_len(setup.fps);
         let pool = TexturePool::new(gpu, width, height, queue + 8)?;
         let (tx, rx) = mpsc::sync_channel::<Frame>(queue);
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, Setup)>>();
         let failed = Arc::new(AtomicBool::new(false));
         let (gpu2, pool2, failed2) = (gpu.clone(), pool.clone(), failed.clone());
         let thread = thread::spawn(move || {
@@ -121,8 +121,7 @@ impl Encoder {
                     return;
                 }
             };
-            let _ = ready_tx.send(Ok(name));
-            let last_out = setup.export.then_some(None);
+            let _ = ready_tx.send(Ok((name, setup)));
             let mut run = Run {
                 gpu: gpu2,
                 pool: pool2,
@@ -133,15 +132,27 @@ impl Encoder {
                 width,
                 height,
                 staging: None,
-                last_out,
+                export: setup.export,
+                last_out: None,
                 stream: setup.stream,
             };
             if let Err(e) = run.run(backend, rx) {
-                eprintln!("video encoder stopped: {e:#}");
+                log::error!("video encoder stopped: {e:#}");
                 failed2.store(true, Ordering::Relaxed);
             }
         });
-        let name = ready_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| anyhow!("the video encoder didn't start"))??;
+        let (name, used) = ready_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| anyhow!("the video encoder didn't start"))??;
+        let what = match (used.export, used.stream) {
+            (true, _) => "the export",
+            (false, Some(_)) => "a stream",
+            (false, None) => "the capture",
+        };
+        let how = if used.export {
+            String::new()
+        } else {
+            format!(", {} frames queued at most{}", queue, if low_latency(&used) { ", low latency (it reordered frames before)" } else { "" })
+        };
+        log::info!("video encoder for {what}: {name}, {} {width}×{height} at {} fps, {} kb/s{how}", used.codec.label(), used.fps, used.kbps);
         Ok(Self { tx: Some(tx), thread: Some(thread), pool, name, failed })
     }
 
@@ -182,7 +193,7 @@ impl Encoder {
             if t.is_finished() {
                 let _ = t.join();
             } else {
-                eprintln!("video encoder didn't finish in 5 s; left behind");
+                log::warn!("video encoder didn't finish in 5 s; left behind");
                 return false;
             }
         }
@@ -281,7 +292,7 @@ fn open(gpu: &Gpu, width: u32, height: u32, s: &mut Setup) -> Result<(Backend, S
             );
         }
         if !errors.is_empty() {
-            eprintln!("hardware {} encoders failed, using software: {}", s.codec.label(), errors.join("; "));
+            log::warn!("hardware {} encoders failed, using software: {}", s.codec.label(), errors.join("; "));
         }
     }
 
@@ -290,7 +301,7 @@ fn open(gpu: &Gpu, width: u32, height: u32, s: &mut Setup) -> Result<(Backend, S
             for activate in enum_encoders(VideoCodec::H264, false, None) {
                 let result = unsafe { activate.ActivateObject::<IMFTransform>() }
                     .map_err(anyhow::Error::from)
-                    .and_then(|mft| configure(&mft, width, height, s).map(|()| Backend::Sync { mft }));
+                    .and_then(|mft| configure(&mft, width, height, s, false).map(|()| Backend::Sync { mft }));
                 match result {
                     Ok(b) => return Ok((b, friendly_name(&activate))),
                     Err(e) => errors.push(format!("{}: {e:#}", friendly_name(&activate))),
@@ -310,7 +321,7 @@ fn open(gpu: &Gpu, width: u32, height: u32, s: &mut Setup) -> Result<(Backend, S
                     () if errors.is_empty() => "no graphics card encoder for it".to_owned(),
                     () => errors.join("; "),
                 };
-                eprintln!("no AV1 encoder works here ({card}, and this ffmpeg has no SVT-AV1): recording H.264");
+                log::info!("no AV1 encoder works here ({card}, and this ffmpeg has no SVT-AV1): recording H.264");
                 s.kbps = VideoCodec::Av1.equivalent_kbps(s.kbps, VideoCodec::H264);
                 s.codec = VideoCodec::H264;
                 return open(gpu, width, height, s);
@@ -433,6 +444,30 @@ fn friendly_name(activate: &IMFActivate) -> String {
         .unwrap_or_else(|_| "encoder".into())
 }
 
+/// Whether the graphics card's encoder works in low latency: a frame out for
+/// each in, the next taken only once the last is done. Not for exports
+/// (they're done fastest several at once), nor for recordings and streams,
+/// unless one of their encoders put out frames out of order since (see
+/// `process_output`).
+///
+/// One at a time, an encoder keeps up only while a frame takes it less than a
+/// frame's time. AMD's does its part of a frame's work on the graphics card,
+/// behind the game's: with a game holding the card at 100%, a frame took it
+/// 20-90 ms (now and then a second), and it took that many fewer: issue #127's
+/// log has frames encoded × the time it held each = the whole 5 s, window
+/// after window, and 40-80% of a 60 fps recording skipped as "queue full".
+/// Not in low latency, it works on several at once (as OBS's AMF encoder
+/// does) and keeps up as long as the card gets through them at all, each a few
+/// frames later into the file, which a recording doesn't mind. NVIDIA's held
+/// each frame the same ~17 ms either way, and gave them in order.
+fn low_latency(s: &Setup) -> bool {
+    !s.export && REORDERED.load(Ordering::Relaxed)
+}
+
+/// A recording's or stream's encoder put out frames out of order (see
+/// `low_latency`).
+static REORDERED: AtomicBool = AtomicBool::new(false);
+
 fn configure_hardware(activate: &IMFActivate, gpu: &Gpu, width: u32, height: u32, s: &Setup) -> Result<Backend> {
     unsafe {
         let mft: IMFTransform = activate.ActivateObject()?;
@@ -441,7 +476,7 @@ fn configure_hardware(activate: &IMFActivate, gpu: &Gpu, width: u32, height: u32
             bail!("not an asynchronous encoder");
         }
         attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
-        if !s.export {
+        if low_latency(s) {
             let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
         }
         let mut token = 0u32;
@@ -450,7 +485,7 @@ fn configure_hardware(activate: &IMFActivate, gpu: &Gpu, width: u32, height: u32
         let manager = manager.context("no device manager")?;
         manager.ResetDevice(&gpu.device, token)?;
         mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
-        configure(&mft, width, height, s)?;
+        configure(&mft, width, height, s, true)?;
         let events: IMFMediaEventGenerator = mft.cast()?;
         Ok(Backend::Async { mft, events, _manager: manager })
     }
@@ -481,7 +516,9 @@ fn make_output_type(codec: VideoCodec, width: u32, height: u32, fps: u32, bitrat
 }
 
 /// Rate control, GOP and latency, then the media types, then start streaming.
-fn configure(mft: &IMFTransform, width: u32, height: u32, s: &Setup) -> Result<()> {
+/// `hardware`: the graphics card's encoder (see `low_latency`); Windows' own
+/// works in low latency for recordings and streams, as before.
+fn configure(mft: &IMFTransform, width: u32, height: u32, s: &Setup, hardware: bool) -> Result<()> {
     let bitrate = s.kbps.saturating_mul(1000);
     // A recording: keyframes often (a clip starts on one), the bitrate held
     // near its mean. An export, a file to watch: keyframes every few
@@ -524,7 +561,7 @@ fn configure(mft: &IMFTransform, width: u32, height: u32, s: &Setup) -> Result<(
             }
             set(&CODECAPI_AVEncMPVGOPSize, variant_u32(gop));
             set(&CODECAPI_AVEncMPVDefaultBPictureCount, variant_u32(0));
-            set(&CODECAPI_AVLowLatencyMode, variant_bool(!s.export));
+            set(&CODECAPI_AVLowLatencyMode, variant_bool(if hardware { low_latency(s) } else { !s.export }));
         }
 
         let out = make_output_type(s.codec, width, height, s.fps, bitrate, true)?;
@@ -597,7 +634,10 @@ struct Run {
     width: u32,
     height: u32,
     staging: Option<ID3D11Texture2D>,
-    last_out: Option<Option<i64>>,
+    /// An export (its frames must come out in order, see `process_output`).
+    export: bool,
+    /// The last frame out.
+    last_out: Option<i64>,
     stream: Option<usize>,
 }
 
@@ -784,6 +824,11 @@ impl Run {
                 self.stamp(&sample, frame.n)?;
                 let release: IMFAsyncCallback = Release { pool: self.pool.clone(), slot: frame.slot, given: Instant::now() }.into();
                 tracked.SetAllocator(&release, None)?;
+                {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let now = HELD_NOW.fetch_add(1, Relaxed) + 1;
+                    HELD_PEAK.fetch_max(now, Relaxed);
+                }
                 mft.ProcessInput(0, &sample, 0)?;
             }
             Ok(())
@@ -859,16 +904,20 @@ impl Run {
             }
             let Some(sample) = sample else { return Ok(true) };
             let n = ((sample.GetSampleTime().unwrap_or(0) as f64) * self.fps as f64 / 1e7).round() as i64;
-            // An export's writer takes frames in the order they're shown.
-            // One asked for none but making B-frames anyway (in the order
-            // they're decoded) would play out of order: it stops, and ffmpeg
-            // makes the export.
-            if let Some(last) = &mut self.last_out {
-                if last.is_some_and(|l| n <= l) {
-                    bail!("the encoder gave frame {n} after frame {}: B-frames, though asked for none", last.unwrap_or(0));
+            // The writer takes frames in the order they're shown. One asked
+            // for none but making B-frames anyway (in the order they're
+            // decoded) would play out of order: an export stops, and ffmpeg
+            // makes it; a recording goes on, and the next ones' encoders work
+            // in low latency, which never reorders (see `low_latency`).
+            if let Some(last) = self.last_out.filter(|&l| n <= l) {
+                if self.export {
+                    bail!("the encoder gave frame {n} after frame {last}: B-frames, though asked for none");
                 }
-                *last = Some(n);
+                if !REORDERED.swap(true, Ordering::Relaxed) {
+                    log::warn!("the encoder gave frame {n} after frame {last}: B-frames, though asked for none; from the next recording on, it works in low latency");
+                }
             }
+            self.last_out = Some(n);
             let clean = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
             let buffer = sample.ConvertToContiguousBuffer()?;
             let mut ptr = std::ptr::null_mut();
@@ -955,6 +1004,10 @@ struct Release {
 pub(crate) static HELD_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static HELD_SUM_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static HELD_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Frames the hardware encoder holds now, and the most it held at once since
+/// the frame stats last said (how many it works on together).
+pub(crate) static HELD_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static HELD_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl IMFAsyncCallback_Impl for Release_Impl {
     fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> windows::core::Result<()> {
@@ -967,6 +1020,7 @@ impl IMFAsyncCallback_Impl for Release_Impl {
         HELD_MAX_US.fetch_max(us, Relaxed);
         HELD_SUM_US.fetch_add(us, Relaxed);
         HELD_N.fetch_add(1, Relaxed);
+        let _ = HELD_NOW.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
         self.pool.give(self.slot);
         Ok(())
     }

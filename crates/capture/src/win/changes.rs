@@ -59,6 +59,16 @@ const FORCE_AFTER: f64 = 0.1;
 /// would be too old to belong in a frame anyway, and a driver that loses an
 /// answer must not hold the ring for good.
 const GIVE_UP: f64 = 0.25;
+/// While the oldest look waiting on its comparison is older than this, the
+/// graphics card is behind (a game holds it): no new look is made till it
+/// catches up, nor does the ring grow. A look's work waits in line with the
+/// rest of the recording's (its frames, their conversion for the encoder), so
+/// looks made faster than the card answers them hold all of that up: with a
+/// game at 100% of an AMD RX 6600, 40 looks waiting held every frame of the
+/// recording ~400 ms (issue #127), and their answers came after `GIVE_UP`, so
+/// almost every picture was dropped. Answers take ~1-13 ms on a card that
+/// keeps up (Geometry Dash at 1000 fps looked at 1200 times a second: 13 ms).
+const BEHIND: f64 = 0.05;
 /// The signature reads one texel in this many, on a slant (see
 /// `ps_signature`): every row and every column has some, so a line a pixel
 /// thin and this long is never missed.
@@ -145,6 +155,9 @@ pub(crate) struct Changes {
     /// looks skipped for a full ring, and the most that were waiting, since
     /// `counted.0`.
     counted: (std::time::Instant, u32, u32, u32, u32, usize),
+    /// Since `counted.0`: looks not made while the graphics card was behind
+    /// (`BEHIND`), and the longest a comparison took to come back, in seconds.
+    behind: (u32, f64),
 }
 
 impl Changes {
@@ -167,14 +180,16 @@ impl Changes {
             // A guess: four looks, two game pictures at the blend rate.
             quiet: look_every * 4.0,
             counted: (std::time::Instant::now(), 0, 0, 0, 0, 0),
+            behind: (0, 0.0),
         })
     }
 
     /// Where the next look's picture goes: the slot's number, and what to
-    /// draw into. While every slot is waiting on its comparison (the graphics
-    /// card is behind), the ring grows by one, up to `max_slots`; past that it's
-    /// `None`: the look is skipped and taken again next time instead, so the
-    /// pictures already on their way are kept.
+    /// draw into. While every slot is waiting on its comparison (looks made
+    /// faster than the answers come), the ring grows by one, up to `max_slots`;
+    /// past that it's `None`: the look is skipped and taken again next time
+    /// instead, so the pictures already on their way are kept. `None` too
+    /// while the graphics card is behind (`BEHIND`).
     ///
     /// Dropping the oldest unread comparison instead (as this did) loses
     /// pictures by the hundred once a comparison takes longer than the ring
@@ -188,6 +203,11 @@ impl Changes {
             self.pending.pop_front();
             crate::count_missed(1);
             self.counted.3 += 1;
+        }
+        if self.pending.front().is_some_and(|p| now - p.at > BEHIND) {
+            self.behind.0 += 1;
+            self.say();
+            return None;
         }
         // A slot neither waiting on its comparison nor the last look's (the
         // next one is compared with its signature).
@@ -204,7 +224,7 @@ impl Changes {
                         len
                     }
                     Err(e) => {
-                        eprintln!("game hook: no more room for looks: {e:#}");
+                        log::warn!("game hook: no more room for looks: {e:#}");
                         self.max_slots = len;
                         self.counted.4 += 1;
                         return None;
@@ -282,23 +302,40 @@ impl Changes {
         let (i, at) = (p.slot, p.at);
         self.pending.push_back(p);
         self.counted.1 += 1;
-        if self.counted.0.elapsed() >= std::time::Duration::from_secs(5) {
-            if std::env::var_os("HASTECLIP_HOOK_LOG").is_some() {
-                let secs = self.counted.0.elapsed().as_secs_f64();
-                eprintln!(
-                    "game hook: {:.0} looks/s, {:.0} new pictures/s, {} comparisons unread, {} looks skipped (every slot waiting), up to {} waiting of {} slots",
-                    self.counted.1 as f64 / secs,
-                    self.counted.2 as f64 / secs,
-                    self.counted.3,
-                    self.counted.4,
-                    self.counted.5,
-                    self.ring.len()
-                );
-            }
-            self.counted = (std::time::Instant::now(), 0, 0, 0, 0, 0);
-        }
+        self.say();
         self.before = Some((i, compare_size, at));
         self.next = (i + 1) % self.ring.len();
+    }
+
+    /// Every 5 s: how the looks went (`debug`: `HASTECLIP_LOG=win::changes=debug`
+    /// or `HASTECLIP_HOOK_LOG=1`), and, always, how many weren't made
+    /// because the graphics card was behind.
+    fn say(&mut self) {
+        let secs = self.counted.0.elapsed().as_secs_f64();
+        if secs < 5.0 {
+            return;
+        }
+        if log::log_enabled!(log::Level::Debug) {
+            log::debug!(
+                "game hook: {:.0} looks/s, {:.0} new pictures/s, {} comparisons unread, {} looks skipped (every slot waiting), up to {} waiting of {} slots, answers up to {:.0} ms",
+                self.counted.1 as f64 / secs,
+                self.counted.2 as f64 / secs,
+                self.counted.3,
+                self.counted.4,
+                self.counted.5,
+                self.ring.len(),
+                self.behind.1 * 1000.0
+            );
+        }
+        if self.behind.0 > 0 {
+            log::warn!(
+                "game hook: the graphics card is behind: {} looks not made in {secs:.0} s, a comparison took up to {:.0} ms to come back",
+                self.behind.0,
+                self.behind.1 * 1000.0
+            );
+        }
+        self.counted = (std::time::Instant::now(), 0, 0, 0, 0, 0);
+        self.behind = (0, 0.0);
     }
 
     /// The comparisons that have arrived: a look that brought a new picture
@@ -346,6 +383,9 @@ impl Changes {
                 }
             }
             let p = self.pending.pop_front().unwrap();
+            if matches!(p.check, Check::Predicate | Check::Full) {
+                self.behind.1 = self.behind.1.max(host_now() - p.at);
+            }
             if copied {
                 self.copied = Some(p.slot);
             }

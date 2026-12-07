@@ -56,7 +56,7 @@ pub(crate) fn render_video(job: &Job, dest: &Path, progress: &dyn Fn(f32)) -> Re
     // are read from where they are.
     let on_card = Card::background().filter(|_| std::env::var_os("HASTECLIP_CPU_DECODE").is_none()).and_then(|c| Decoder::open_card(job.source, &c).ok());
     let Some(mut decoder) = on_card.or_else(|| Decoder::open_threads(job.source, Output::Screen, decode_threads()).ok()) else { return Ok(false) };
-    eprintln!("export: decoding with {}", decoder.way());
+    log::info!("export: decoding with {}", decoder.way());
     decoder.set_fps(job.fps);
     let source = decoder.source_size();
     let timeline = Timeline::new(job);
@@ -692,7 +692,7 @@ impl Encoder {
                 match Nvenc::start(w, h, job.out_fps, job.kbps, crate::VideoCodec::H264, wr.tx.clone(), Some(src), true) {
                     Ok(Some(e)) => return Ok(Self::Nvenc(e, wr)),
                     Ok(None) => {}
-                    Err(e) => eprintln!("export: NVIDIA's encoder didn't start: {e:#}"),
+                    Err(e) => log::warn!("export: NVIDIA's encoder didn't start: {e:#}"),
                 }
             }
             if wanted("vulkan") {
@@ -700,7 +700,7 @@ impl Encoder {
                 match VkEncoder::start(w, h, job.out_fps, job.kbps, wr.tx.clone(), src, true) {
                     Ok(Some(e)) => return Ok(Self::Vulkan(e, wr)),
                     Ok(None) => {}
-                    Err(e) => eprintln!("export: the card's encoder (Vulkan Video) didn't start: {e:#}"),
+                    Err(e) => log::warn!("export: the card's encoder (Vulkan Video) didn't start: {e:#}"),
                 }
             }
         }

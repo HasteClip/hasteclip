@@ -353,7 +353,7 @@ impl Sink {
         }
         for d in self.status.get() {
             if d.dropped > 0 {
-                eprintln!("stream to {}: {} frames left out in all", d.name, d.dropped);
+                log::warn!("stream to {}: {} frames left out in all", d.name, d.dropped);
             }
         }
     }
@@ -371,13 +371,13 @@ impl Feed {
         let fresh = self.left_out_at.is_none_or(|t| now - t > SAY_EVERY);
         self.left_out_at = Some(now);
         if fresh {
-            eprintln!("stream to {}: its connection can't keep up: frames left out", self.name);
+            log::warn!("stream to {}: its connection can't keep up: frames left out", self.name);
             (self.said_at, self.unsaid) = (now, 0);
             return;
         }
         self.unsaid += 1;
         if now - self.said_at >= SAY_EVERY {
-            eprintln!("stream to {}: {} more frames left out in {} s", self.name, self.unsaid, (now - self.said_at).as_secs());
+            log::warn!("stream to {}: {} more frames left out in {} s", self.name, self.unsaid, (now - self.said_at).as_secs());
             (self.said_at, self.unsaid) = (now, 0);
         }
     }
@@ -427,17 +427,29 @@ fn send_loop(dest: Destination, rx: Receiver<Packet>, status: Arc<Status>, i: us
     let mut attempt = 0u32;
     let mut retry_at: Option<Instant> = None;
     let mut avcc: Option<Arc<[u8]>> = None;
-    let fail = |conn: &mut Option<Conn>, attempt: &mut u32, retry_at: &mut Option<Instant>, problem: String| {
+    // Every connection's time live and bytes sent, and how many there were.
+    let mut totals = (Duration::ZERO, 0u64, 0u32);
+    let fail = |conn: &mut Option<Conn>, attempt: &mut u32, retry_at: &mut Option<Instant>, totals: &mut (Duration, u64, u32), problem: String| {
         // One that was live a while made it: this failure is the first in a
         // row again. (Dropped: its connection's closed.)
-        if conn.take().is_some_and(|c| c.opened.elapsed() >= STEADY) {
+        let was = conn.take();
+        if was.as_ref().is_some_and(|c| c.opened.elapsed() >= STEADY) {
             *attempt = 0;
         }
         *attempt += 1;
         let at = Instant::now() + retry_after(*attempt);
         *retry_at = Some(at);
         let problem = dest.hide(&problem);
-        eprintln!("stream to {}: lost, trying again in {} s ({problem})", dest.name, retry_after(*attempt).as_secs());
+        let what = match &was {
+            Some(c) => {
+                let lasted = c.opened.elapsed();
+                totals.0 += lasted;
+                totals.1 += c.sent;
+                format!("lost after {}, {} sent ({:.0} kb/s)", crate::logging::Ago(lasted), crate::logging::Bytes(c.sent), c.sent as f64 * 8.0 / 1000.0 / lasted.as_secs_f64().max(0.001))
+            }
+            None => "couldn't connect".to_owned(),
+        };
+        log::warn!("stream to {}: {what}, trying again in {} s ({problem})", dest.name, retry_after(*attempt).as_secs());
         let attempt = *attempt;
         status.set(i, |d| {
             d.link = Link::Waiting { attempt, at };
@@ -454,7 +466,7 @@ fn send_loop(dest: Destination, rx: Receiver<Packet>, status: Arc<Status>, i: us
         if let Some(c) = &mut conn
             && let Err(problem) = c.look()
         {
-            fail(&mut conn, &mut attempt, &mut retry_at, problem);
+            fail(&mut conn, &mut attempt, &mut retry_at, &mut totals, problem);
         }
         let Some(packet) = packet else { continue };
         if let Packet::Video(f) = &packet
@@ -464,7 +476,7 @@ fn send_loop(dest: Destination, rx: Receiver<Packet>, status: Arc<Status>, i: us
         }
         if let Some(c) = &mut conn {
             if let Err(problem) = c.send(&packet) {
-                fail(&mut conn, &mut attempt, &mut retry_at, problem);
+                fail(&mut conn, &mut attempt, &mut retry_at, &mut totals, problem);
             }
             continue;
         }
@@ -482,22 +494,34 @@ fn send_loop(dest: Destination, rx: Receiver<Packet>, status: Arc<Status>, i: us
         status.set(i, |d| d.link = Link::Connecting { attempt });
         match Conn::open(&dest, meta, config, frame.pts).and_then(|mut c| c.send(&packet).map(|()| c)) {
             Ok(c) => {
+                let over = if dest.url.starts_with("rtmps") { "RTMPS" } else { "RTMP" };
+                log::info!("stream to {}: live over {over} to {} ({}×{} at {} fps, {} kb/s)", dest.name, c.rtmp.server(), meta.width, meta.height, meta.fps, meta.kbps);
+                totals.2 += 1;
                 conn = Some(c);
                 let since = Instant::now();
                 status.set(i, |d| {
                     d.link = Link::Live { since };
                     d.problem = None;
                 });
-                eprintln!("stream to {}: live", dest.name);
             }
-            Err(problem) => fail(&mut conn, &mut attempt, &mut retry_at, problem),
+            Err(problem) => fail(&mut conn, &mut attempt, &mut retry_at, &mut totals, problem),
         }
     }
     if let Some(c) = conn {
+        totals.0 += c.opened.elapsed();
+        totals.1 += c.sent;
         c.finish();
     }
     status.set(i, |d| d.link = Link::Ended);
-    eprintln!("stream to {}: ended", dest.name);
+    let (live, sent, connections) = totals;
+    log::info!(
+        "stream to {}: ended; live {} in all, over {connections} connection{}, {} sent ({:.0} kb/s on average)",
+        dest.name,
+        crate::logging::Ago(live),
+        if connections == 1 { "" } else { "s" },
+        crate::logging::Bytes(sent),
+        sent as f64 * 8.0 / 1000.0 / live.as_secs_f64().max(0.001)
+    );
 }
 
 /// One connection: the stream published to a destination.
@@ -508,6 +532,8 @@ struct Conn {
     /// The decoder set-up last sent.
     avcc: Arc<[u8]>,
     opened: Instant,
+    /// What it's sent (pictures' and sound's bytes), for the log.
+    sent: u64,
 }
 
 impl Conn {
@@ -525,12 +551,17 @@ impl Conn {
             Ok(())
         };
         head(&mut publisher).map_err(|e| rtmp::write_problem(publisher.server(), &e))?;
-        Ok(Self { rtmp: publisher, t0, avcc: avcc.clone(), opened: Instant::now() })
+        Ok(Self { rtmp: publisher, t0, avcc: avcc.clone(), opened: Instant::now(), sent: 0 })
     }
 
     /// A picture or sound: Err says what went wrong.
     fn send(&mut self, p: &Packet) -> Result<(), String> {
-        self.write(p).map_err(|e| rtmp::write_problem(self.rtmp.server(), &e))
+        self.write(p).map_err(|e| rtmp::write_problem(self.rtmp.server(), &e))?;
+        self.sent += match p {
+            Packet::Video(f) => f.data.len() as u64,
+            Packet::Audio(data, _) => data.len() as u64,
+        };
+        Ok(())
     }
 
     fn write(&mut self, p: &Packet) -> std::io::Result<()> {

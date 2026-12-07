@@ -37,6 +37,15 @@
 //! PC): its windows go in the bottom right corner of a display other than
 //! the main one (if there's one), over the other windows, never taking focus.
 //!
+//! As a game holding the graphics card at 100% (Direct3D 11, issue #127):
+//! `LOAD=n` draws a pixel shader looping n times a pixel over a 1920×1080
+//! picture `LOAD_DRAWS` times (4) before each picture (600: ~43 pictures a
+//! second on an RTX 4060 Ti); `LOAD_KIND=compute` dispatches a compute shader
+//! instead, which cards stop for other programs' work only between dispatches
+//! (`LOAD=2400 LOAD_DRAWS=1`: one ~20 ms dispatch a picture);
+//! `GPU_PRIORITY=high` (idle, below, normal, above, realtime) sets its GPU
+//! scheduling priority class.
+//!
 //!   cargo run -p capture --example hook_target
 //!   APP=hook_target.exe HOOK=1 SECS=5 HEIGHT=0 cargo run -p capture --example record
 #[cfg(windows)]
@@ -64,7 +73,105 @@ fn main() -> windows::core::Result<()> {
     /// What draws its pictures, in the window it draws in.
     enum Drawer {
         Gl { window: HWND, dc: HDC, context: HGLRC },
-        D3d { device: ID3D11Device, context: ID3D11DeviceContext, context1: ID3D11DeviceContext1, swap: IDXGISwapChain, rtv: ID3D11RenderTargetView, view: ID3D11View },
+        D3d { device: ID3D11Device, context: ID3D11DeviceContext, context1: ID3D11DeviceContext1, swap: IDXGISwapChain, rtv: ID3D11RenderTargetView, view: ID3D11View, load: Option<Load> },
+    }
+
+    /// `LOAD=n` (Direct3D 11): before each picture, a heavy pixel shader
+    /// (looping `n` times a pixel) drawn `LOAD_DRAWS` times (4) over a
+    /// 1920×1080 picture no one sees, so it keeps the graphics card as busy
+    /// as a game at 100% does (issue #127).
+    /// `LOAD_KIND=compute`: as compute shader dispatches instead, which a
+    /// graphics card can only stop between (an NVIDIA card reports "Compute
+    /// Preemption: Dispatch"; an AMD RX 6000 without hardware-accelerated GPU
+    /// scheduling only between whole command buffers, "DMA"): other programs'
+    /// work waits for each dispatch to finish, whatever their priority.
+    struct Load {
+        rtv: ID3D11RenderTargetView,
+        vs: ID3D11VertexShader,
+        ps: ID3D11PixelShader,
+        compute: Option<(ID3D11ComputeShader, ID3D11UnorderedAccessView)>,
+        draws: u32,
+    }
+
+    fn load(device: &ID3D11Device) -> windows::core::Result<Option<Load>> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let Some(iter) = std::env::var("LOAD").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) else { return Ok(None) };
+        let draws = std::env::var("LOAD_DRAWS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let compute = std::env::var("LOAD_KIND").is_ok_and(|k| k == "compute");
+        let src = format!(
+            "float4 vs(uint id : SV_VertexID) : SV_Position {{
+                float2 p = float2((id << 1) & 2, id & 2);
+                return float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
+            }}
+            float4 ps(float4 pos : SV_Position) : SV_Target {{
+                float3 c = float3(pos.xy / float2(1920, 1080), 0.5);
+                [loop] for (uint i = 0; i < {iter}; i++) {{ c = frac(sin(c * 12.9898 + c.yzx * 78.233) * 43758.5453); }}
+                return float4(c, 1);
+            }}
+            RWTexture2D<float4> out_tex : register(u0);
+            [numthreads(8, 8, 1)] void cs(uint3 id : SV_DispatchThreadID) {{
+                float3 c = float3(id.xy / float2(1920, 1080), 0.5);
+                [loop] for (uint i = 0; i < {iter}; i++) {{ c = frac(sin(c * 12.9898 + c.yzx * 78.233) * 43758.5453); }}
+                out_tex[id.xy] = float4(c, 1);
+            }}"
+        );
+        let compile = |entry: windows::core::PCSTR, target: windows::core::PCSTR| -> windows::core::Result<ID3DBlob> {
+            let mut code = None;
+            unsafe { D3DCompile(src.as_ptr().cast(), src.len(), None, None, None, entry, target, 0, 0, &mut code, None)? };
+            Ok(code.unwrap())
+        };
+        let bytes = |b: &ID3DBlob| unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) };
+        let (vs_code, ps_code) = (compile(windows::core::s!("vs"), windows::core::s!("vs_5_0"))?, compile(windows::core::s!("ps"), windows::core::s!("ps_5_0"))?);
+        let (mut vs, mut ps, mut tex, mut rtv) = (None, None, None, None);
+        let mut cs_pair = None;
+        unsafe {
+            device.CreateVertexShader(bytes(&vs_code), None, Some(&mut vs))?;
+            device.CreatePixelShader(bytes(&ps_code), None, Some(&mut ps))?;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 1920,
+                Height: 1080,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_UNORDERED_ACCESS.0) as u32,
+                ..Default::default()
+            };
+            device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            device.CreateRenderTargetView(tex.as_ref().unwrap(), None, Some(&mut rtv))?;
+            if compute {
+                let cs_code = compile(windows::core::s!("cs"), windows::core::s!("cs_5_0"))?;
+                let (mut cs, mut uav) = (None, None);
+                device.CreateComputeShader(bytes(&cs_code), None, Some(&mut cs))?;
+                device.CreateUnorderedAccessView(tex.as_ref().unwrap(), None, Some(&mut uav))?;
+                cs_pair = Some((cs.unwrap(), uav.unwrap()));
+            }
+        }
+        Ok(Some(Load { rtv: rtv.unwrap(), vs: vs.unwrap(), ps: ps.unwrap(), compute: cs_pair, draws }))
+    }
+
+    /// `GPU_PRIORITY=idle|below|normal|above|high|realtime`: this process's
+    /// GPU scheduling priority class (realtime only as administrator), to
+    /// stand for a game that gets the graphics card ahead of the recorder.
+    fn set_gpu_priority() {
+        let Ok(name) = std::env::var("GPU_PRIORITY") else { return };
+        let class = match name.as_str() {
+            "idle" => 0,
+            "below" => 1,
+            "normal" => 2,
+            "above" => 3,
+            "high" => 4,
+            "realtime" => 5,
+            other => panic!("GPU_PRIORITY={other}: idle, below, normal, above, high or realtime"),
+        };
+        #[link(name = "gdi32")]
+        unsafe extern "system" {
+            fn D3DKMTSetProcessSchedulingPriorityClass(process: windows::Win32::Foundation::HANDLE, class: i32) -> i32;
+        }
+        let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(windows::Win32::System::Threading::GetCurrentProcess(), class) };
+        println!("GPU priority {name}: status {status:#x}");
     }
 
     /// A GL context for `dc`, made current.
@@ -143,7 +250,9 @@ fn main() -> windows::core::Result<()> {
             unsafe { device.CreateRenderTargetView(&back, None, Some(&mut rtv))? };
             let rtv = rtv.unwrap();
             let view: ID3D11View = rtv.cast()?;
-            Ok(Drawer::D3d { device, context, context1, swap, rtv, view })
+            let load = load(&device)?;
+            set_gpu_priority();
+            Ok(Drawer::D3d { device, context, context1, swap, rtv, view, load })
         }
 
         fn draw(&self, t: f32, w: i32, h: i32) {
@@ -163,7 +272,25 @@ fn main() -> windows::core::Result<()> {
                     glDisable(GL_SCISSOR_TEST);
                     let _ = SwapBuffers(*dc);
                 },
-                Drawer::D3d { context, context1, swap, rtv, view, .. } => unsafe {
+                Drawer::D3d { context, context1, swap, rtv, view, load, .. } => unsafe {
+                    if let Some(Load { compute: Some((cs, uav)), draws, .. }) = load {
+                        context.CSSetShader(cs, None);
+                        context.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav.clone())), None);
+                        for _ in 0..*draws {
+                            context.Dispatch(1920 / 8, 1080 / 8, 1);
+                        }
+                        context.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+                    } else if let Some(l) = load {
+                        context.OMSetRenderTargets(Some(&[Some(l.rtv.clone())]), None);
+                        context.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: 1920.0, Height: 1080.0, MaxDepth: 1.0, ..Default::default() }]));
+                        context.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        context.VSSetShader(&l.vs, None);
+                        context.PSSetShader(&l.ps, None);
+                        for _ in 0..l.draws {
+                            context.Draw(3, 0);
+                        }
+                        context.OMSetRenderTargets(None, None);
+                    }
                     context.ClearRenderTargetView(rtv, &[0.0, 0.0, 1.0, 1.0]);
                     context1.ClearView(view, &[1.0, 0.0, 0.0, 1.0], Some(&[RECT { left: 0, top: 0, right: w, bottom: h / 2 }]));
                     let x = ((t * 200.0) as i32) % w;
@@ -209,8 +336,8 @@ fn main() -> windows::core::Result<()> {
         /// A new swap chain on the same device and window, the old one
         /// released.
         fn new_swap_chain(self, window: HWND, w: i32, h: i32) -> windows::core::Result<Self> {
-            let Drawer::D3d { device, context, swap, rtv, view, context1 } = self else { return Ok(self) };
-            drop((swap, rtv, view, context1));
+            let Drawer::D3d { device, context, swap, rtv, view, context1, load } = self else { return Ok(self) };
+            drop((swap, rtv, view, context1, load));
             unsafe {
                 context.ClearState();
                 context.Flush();

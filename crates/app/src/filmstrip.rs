@@ -171,7 +171,7 @@ mod exact {
                         dec.set_fps(fps);
                         d.card = Some(dec);
                     }
-                    Err(e) => eprintln!("filmstrip: decoding on the CPU ({e:#})"),
+                    Err(e) => log::warn!("filmstrip: decoding on the CPU ({e:#})"),
                 }
             }
             if d.card.is_none() {
@@ -194,7 +194,7 @@ mod exact {
                 match self.open_cpu() {
                     Ok(dec) => self.cpu = Some(dec),
                     Err(e) => {
-                        eprintln!("filmstrip: can't decode on the CPU meanwhile ({e:#})");
+                        log::warn!("filmstrip: can't decode on the CPU meanwhile ({e:#})");
                         self.cpu_failed = true;
                     }
                 }
@@ -243,7 +243,7 @@ mod exact {
                 let mut dec = match Decoders::open(&path, width, fps) {
                     Ok(d) => d,
                     Err(e) => {
-                        eprintln!("filmstrip: hardware decoder unavailable, using keyframes: {e:#}");
+                        log::warn!("filmstrip: hardware decoder unavailable, using keyframes: {e:#}");
                         failed_t.store(true, std::sync::atomic::Ordering::Relaxed);
                         repaint.request_repaint();
                         return;
@@ -275,9 +275,7 @@ mod exact {
                         let got = dec.frame(i);
                         match got {
                             Ok(Some(p)) => {
-                                if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() {
-                                    eprintln!("{:>8.3} filmstrip: frame {i}", crate::player::uptime());
-                                }
+                                log::debug!("filmstrip: frame {i}");
                                 if got_tx.send((i, p)).is_err() {
                                     return;
                                 }
@@ -285,7 +283,7 @@ mod exact {
                             }
                             Ok(None) => {}
                             Err(e) => {
-                                eprintln!("filmstrip: {e:#}");
+                                log::warn!("filmstrip: {e:#}");
                                 return;
                             }
                         }

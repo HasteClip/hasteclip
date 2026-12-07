@@ -313,6 +313,10 @@ impl Hub {
     /// Do `request`: here and now what has to happen at once (see the
     /// module's doc), the rest in the app's next frame.
     fn ask(&self, request: Request, reply: Reply) {
+        // What a Stream Deck (or another controller) asked: a volume's turns
+        // come many a second, the rest are said.
+        let level = if matches!(request, Request::Volume { .. }) { log::Level::Debug } else { log::Level::Info };
+        log::log!(level, "control asked: {request:?}");
         match request {
             Request::SaveClip { secs } => {
                 let secs = secs.filter(|s| *s > 0);

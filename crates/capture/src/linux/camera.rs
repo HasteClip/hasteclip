@@ -178,10 +178,10 @@ fn stream(feed: &CameraFeed) -> Result<()> {
         match Stream::open(&path, format, pixel) {
             Ok(s) => match stream_direct(feed, s)? {
                 Direct::Done => return Ok(()),
-                Direct::Unreadable => eprintln!("webcam: its pictures can't be read here; through ffmpeg"),
+                Direct::Unreadable => log::warn!("webcam: its pictures can't be read here; through ffmpeg"),
             },
             Err(Opening::Busy) => bail!("in use by another app"),
-            Err(Opening::Failed(e)) => eprintln!("webcam: can't stream it directly ({e:#}); through ffmpeg"),
+            Err(Opening::Failed(e)) => log::warn!("webcam: can't stream it directly ({e:#}); through ffmpeg"),
         }
     }
     stream_ffmpeg(feed, &path, format, pixel)
@@ -268,7 +268,7 @@ fn stream_direct(feed: &CameraFeed, mut s: Stream) -> Result<Direct> {
                 heard = std::time::Instant::now();
                 bad += 1;
                 if bad.is_power_of_two() {
-                    eprintln!("webcam: {bad} pictures it sent couldn't be read: {e:#}");
+                    log::warn!("webcam: {bad} pictures it sent couldn't be read: {e:#}");
                 }
                 if !delivery.live && bad >= UNREADABLE {
                     return Ok(Direct::Unreadable);
@@ -416,7 +416,7 @@ impl Stream {
         parm.numerator = format.fps_den.max(1);
         parm.denominator = format.fps_num;
         if !ioctl(&s.fd, VIDIOC_S_PARM, &mut parm) {
-            eprintln!("webcam: it won't take {} fps: {}", format.fps(), std::io::Error::last_os_error());
+            log::warn!("webcam: it won't take {} fps: {}", format.fps(), std::io::Error::last_os_error());
         }
         let mut req = RequestBuffers { count: 4, kind: V4L2_BUF_TYPE_VIDEO_CAPTURE, memory: V4L2_MEMORY_MMAP, capabilities: 0, flags: 0, reserved: [0; 3] };
         if !ioctl(&s.fd, VIDIOC_REQBUFS, &mut req) || req.count == 0 {

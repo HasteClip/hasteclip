@@ -50,7 +50,7 @@ pub fn play(sound: &str, volume: f32, recorded: bool) {
     std::thread::spawn(move || {
         if let Ok(pcm) = pcm(&sound) {
             if let Err(e) = output(&pcm, gain(volume), recorded) {
-                eprintln!("clip sound: {e}");
+                log::warn!("clip sound: {e}");
             }
         }
     });
@@ -231,7 +231,7 @@ fn output(pcm: &Pcm, gain: f32, recorded: bool) -> Result<(), String> {
                     recorded.push(&played);
                 }
             },
-            |e| eprintln!("clip sound output: {e}"),
+            |e| log::warn!("clip sound output: {e}"),
             None,
         )
         .map_err(|e| e.to_string())?;

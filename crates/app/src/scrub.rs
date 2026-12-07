@@ -185,7 +185,7 @@ impl Source {
     #[cfg(target_os = "linux")]
     fn open(path: &Path, fps: f64, gpu: &Gpu, bytes: u64) -> anyhow::Result<Self> {
         let on_card = gpu.card.as_ref().and_then(|card| {
-            Decoder::open_card_pooled(path, card, bytes).inspect_err(|e| eprintln!("scrubbing: decoding on the CPU ({e:#})")).ok()
+            Decoder::open_card_pooled(path, card, bytes).inspect_err(|e| log::warn!("scrubbing: decoding on the CPU ({e:#})")).ok()
         });
         let mut dec = match on_card {
             Some(d) => d,
@@ -489,9 +489,9 @@ impl Shared {
 /// that a clip let go of actually closed.
 impl Drop for Shared {
     fn drop(&mut self) {
-        if crate::player::debug() {
+        if log::log_enabled!(log::Level::Debug) {
             let frames = self.inner.get_mut().map_or(0, |s| s.frames.len());
-            eprintln!("{:>8.3} scrub: engine closed, letting go of the {frames} frames it kept", crate::player::uptime());
+            log::debug!("scrub: engine closed, letting go of the {frames} frames it kept");
         }
     }
 }
@@ -1091,7 +1091,7 @@ impl Engine {
         s.resting = false;
         s.quiet = held;
         let changed = before != (s.at, s.dir(fps), s.scrubbing, s.resting);
-        if crate::player::debug() {
+        if log::log_enabled!(log::Level::Debug) {
             self.log(&mut s);
         }
         drop(s);
@@ -1179,10 +1179,8 @@ impl Engine {
         let busy = s.jobs.iter().filter(|j| j.is_some()).count();
         let bytes = s.frames.values().next().map_or(0, |e| frame_bytes(&e.pic)) * s.frames.len() as u64;
         let (lo, hi) = (s.frames.keys().next().copied(), s.frames.keys().next_back().copied());
-        eprintln!(
-            "{:>8.3} scrub: {} frames cached ({} MB, cap {}) {:?}..{:?}, {:.0} decoded/s, {:.0} dropped/s, {busy} of {} decoders busy at {:.1} ms a frame, {keys} of {} keyframes, playhead {} at {:.0} frames/s",
-            crate::player::uptime(),
-            s.frames.len(),
+        log::debug!(
+            "scrub: {} frames cached ({} MB, cap {}) {:?}..{:?}, {:.0} decoded/s, {:.0} dropped/s, {busy} of {} decoders busy at {:.1} ms a frame, {keys} of {} keyframes, playhead {} at {:.0} frames/s", s.frames.len(),
             bytes >> 20,
             s.cap,
             lo,
@@ -1296,10 +1294,10 @@ impl Uploader {
         s.speed = speed;
         s.redraw = redraw;
         s.active = true;
-        if crate::player::debug() {
+        if log::log_enabled!(log::Level::Debug) {
             let since = *s.since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_secs(1) {
-                eprintln!("{:>8.3} uploader: {} redraws found their frame uploaded, {} didn't, {} uploads", crate::player::uptime(), s.hits, s.misses, s.uploads);
+                log::debug!("uploader: {} redraws found their frame uploaded, {} didn't, {} uploads", s.hits, s.misses, s.uploads);
                 (s.hits, s.misses, s.uploads, s.since) = (0, 0, 0, Some(Instant::now()));
             }
         }
@@ -1503,10 +1501,10 @@ fn trim_memory() {
     }
 }
 
-/// `HASTECLIP_DEBUG_SCRUB=1`: log what each decoder takes on and leaves.
+/// Whether what each decoder takes on and leaves is logged
+/// (`HASTECLIP_LOG=scrub=trace`, or `HASTECLIP_DEBUG_SCRUB=1`).
 fn debug_jobs() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("HASTECLIP_DEBUG_SCRUB").is_some())
+    log::log_enabled!(log::Level::Trace)
 }
 
 /// Windows: another app keeping the card's video decoder at least this busy
@@ -1553,8 +1551,8 @@ fn watch_others(shared: Arc<Shared>) {
         // All of them again once the other app's been quiet for two readings:
         // a video that buffers or loops is no reason to switch back and forth.
         let n = if quiet >= 2 { shared.workers } else { 1 };
-        if set_working(&shared, n) && crate::player::debug() {
-            eprintln!("{:>8.3} scrub: other apps keep the video decoder {busy:.0}% busy: {n} of {} decoders work", crate::player::uptime(), shared.workers);
+        if set_working(&shared, n) && log::log_enabled!(log::Level::Debug) {
+            log::debug!("scrub: other apps keep the video decoder {busy:.0}% busy: {n} of {} decoders work", shared.workers);
         }
     }
 }
@@ -1590,7 +1588,7 @@ fn work(shared: Arc<Shared>, path: PathBuf, w: usize) {
     let mut src = match open() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("scrubbing: decoder {w} can't open the clip: {e:#}");
+            log::warn!("scrubbing: decoder {w} can't open the clip: {e:#}");
             shared.failed.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -1646,7 +1644,7 @@ fn work(shared: Arc<Shared>, path: PathBuf, w: usize) {
                     if debug_jobs() {
                         let what = if matches!(job, Job::Key(_)) { "keyframe" } else { "stretch" };
                         let from = if read_on { format!("on from {}", position.unwrap_or(0)) } else { "from its keyframe".into() };
-                        eprintln!("{:>8.3} scrub: decoder {w} takes {what} {key}..={end} {from} (playhead {} at {:.0}, {} cached)", crate::player::uptime(), s.at, s.speed, s.frames.len());
+                        log::trace!("scrub: decoder {w} takes {what} {key}..={end} {from} (playhead {} at {:.0}, {} cached)", s.at, s.speed, s.frames.len());
                     }
                     (job, key, end, read_on)
                 }
@@ -1693,7 +1691,7 @@ fn work(shared: Arc<Shared>, path: PathBuf, w: usize) {
                     // Its keyframe came out numbered as another: asked for again
                     // and again, it would never be had. Left alone.
                     Ok(Some(pic)) if n == 0 && !read_on && pic.index != key => {
-                        eprintln!("scrubbing: frame {key} came out as frame {}: frames {key}..={end} left alone", pic.index);
+                        log::warn!("scrubbing: frame {key} came out as frame {}: frames {key}..={end} left alone", pic.index);
                         s.dead[g] = true;
                         evicted.push(pic);
                         position = None;
@@ -1728,7 +1726,7 @@ fn work(shared: Arc<Shared>, path: PathBuf, w: usize) {
                         };
                         if let Some(why) = why {
                             if debug_jobs() {
-                                eprintln!("{:>8.3} scrub: decoder {w} leaves {key}..={end} at {i} ({n} frames): {why} (playhead {} at {:.0})", crate::player::uptime(), s.at, s.speed);
+                                log::trace!("scrub: decoder {w} leaves {key}..={end} at {i} ({n} frames): {why} (playhead {} at {:.0})", s.at, s.speed);
                             }
                             leave = true;
                         }
@@ -1743,7 +1741,7 @@ fn work(shared: Arc<Shared>, path: PathBuf, w: usize) {
             // this decoder's or any's.
             shared.let_go(evicted);
             if let Some(e) = broken {
-                eprintln!("scrubbing: decoder {w}: frames {key}..={end} can't be decoded, left alone: {e:#}");
+                log::warn!("scrubbing: decoder {w}: frames {key}..={end} can't be decoded, left alone: {e:#}");
                 position = None;
                 errors += 1;
                 if errors >= 3 {
@@ -1754,7 +1752,7 @@ fn work(shared: Arc<Shared>, path: PathBuf, w: usize) {
                             src = d;
                         }
                         Err(e) => {
-                            eprintln!("scrubbing: decoder {w} can't open the clip again: {e:#}");
+                            log::warn!("scrubbing: decoder {w} can't open the clip again: {e:#}");
                             let mut s = shared.inner.lock().unwrap();
                             s.jobs[w] = None;
                             // Its room isn't waited for (`Inner::share`).

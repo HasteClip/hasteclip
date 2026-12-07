@@ -272,7 +272,7 @@ impl Nvenc {
         let started = Self::open(width, height, fps, kbps, codec, preset, export, out, picture);
         if let Ok(Some(_)) = &started {
             let from = if picture.is_some() { "made in the card's memory" } else { "copied up from ours" };
-            eprintln!("video encoder: NVIDIA NVENC, {} ({width}x{height} at {fps} fps, preset P{preset}, frames {from})", codec.label());
+            log::info!("video encoder: NVIDIA NVENC, {} ({width}x{height} at {fps} fps, preset P{preset}, frames {from})", codec.label());
         }
         started
     }
@@ -447,7 +447,7 @@ const IN_FLIGHT: usize = 3;
 
 fn stop(broken: &AtomicBool, why: &Why) {
     if !broken.swap(true, Ordering::Relaxed) {
-        eprintln!("video encoder (NVENC) stopped: {}", why.text());
+        log::error!("video encoder (NVENC) stopped: {}", why.text());
     }
 }
 
@@ -635,7 +635,7 @@ pub(crate) fn av1_works() -> bool {
             Ok(Some(e)) => e,
             Ok(None) => return false,
             Err(e) => {
-                eprintln!("NVIDIA's AV1 encoder didn't start: {e:#}");
+                log::warn!("NVIDIA's AV1 encoder didn't start: {e:#}");
                 return false;
             }
         };
@@ -658,7 +658,7 @@ pub(crate) fn av1_works() -> bool {
         }).collect();
         let works = !failed && made.len() == frames as usize && made[0] == (true, true);
         if !works {
-            eprintln!("NVIDIA's AV1 encoder made {} frames of {frames}", made.len());
+            log::info!("NVIDIA's AV1 encoder made {} frames of {frames}", made.len());
         }
         works
     })

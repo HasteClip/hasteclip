@@ -199,7 +199,7 @@ impl Blending {
         }
         crate::blending(pace.fps, looks);
         self.say_sources();
-        crate::eprintln_later!("frame blending: {looks} looks a frame from now on");
+        log::info!("frame blending: {looks} looks a frame from now on");
     }
 
     /// The last frame done: the next is the first another timing makes.
@@ -466,7 +466,7 @@ impl Blending {
             let keep = want.iter().any(|(id, latest, base, _)| *id == l.id && *base == l.base && Arc::ptr_eq(latest, &l.latest));
             if !keep {
                 l.latest.stop_queueing();
-                crate::eprintln_later!("frame blending: {} isn't shown, no longer blended", l.name);
+                log::info!("frame blending: {} isn't shown, no longer blended", l.name);
             }
             keep
         });
@@ -476,6 +476,7 @@ impl Blending {
                 continue;
             }
             latest.queue_arrivals_for(id);
+            let stats = LayerStats::new(&name);
             let mut l = LayerSource {
                 id,
                 name,
@@ -489,14 +490,14 @@ impl Blending {
                 last_taken: None,
                 seen: 0,
                 different: 0,
-                stats: LayerStats::new(),
+                stats,
                 rate: Rate::default(),
             };
             if let Some((frame, seq)) = l.latest.get() {
                 l.seen = seq;
                 l.hold(pace, &Pixels::Frame(frame), base + seq);
             }
-            crate::eprintln_later!("frame blending: {} shown, blended on its own", l.name);
+            log::info!("frame blending: {} shown, blended on its own", l.name);
             self.layers.push(l);
         }
         self.say_sources();
@@ -536,72 +537,62 @@ impl LayerSource {
     }
 }
 
-/// What a Display or Window source's blending saw, printed every few
-/// seconds (to the log), as [`BlendStats`] says the screen's.
-struct LayerStats {
-    since: Instant,
-    pictures: u32,
-    frames: u32,
-    full: u32,
-    late: u32,
-}
+/// What a Display or Window source's blending saw, as [`BlendStats`] the
+/// screen's.
+struct LayerStats(BlendStats);
 
 impl LayerStats {
-    fn new() -> Self {
-        Self { since: Instant::now(), pictures: 0, frames: 0, full: 0, late: 0 }
+    fn new(name: &str) -> Self {
+        Self(BlendStats::of(name))
     }
 
-    fn frame(&mut self, different: u32, looks: u32, name: &str) {
-        self.frames += 1;
-        self.full += (different == looks) as u32;
-        if self.since.elapsed() >= Duration::from_secs(5) {
-            crate::eprintln_later!(
-                "frame blending of {name}: it showed {:.0} pictures/s; {looks} looks per frame, {:.0}% of frames with {looks} different pictures; {} pictures too late, over {} frames",
-                self.pictures as f64 / self.since.elapsed().as_secs_f64(),
-                self.full as f64 * 100.0 / self.frames as f64,
-                self.late,
-                self.frames
-            );
-            *self = Self::new();
-        }
+    fn frame(&mut self, different: u32, looks: u32, _name: &str) {
+        self.0.frame(different, looks);
     }
 }
 
-/// What the blending saw, printed every few seconds (to the log): how many
-/// pictures the screen showed, how many different ones each frame got (all
-/// its looks, when the screen changes at least at the blend rate), and how
-/// many came too late for their frame. As on macOS.
+impl std::ops::Deref for LayerStats {
+    type Target = BlendStats;
+    fn deref(&self) -> &BlendStats {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LayerStats {
+    fn deref_mut(&mut self) -> &mut BlendStats {
+        &mut self.0
+    }
+}
+
+/// What the blending saw, counted every few seconds: how many pictures the
+/// screen showed, how many different ones each frame got (all its looks,
+/// when the screen changes at least at the blend rate), and how many came
+/// too late for their frame; summed up in the log by `crate::rates`. As on
+/// macOS.
 struct BlendStats {
     since: Instant,
     pictures: u32,
-    frames: u32,
-    full: u32,
-    fewest: u32,
-    most: u32,
     late: u32,
+    window: crate::rates::Window,
+    rates: crate::rates::Rates,
 }
 
 impl BlendStats {
     fn new() -> Self {
-        Self { since: Instant::now(), pictures: 0, frames: 0, full: 0, fewest: u32::MAX, most: 0, late: 0 }
+        Self::of("the main capture")
+    }
+
+    fn of(who: &str) -> Self {
+        Self { since: Instant::now(), pictures: 0, late: 0, window: crate::rates::Window::NONE, rates: crate::rates::Rates::new(who) }
     }
 
     fn frame(&mut self, different: u32, looks: u32) {
-        self.frames += 1;
-        self.full += (different == looks) as u32;
-        self.fewest = self.fewest.min(different);
-        self.most = self.most.max(different);
-        if self.since.elapsed() >= Duration::from_secs(5) {
-            eprintln!(
-                "frame blending: the screen showed {:.0} pictures/s; {looks} looks per frame, {}-{} different pictures in each, {:.0}% of frames with {looks}; {} pictures too late, over {} frames",
-                self.pictures as f64 / self.since.elapsed().as_secs_f64(),
-                self.fewest,
-                self.most,
-                self.full as f64 * 100.0 / self.frames as f64,
-                self.late,
-                self.frames
-            );
-            *self = Self::new();
+        self.window.frame(different, looks);
+        let gone = self.since.elapsed();
+        if gone >= Duration::from_secs(5) {
+            let window = crate::rates::Window { secs: gone.as_secs_f64(), pictures: self.pictures, late: self.late, ..self.window };
+            self.rates.add(window, looks);
+            (self.since, self.pictures, self.late, self.window) = (Instant::now(), 0, 0, crate::rates::Window::NONE);
         }
     }
 }

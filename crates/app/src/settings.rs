@@ -3377,6 +3377,86 @@ impl RecordSettings {
     }
 }
 
+/// Settings that change by themselves or by the way, not by being set:
+/// left out of the log's "settings changed" lines.
+const NOT_TOLD: [&str; 7] = ["star", "player_volume", "player_muted", "idle_apps", "game_titles", "close_asked", "setup_shown"];
+
+/// What changed between two saved settings (`to_json`'s), for the log:
+/// "settings changed: fps 60 → 120; audio_sources[1].volume_db -3.0 →
+/// -6.0". What a report's "it broke after I changed something" needs.
+/// Keys, tokens and passwords are never shown.
+pub fn log_changes(before: &str, now: &str) {
+    let (Ok(a), Ok(b)) = (serde_json::from_str::<serde_json::Value>(before), serde_json::from_str::<serde_json::Value>(now)) else { return };
+    let mut changes = Vec::new();
+    changed("", &a, &b, &mut changes);
+    changes.retain(|c| !NOT_TOLD.iter().any(|n| c.starts_with(n) && c[n.len()..].starts_with([' ', '.', '['])));
+    if changes.is_empty() {
+        return;
+    }
+    let more = changes.len().saturating_sub(12);
+    changes.truncate(12);
+    let more = if more > 0 { format!("; and {more} more") } else { String::new() };
+    log::info!("settings changed: {}{more}", changes.join("; "));
+}
+
+/// Each place `a` and `b` differ, as "path old → new".
+fn changed(path: &str, a: &serde_json::Value, b: &serde_json::Value, out: &mut Vec<String>) {
+    use serde_json::Value;
+    if a == b {
+        return;
+    }
+    let secret = |p: &str| {
+        let last = p.rsplit(['.', '[']).next().unwrap_or(p).to_lowercase();
+        ["key", "token", "secret", "password"].iter().any(|s| last.contains(s))
+    };
+    let join = |k: &str| if path.is_empty() { k.to_owned() } else { format!("{path}.{k}") };
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for (k, v) in y {
+                match x.get(k) {
+                    Some(old) => changed(&join(k), old, v, out),
+                    None => out.push(format!("{} added", join(k))),
+                }
+            }
+            for k in x.keys().filter(|k| !y.contains_key(*k)) {
+                out.push(format!("{} gone", join(k)));
+            }
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            for (i, (old, new)) in x.iter().zip(y).enumerate() {
+                changed(&format!("{path}[{i}]"), old, new, out);
+            }
+        }
+        (Value::Array(x), Value::Array(y)) => out.push(format!("{path}: {} → {} items", x.len(), y.len())),
+        _ if secret(path) => out.push(format!("{path} changed (not shown)")),
+        _ => out.push(format!("{path} {} → {}", short(a), short(b))),
+    }
+}
+
+/// A setting's value, short: long text and lists cut down.
+fn short(v: &serde_json::Value) -> String {
+    let text = match v {
+        serde_json::Value::String(s) => format!("\"{s}\""),
+        serde_json::Value::Array(a) => format!("{} items", a.len()),
+        serde_json::Value::Object(_) => "{…}".to_owned(),
+        other => other.to_string(),
+    };
+    if text.chars().count() > 80 { format!("{}…", text.chars().take(80).collect::<String>()) } else { text }
+}
+
+#[cfg(test)]
+mod change_tests {
+    #[test]
+    fn what_changed_in_words() {
+        let mut out = Vec::new();
+        let a = serde_json::json!({"fps": 60, "stream": {"destinations": [{"key": "live_1", "kbps": 6000}]}, "audio_sources": [{"volume_db": -3.0}]});
+        let b = serde_json::json!({"fps": 120, "stream": {"destinations": [{"key": "live_2", "kbps": 6000}]}, "audio_sources": [{"volume_db": -6.0}], "theme": "dark"});
+        super::changed("", &a, &b, &mut out);
+        out.sort();
+        assert_eq!(out, ["audio_sources[0].volume_db -3.0 → -6.0", "fps 60 → 120", "stream.destinations[0].key changed (not shown)", "theme added"]);
+    }
+}
+
 #[cfg(test)]
 mod stream_tests {
     use super::*;

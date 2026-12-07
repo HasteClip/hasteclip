@@ -655,7 +655,7 @@ pub(crate) fn back_up(clip: &crate::clips::Clip, details: &Details, replaces: Op
         // Its waveform, for the web player: not worth failing the backup
         // over (it goes up later instead, see `App::send_waves`).
         if let Err(e) = wave_of(&clip.path).and_then(|w| send_wave(&up.id, &w)) {
-            eprintln!("cloud: {}'s waveform didn't go up: {e}", up.id);
+            log::warn!("cloud: {}'s waveform didn't go up: {e}", up.id);
         }
         Ok(up.id)
     })();
@@ -1451,8 +1451,16 @@ impl Job {
         let progress = Arc::new(Progress::default());
         let (tx, done) = std::sync::mpsc::channel();
         let (p, ctx) = (progress.clone(), ctx.clone());
+        log::info!("cloud: {doing:?}");
+        let (said, started) = (doing.clone(), Instant::now());
         std::thread::spawn(move || {
-            let _ = tx.send(work(&p));
+            let result = work(&p);
+            let took = capture::logging::Ago(started.elapsed());
+            match &result {
+                Ok(_) => log::info!("cloud: {said:?} done in {took}"),
+                Err(e) => log::warn!("cloud: {said:?} didn't work, after {took}: {e}"),
+            }
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
         Self { doing, progress, done }

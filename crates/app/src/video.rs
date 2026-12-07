@@ -227,9 +227,7 @@ struct Closed;
 
 impl Drop for Closed {
     fn drop(&mut self) {
-        if crate::player::debug() {
-            eprintln!("{:>8.3} video: playback decoder closed", crate::player::uptime());
-        }
+        log::debug!("video: playback decoder closed");
     }
 }
 
@@ -255,14 +253,14 @@ impl Video {
                     d
                 }
                 Err(e) => {
-                    eprintln!("hardware decoder unavailable, using ffmpeg: {e:#}");
+                    log::warn!("hardware decoder unavailable, using ffmpeg: {e:#}");
                     shared.lock().unwrap().failed = true;
                     ctx.request_repaint();
                     return;
                 }
             };
             let fail = |e: &dyn std::fmt::Display| {
-                eprintln!("hardware decoder: {e}");
+                log::warn!("hardware decoder: {e}");
                 shared.lock().unwrap().failed = true;
                 ctx.request_repaint();
             };
@@ -457,13 +455,11 @@ impl Video {
                                         let (w, bytes) = small_size(dec.source_size(), gop);
                                         small = dec
                                             .small_frames(w, bytes)
-                                            .inspect_err(|e| eprintln!("scrubbing keeps full-size frames: {e:#}"))
+                                            .inspect_err(|e| log::warn!("scrubbing keeps full-size frames: {e:#}"))
                                             .ok();
-                                        if crate::player::debug() {
-                                            eprintln!(
-                                                "{:>8.3} video: {small:?} frames at {w} px kept scrubbing ({gop} frames between keyframes), made in {:.0} ms",
-                                                crate::player::uptime(),
-                                                started.elapsed().as_secs_f64() * 1000.0
+                                        if log::log_enabled!(log::Level::Debug) {
+                                            log::debug!(
+                                                "video: {small:?} frames at {w} px kept scrubbing ({gop} frames between keyframes), made in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0
                                             );
                                         }
                                     }
@@ -496,9 +492,7 @@ impl Video {
                                             // way (its keyframe) shows at once.
                                             if (fast || far) && kept.get(i).is_none() {
                                                 if let Some(p) = kept.get(from).filter(|p| shown != Some(p.index)) {
-                                                    if crate::player::debug() {
-                                                        eprintln!("{:>8.3} video: scrub back to {i}: frame {from} first, {:.1} ms", crate::player::uptime(), started.elapsed().as_secs_f64() * 1000.0);
-                                                    }
+                                                    log::debug!("video: scrub back to {i}: frame {from} first, {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
                                                     shown = Some(p.index);
                                                     shared.lock().unwrap().scrub = Some(Scrubbed { asked: i, picture: p, exact: false });
                                                     ctx.request_repaint();
@@ -558,9 +552,7 @@ impl Video {
                                         while let Some(to) = step {
                                             match dec.frame(to) {
                                                 Ok(Some(p)) => {
-                                                    if crate::player::debug() {
-                                                        eprintln!("{:>8.3} video: scrub to {i}: frame {to} on the way, {:.1} ms", crate::player::uptime(), started.elapsed().as_secs_f64() * 1000.0);
-                                                    }
+                                                    log::debug!("video: scrub to {i}: frame {to} on the way, {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
                                                     shown = Some(p.index);
                                                     next = p.index + 1;
                                                     positioned = true;
@@ -588,12 +580,10 @@ impl Video {
                                     }
                                 }
                             };
-                            if crate::player::debug() {
+                            if log::log_enabled!(log::Level::Debug) {
                                 let how = if have_it { "decoded already" } else { "decoded" };
-                                eprintln!(
-                                    "{:>8.3} video: scrub to {i} (decoder at {from:?}, {:.0} frames/s): {how}, {:.1} ms",
-                                    crate::player::uptime(),
-                                    speed,
+                                log::debug!(
+                                    "video: scrub to {i} (decoder at {from:?}, {:.0} frames/s): {how}, {:.1} ms", speed,
                                     started.elapsed().as_secs_f64() * 1000.0
                                 );
                             }
@@ -676,18 +666,16 @@ impl Video {
                                 stuck = Some((dir, from));
                             }
                         }
-                        if crate::player::debug() {
-                            eprintln!(
-                                "{:>8.3} video: kept frames {:?}..={:?} while idle (playhead at {at}), {} kept",
-                                crate::player::uptime(),
-                                kept.start_of(at),
+                        if log::log_enabled!(log::Level::Debug) {
+                            log::debug!(
+                                "video: kept frames {:?}..={:?} while idle (playhead at {at}), {} kept", kept.start_of(at),
                                 kept.end_of(at),
                                 kept.frames.len()
                             );
                         }
                     }
-                    if crate::player::debug() && started.elapsed().as_millis() > 20 {
-                        eprintln!("{:>8.3} video: filling in took {:.1} ms", crate::player::uptime(), started.elapsed().as_secs_f64() * 1000.0);
+                    if log::log_enabled!(log::Level::Debug) && started.elapsed().as_millis() > 20 {
+                        log::debug!("video: filling in took {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
                     }
                     continue;
                 }
@@ -836,10 +824,10 @@ fn open_decoder(path: &Path) -> anyhow::Result<Decoder> {
     #[cfg(windows)]
     {
         let on_gpu = crate::gpu_frames::share_luid().and_then(|luid| {
-            Decoder::open(path, u32::MAX, Some(luid)).inspect_err(|e| eprintln!("sharing decoded frames isn't possible, copying them: {e:#}")).ok()
+            Decoder::open(path, u32::MAX, Some(luid)).inspect_err(|e| log::warn!("sharing decoded frames isn't possible, copying them: {e:#}")).ok()
         });
         if std::env::var_os("HASTECLIP_DEBUG_VIDEO").is_some() {
-            eprintln!("video: decoded frames {}", if on_gpu.is_some() { "drawn from the GPU" } else { "copied to the CPU" });
+            log::info!("video: decoded frames {}", if on_gpu.is_some() { "drawn from the GPU" } else { "copied to the CPU" });
         }
         match on_gpu {
             Some(d) => Ok(d),
@@ -856,7 +844,7 @@ fn open_decoder(path: &Path) -> anyhow::Result<Decoder> {
         anyhow::ensure!(crate::gpu_frames::can_upload(), "the renderer can't draw decoded frames");
         // On the card where it can: a tenth of the CPU.
         let on_card = crate::gpu_frames::card().and_then(|card| {
-            Decoder::open_card(path, &card).inspect_err(|e| eprintln!("video: this clip is decoded on the CPU ({e:#})")).ok()
+            Decoder::open_card(path, &card).inspect_err(|e| log::warn!("video: this clip is decoded on the CPU ({e:#})")).ok()
         });
         match on_card {
             Some(d) => Ok(d),

@@ -12,3 +12,9 @@ disallowed-methods = [
     { path = "egui::TextEdit::singleline", reason = "a text box is only for free text (a name, a search: ui_kit::text_field). A number is a ui_kit::ValueField, a choice a ui_kit::ChoiceField: see \"Inputs guide\" in crates/app/src/ui_kit.rs" },
     { path = "egui::TextEdit::multiline", reason = "a text box is only for free text (a name, a search: ui_kit::text_field). A number is a ui_kit::ValueField, a choice a ui_kit::ChoiceField: see \"Inputs guide\" in crates/app/src/ui_kit.rs" },
 ]
+
+# Every line the app says goes through the log (see "Logging guide" at the
+# top of crates/capture/src/logging.rs), timed and kept: print!/eprint! and
+# their -ln forms are turned away outside tests (`#![deny(clippy::print_*)]`
+# in each crate). A test prints what it measures.
+allow-print-in-tests = true

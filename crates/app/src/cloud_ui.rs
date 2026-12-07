@@ -933,8 +933,13 @@ impl App {
     pub(crate) fn cloud_request(&mut self, ctx: &egui::Context, what: String, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
+        let said = what.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(work());
+            let result = work();
+            if let Err(e) = &result {
+                log::warn!("cloud: {said} didn't work: {e}");
+            }
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
         self.cloud.side.push((what, rx));
