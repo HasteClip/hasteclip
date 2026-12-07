@@ -1009,6 +1009,12 @@ pub(crate) struct Index {
     /// changed since, on either side, is what changed there).
     agreed: HashMap<String, String>,
     pub changes: u64,
+    /// A clip was opened since the index was last saved ([`Self::used`]).
+    used_unsaved: std::sync::atomic::AtomicBool,
+    /// A test instance's index of the real cloud: never saved. It's the
+    /// installed app's file, and this one's copy, loaded at its start, would
+    /// write over what that app changed since (a backup it recorded).
+    read_only: bool,
 }
 
 const UNDO_FOR: Duration = Duration::from_secs(20);
@@ -1016,7 +1022,17 @@ const UNDO_FOR: Duration = Duration::from_secs(20);
 impl Index {
     pub fn load(lib: &Path) -> Self {
         let file: IndexFile = std::fs::read(index_path(lib)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { lib: lib.to_path_buf(), clips: file.clips, deleted: file.deleted, homes: file.homes, pending: file.pending.into_iter().collect(), agreed: file.agreed, changes: 0 }
+        Self {
+            lib: lib.to_path_buf(),
+            clips: file.clips,
+            deleted: file.deleted,
+            homes: file.homes,
+            pending: file.pending.into_iter().collect(),
+            agreed: file.agreed,
+            changes: 0,
+            used_unsaved: Default::default(),
+            read_only: crate::test_instance() && !other_server(),
+        }
     }
 
     pub fn library(&self) -> &Path {
@@ -1157,12 +1173,23 @@ impl Index {
         Some(id)
     }
 
-    /// It was opened (or came here) just now.
+    /// It was opened (or came here) just now. Saved with the next change,
+    /// or by [`Self::save_used`]: not at once, as the clip opens and its file
+    /// is read (on a hard drive busy reading it, writing the index then
+    /// took up to 150 ms, measured, and the UI waited).
     pub fn used(&mut self, clip: &Path) {
         if let Some(k) = self.key(clip)
             && let Some(e) = self.clips.get_mut(&k)
         {
             e.used = Some(now_secs());
+            self.used_unsaved.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Save when clips were opened ([`Self::used`]), unless that's saved
+    /// already.
+    pub fn save_used(&self) {
+        if self.used_unsaved.load(std::sync::atomic::Ordering::Relaxed) {
             self.save();
         }
     }
@@ -1347,6 +1374,10 @@ impl Index {
     }
 
     fn save(&self) {
+        self.used_unsaved.store(false, std::sync::atomic::Ordering::Relaxed);
+        if self.read_only {
+            return;
+        }
         let path = index_path(&self.lib);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -1369,8 +1400,14 @@ fn now_secs() -> u64 {
 
 /// Another server (`HASTECLIP_API`) keeps its own list, as its links do.
 fn index_path(lib: &Path) -> PathBuf {
-    let name = if std::env::var_os("HASTECLIP_API").is_some() { "cloud-dev.json" } else { "cloud.json" };
+    let name = if other_server() { "cloud-dev.json" } else { "cloud.json" };
     lib.join(crate::store::DIR).join(name)
+}
+
+/// The app talks to another server than the real cloud (`HASTECLIP_API`,
+/// a development one).
+pub(crate) fn other_server() -> bool {
+    std::env::var_os("HASTECLIP_API").is_some()
 }
 
 // Work in the background.

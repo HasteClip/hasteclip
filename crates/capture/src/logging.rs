@@ -214,7 +214,7 @@ impl Filter {
         f.add(spec.unwrap_or(""));
         // The switches from before levels, each its places' debug.
         const SWITCHES: [(&str, &str); 10] = [
-            ("HASTECLIP_DEBUG_VIDEO", "video,proxy,scrub,viewer,editor,filmstrip,player,gpu_frames,win::decode,win::direct,app"),
+            ("HASTECLIP_DEBUG_VIDEO", "video,proxy,scrub,viewer,editor,filmstrip,player,gpu_frames,win::decode,win::direct,media::pcm,app"),
             ("HASTECLIP_DEBUG_SCRUB", "scrub=trace"),
             ("HASTECLIP_DEBUG_VOICE", "voice"),
             ("HASTECLIP_VOICE_TRACE", "voice=trace"),

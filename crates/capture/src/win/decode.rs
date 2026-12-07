@@ -309,6 +309,15 @@ impl Decoder {
         Self::open_with(path, width, kept(share_on), false, false)
     }
 
+    /// Read the file ahead of what's decoded from now on: playback reads on
+    /// in order, and a read it waited for held up the frames after it (see
+    /// `mp4read::Blocks`). Media Foundation's file reader reads ahead itself.
+    pub fn read_ahead(&mut self) {
+        if let Source::Direct(d) = &self.src {
+            d.read_ahead();
+        }
+    }
+
     /// Which way frames come: "direct" or "file reader".
     pub fn way(&self) -> &'static str {
         match self.src {

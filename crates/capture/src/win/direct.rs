@@ -23,8 +23,6 @@
 //! mode: its frames come out in another order than they go in, which the
 //! decoder only sorts out holding them back.
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -33,7 +31,7 @@ use anyhow::{Context, Result, bail};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::Interface;
 
-use crate::mp4read::{Index, TrackCodec};
+use crate::mp4read::{Blocks, Index, TrackCodec};
 
 /// Media Foundation's time unit: 100 ns.
 const UNITS: i64 = 10_000_000;
@@ -73,7 +71,8 @@ struct Inner {
     need_input: usize,
     have_output: usize,
     index: Index,
-    file: File,
+    /// The file, read a block at a time.
+    blocks: Blocks,
     /// The next sample (decode order) to hand the decoder.
     next: usize,
     /// Told the decoder there's no more input (at the end of the file).
@@ -85,14 +84,7 @@ struct Inner {
     frame_units: i64,
     /// Frames come out in a different order than they go in (B-frames).
     reordered: bool,
-    /// The file read in blocks (frames are stored one after another): one
-    /// read per few dozen frames, not per frame.
-    block: Vec<u8>,
-    block_at: u64,
 }
-
-/// Bytes read from the file at a time.
-const BLOCK: usize = 4 << 20;
 
 impl Inner {
     /// The decoder for `path`'s video, on the GPU of `manager`; in
@@ -153,7 +145,7 @@ impl Inner {
                 events,
                 need_input: 0,
                 have_output: 0,
-                file: File::open(path)?,
+                blocks: Blocks::open(path)?,
                 index,
                 next: 0,
                 drained: false,
@@ -161,8 +153,6 @@ impl Inner {
                 keys,
                 frame_units,
                 reordered,
-                block: Vec::new(),
-                block_at: 0,
             })
         }
     }
@@ -304,18 +294,12 @@ impl Inner {
     /// Hand sample `i` to the decoder; false if it wants its output taken first.
     fn feed(&mut self, i: usize) -> Result<bool> {
         let s = self.index.samples[i];
-        let (start, end) = (s.offset, s.offset + s.size as u64);
-        if start < self.block_at || end > self.block_at + self.block.len() as u64 {
-            let len = (s.size as usize).max(BLOCK);
-            let file_len = self.file.metadata()?.len();
-            let len = len.min((file_len.saturating_sub(start)) as usize).max(s.size as usize);
-            self.block.resize(len, 0);
-            self.file.seek(SeekFrom::Start(start))?;
-            self.file.read_exact(&mut self.block)?;
-            self.block_at = start;
+        let t0 = std::time::Instant::now();
+        self.blocks.fill(s.offset, s.size)?;
+        if t0.elapsed().as_millis() >= 20 {
+            log::debug!("direct decode: frame {i} waited {:.0} ms for the file", t0.elapsed().as_secs_f64() * 1000.0);
         }
-        let at = (start - self.block_at) as usize;
-        let data = &self.block[at..at + s.size as usize];
+        let data = self.blocks.slice(s.offset, s.size);
         unsafe {
             let input = MFCreateSample()?;
             let buffer = match &self.index.codec {
@@ -400,6 +384,8 @@ unsafe impl Send for SendManager {}
 enum Cmd {
     Seek(i64),
     Read,
+    /// Read the file ahead from now on (see [`Blocks::read_ahead`]).
+    ReadAhead,
 }
 
 /// The direct decoder, decoding on its own thread one frame ahead of the
@@ -455,6 +441,7 @@ impl Stream {
                             failed = Some(e);
                         }
                     }
+                    Cmd::ReadAhead => inner.blocks.read_ahead(),
                     Cmd::Read => {
                         let r = match failed.take() {
                             Some(e) => Err(e),
@@ -506,6 +493,12 @@ impl Stream {
     pub(crate) fn seek(&mut self, t: i64) -> Result<()> {
         self.last = None;
         self.cmd.send(Cmd::Seek(t)).ok().context("the decoder thread stopped")
+    }
+
+    /// Read the file ahead of what's decoded from now on: for playback,
+    /// which reads on in order (see [`Blocks::read_ahead`]).
+    pub(crate) fn read_ahead(&self) {
+        let _ = self.cmd.send(Cmd::ReadAhead);
     }
 
     /// The next decoded frame in presentation order: (time in 100 ns, sample

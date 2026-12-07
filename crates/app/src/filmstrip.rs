@@ -264,6 +264,14 @@ mod exact {
                             Err(TryRecvError::Empty) => {}
                         }
                         crate::video::yield_to_scrub();
+                        // Playback short of frames: it shares the card's
+                        // decoder with this one, and its frames come first
+                        // (as an export's do). On Linux this one decodes on
+                        // the CPU meanwhile instead (`Decoders::frame`).
+                        #[cfg(not(target_os = "linux"))]
+                        while capture::playback_short() {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
                         let got = dec.frame(i);
                         match got {
                             Ok(Some(p)) => {

@@ -77,7 +77,7 @@ fn load(source: &Path, kept: &mut Kept) -> Result<Loaded, String> {
     let tracks: Vec<usize> = info.source_tracks().iter().map(|t| t.index).collect();
     log::debug!("editor: clip read, decoding {} tracks", tracks.len());
     let pcm = kept.sound(source, &tracks, || {
-        media::pcm::decode_streaming(source, &tracks, info.duration, |_, result| {
+        media::pcm::decode_streaming(source, &tracks, info.duration, |result| {
             if let Err(e) = result {
                 log::warn!("decoding the sound: {e:#}");
             }
