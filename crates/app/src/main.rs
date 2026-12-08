@@ -2601,18 +2601,21 @@ impl App {
     /// Open the editor on `clip`; from the player, `from` where it was, with
     /// what it hands over (refused while recording: then that's dropped).
     pub(crate) fn open_editor_at(&mut self, clip: PathBuf, from: Option<viewer::Resume>, handoff: Handoff) {
-        // Only in the cloud: it plays from there while it comes here, and the
-        // editor opens once it's here.
-        if self.clips.iter().any(|c| c.path == clip && c.cloud_only()) {
-            self.edit_cloud_clip(clip);
-            return;
-        }
         if self.rec_state.recording {
             self.toast_error("Stop recording before editing a clip.");
             return;
         }
         self.listen_as_set();
-        self.editor = Some(editor::Editor::open(&self.ctx(), &clip, self.settings.editor_picture_share, self.settings.editor_snap, from, handoff));
+        // Only in the cloud: the editor opens at once and says how its
+        // download is coming along; the clip opens once it's here. (What the
+        // player handed over plays the cloud's copy: it goes.)
+        if let Some(id) = self.clips.iter().find(|c| c.path == clip && c.cloud_only()).and_then(|c| c.cloud.clone()) {
+            drop(handoff);
+            self.download_to_edit(&clip, &id);
+            self.editor = Some(editor::Editor::downloading(&clip, &id, self.settings.editor_picture_share, self.settings.editor_snap, from));
+        } else {
+            self.editor = Some(editor::Editor::open(&self.ctx(), &clip, self.settings.editor_picture_share, self.settings.editor_snap, from, handoff));
+        }
         self.page = Page::Edit;
     }
 
@@ -2715,10 +2718,6 @@ impl App {
                 // When the clips watched were opened: now, not as each opened.
                 self.cloud.index.save_used();
             }
-            viewer::ViewerOutcome::Edit if self.clips.iter().any(|c| c.path == v.clip() && c.cloud_only()) => {
-                let clip = v.clip().to_path_buf();
-                self.edit_cloud_clip(clip);
-            }
             viewer::ViewerOutcome::Edit => {
                 let clip = v.clip().to_path_buf();
                 self.reveal_clip = Some(clip.clone());
@@ -2811,11 +2810,12 @@ impl App {
     }
 
     fn editor_page(&mut self, ui: &mut egui::Ui) {
+        let coming = self.edit_coming();
         let Some(ed) = &mut self.editor else {
             self.page = Page::Clips;
             return;
         };
-        let outcome = ed.ui(ui, self.settings.delete_permanently);
+        let outcome = ed.ui(ui, self.settings.delete_permanently, coming);
         self.settings.editor_picture_share = ed.preview_share();
         self.settings.editor_snap = ed.snap();
         if let Some((volume, muted)) = viewer::volume(ui.ctx()) {
@@ -2867,6 +2867,10 @@ impl App {
             self.page = Page::Clips;
             return;
         };
+        // Left while its clip was still coming down for it.
+        if let Some(id) = ed.downloading_id() {
+            self.stop_download_to_edit(id);
+        }
         let clip = ed.clip().to_path_buf();
         // Where its playhead is, to put the player there too.
         let resume = ed.resume();

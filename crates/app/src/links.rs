@@ -360,8 +360,14 @@ impl Progress {
     }
 
     /// How long is left at the speed it's going, once it's going.
-    fn left(&self) -> Option<Duration> {
-        let (sent, total) = (self.sent.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed));
+    pub(crate) fn left(&self) -> Option<Duration> {
+        self.left_of(self.total.load(Ordering::Relaxed))
+    }
+
+    /// How long is left of `total` bytes (what comes after this too, say),
+    /// at the speed this is going, once it's going.
+    pub(crate) fn left_of(&self, total: u64) -> Option<Duration> {
+        let sent = self.sent.load(Ordering::Relaxed);
         let now = std::time::Instant::now();
         let mut s = self.speed.lock().unwrap();
         let since = *s.since.get_or_insert((now, sent));
@@ -382,7 +388,23 @@ impl Progress {
     }
 
     pub(crate) fn cancelled(&self) -> Result<(), String> {
-        if self.cancel.load(Ordering::Relaxed) { Err("cancelled".into()) } else { Ok(()) }
+        if self.cancelled_now() { Err("cancelled".into()) } else { Ok(()) }
+    }
+
+    /// It's been told to stop (and stops at its next step).
+    pub(crate) fn cancelled_now(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// `n` bytes that were here already: counted as come, but not timed, so
+    /// how long is left goes by what's really coming.
+    pub(crate) fn already(&self, n: u64) {
+        let mut speed = self.speed.lock().unwrap();
+        let s = &mut *speed;
+        self.sent.fetch_add(n, Ordering::Relaxed);
+        for (_, sent) in [&mut s.since, &mut s.at].into_iter().flatten() {
+            *sent += n;
+        }
     }
 }
 
@@ -1885,7 +1907,7 @@ fn going(sent: u64, total: u64, left: Option<Duration>) -> String {
 }
 
 /// "about 2 minutes left", rounded the way it's read.
-fn time_left(d: Duration) -> String {
+pub(crate) fn time_left(d: Duration) -> String {
     let secs = d.as_secs();
     match secs {
         0..10 => "a few seconds left".to_owned(),
@@ -1962,6 +1984,21 @@ mod tests {
             }
         });
         (url, tries)
+    }
+
+    /// Bytes that were here already count as come, but aren't timed: the
+    /// speed (and so how long is left) goes by what's really coming.
+    #[test]
+    fn already_here_isnt_timed() {
+        let p = Progress::default();
+        p.total.store(1000, Ordering::Relaxed);
+        p.sent.store(100, Ordering::Relaxed);
+        // Where it was is marked, to time from.
+        assert_eq!(p.left(), None, "too soon to say");
+        p.already(500);
+        assert_eq!(p.sent.load(Ordering::Relaxed), 600);
+        let s = p.speed.lock().unwrap();
+        assert_eq!((s.since.map(|m| m.1), s.at.map(|m| m.1)), (Some(600), Some(600)), "as if the 500 were there from the start");
     }
 
     #[test]

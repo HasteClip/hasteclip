@@ -1115,8 +1115,13 @@ impl App {
             self.up_done(doing, r);
         }
         if let Some(r) = self.cloud.down.as_ref().and_then(Job::poll) {
-            let doing = self.cloud.down.take().map(|j| j.doing);
-            self.down_done(ctx, doing, r);
+            let job = self.cloud.down.take();
+            // Stopped on purpose (it stepped aside, or the editor waiting
+            // for it was left): nothing went wrong, and nothing's to be done.
+            if r.is_err() && job.as_ref().is_some_and(|j| j.progress.cancelled_now()) {
+                return;
+            }
+            self.down_done(ctx, job.map(|j| j.doing), r);
         }
     }
 
@@ -1168,6 +1173,23 @@ impl App {
     fn down_done(&mut self, ctx: &egui::Context, doing: Option<Doing>, result: Result<Done, String>) {
         match result {
             Ok(Done::Downloaded { id, path, details, why }) => {
+                // The editor waiting for it opens it.
+                let editing = self.editor.as_ref().is_some_and(|e| e.downloading_id() == Some(id.as_str()));
+                // Renamed or moved while it came down: it goes where its card
+                // is now (where it came down, its old name would go up again).
+                let path = match self.clips.iter().find(|c| c.cloud_only() && c.cloud.as_deref() == Some(id.as_str())) {
+                    Some(c) if c.path != path && !c.path.exists() => {
+                        let to = c.path.clone();
+                        match to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| crate::clips::rename(&path, &to)) {
+                            Ok(()) => to,
+                            Err(e) => {
+                                log::warn!("cloud: {id} came down as {}, and couldn't go where it is now, {}: {e:#}", path.display(), to.display());
+                                path
+                            }
+                        }
+                    }
+                    _ => path,
+                };
                 // What it was opened for, kept: Keep on this computer counts
                 // from now.
                 let before = self.cloud.index.get(&path).cloned();
@@ -1182,20 +1204,16 @@ impl App {
                     self.put_in_cloud_collections(&path, &details.collections);
                 }
                 self.refresh_clips();
+                if editing {
+                    if let Some(ed) = &mut self.editor {
+                        ed.arrived(ctx, &path);
+                    }
+                    return;
+                }
                 match why {
                     Why::Asked => self.toast_icon(icon::CLOUD_CHECK, format!("{} is on this computer", details.title)),
-                    // Still watching it: the editor carries on from there.
-                    // Moved on to something else: it doesn't interrupt.
-                    Why::Edit => {
-                        let watching = self.page == crate::Page::View && self.viewer.as_ref().is_some_and(|v| v.clip() == path);
-                        if watching {
-                            let from = self.viewer.as_ref().and_then(|v| v.at());
-                            let handoff = self.viewer.take().map(crate::viewer::Viewer::into_handoff).unwrap_or_default();
-                            self.open_editor_at(path, from, handoff);
-                        } else {
-                            self.toast_action(icon::CLOUD_CHECK, format!("{} is on this computer, ready to edit", details.title), "Play", crate::shell::ToastAction::Show(path));
-                        }
-                    }
+                    // The editor was left as it finished: nothing to say.
+                    Why::Edit => {}
                     Why::Newer => self.sync_details(ctx),
                 }
             }
@@ -1209,6 +1227,12 @@ impl App {
             }
             Ok(Done::BackedUp { .. }) => {}
             Err(e) => match doing {
+                // The editor waiting for it says why.
+                Some(Doing::Download { id, .. }) if self.editor.as_ref().is_some_and(|ed| ed.downloading_id() == Some(id.as_str())) => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.not_downloaded(e);
+                    }
+                }
                 Some(Doing::Download { why, to, .. }) if why != Why::Newer => {
                     let title = self.clips.iter().find(|c| c.path == to).map(Clip::title).unwrap_or_else(|| "it".into());
                     self.toast_error(format!("Couldn't download {title}: {e}"));
@@ -1319,7 +1343,8 @@ impl App {
             return mark(icon::CLOUD_ARROW_UP, format!("{}%", pct(f)), "Backing up to the cloud", false, Some(f));
         }
         if let Some(job) = &self.cloud.down
-            && matches!(&job.doing, Doing::Download { to, why, .. } if *to == clip.path && *why != Why::Newer)
+            && matches!(&job.doing, Doing::Download { id, to, why } if (*to == clip.path || clip.cloud.as_ref() == Some(id)) && *why != Why::Newer)
+            && !job.progress.cancelled_now()
         {
             let f = job.progress.fraction();
             return mark(icon::CLOUD_ARROW_DOWN, format!("{}%", pct(f)), "Downloading to this computer", false, Some(f));
@@ -1662,21 +1687,82 @@ impl App {
         self.toast_action(icon::CLOUD_ARROW_DOWN, words, "Download", crate::shell::ToastAction::Download(clips));
     }
 
-    /// Edit a clip that's only in the cloud: it plays from there at once,
-    /// and the editor opens once it's here.
-    pub(crate) fn edit_cloud_clip(&mut self, path: PathBuf) {
-        let Some(id) = self.clips.iter().find(|c| c.path == path).and_then(|c| c.cloud.clone()) else { return };
-        let doing = Doing::Download { id, to: path.clone(), why: Why::Edit };
-        self.cloud.down_queue.retain(|d| !matches!(d, Doing::Download { to, .. } if *to == path));
-        // Already coming down to stay: once it's here, the editor opens.
-        let running = matches!(&self.cloud.down, Some(j) if matches!(&j.doing, Doing::Download { to, .. } if *to == path));
-        if !running {
-            self.cloud.down_queue.push_front(doing);
+    /// Bring cloud clip `id` (only in the cloud, at `path`) to this
+    /// computer for the editor, which waits for it: before anything else
+    /// that comes down. Its own copy to play from, coming down as it was
+    /// played, carries on: the download takes it from there (see
+    /// `cloud::download`). What else came down by itself (another clip's
+    /// copy to play from, a newer version) steps aside for it.
+    pub(crate) fn download_to_edit(&mut self, path: &Path, id: &str) {
+        let this = |d: &Doing| matches!(d, Doing::Download { id: i, .. } if i == id);
+        // Coming down already (and not being stopped): it carries on.
+        if self.cloud.down.as_ref().is_some_and(|j| this(&j.doing) && !j.progress.cancelled_now()) {
+            return;
         }
-        if self.viewer.as_ref().is_none_or(|v| v.clip() != path) {
-            self.open_viewer(path);
+        // Its copy to play from, not started: the clip comes down instead.
+        self.cloud.down_queue.retain(|d| !matches!(d, Doing::Cache(c) if c == id));
+        // Asked for already (Download): that one goes first, still to stay.
+        let asked = self.cloud.down_queue.iter().position(this).and_then(|i| self.cloud.down_queue.remove(i));
+        self.cloud.down_queue.push_front(asked.unwrap_or_else(|| Doing::Download { id: id.to_owned(), to: path.to_path_buf(), why: Why::Edit }));
+        if let Some(j) = &self.cloud.down
+            && (matches!(&j.doing, Doing::Cache(c) if c != id) || matches!(j.doing, Doing::Download { why: Why::Newer, .. }))
+            && !j.progress.cancelled_now()
+        {
+            j.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            // A newer version comes after; a copy to play from is asked for
+            // again if it's played.
+            if matches!(j.doing, Doing::Download { .. }) {
+                self.cloud.down_queue.push_back(j.doing.clone());
+            }
         }
-        self.toast_icon(icon::CLOUD_ARROW_DOWN, "The editor opens once it's on this computer");
+    }
+
+    /// The editor waiting for cloud clip `id` was left before it was here:
+    /// its download stops, unless it was asked for (Download).
+    pub(crate) fn stop_download_to_edit(&mut self, id: &str) {
+        let for_edit = |d: &Doing| matches!(d, Doing::Download { id: i, why: Why::Edit, .. } if i == id);
+        self.cloud.down_queue.retain(|d| !for_edit(d));
+        if let Some(j) = &self.cloud.down
+            && for_edit(&j.doing)
+        {
+            log::info!("cloud: the editor waiting for {id} was left: its download stops");
+            j.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// How the clip the editor waits for is coming down, if it waits for
+    /// one. Nothing bringing it (stopped by something else), it's asked
+    /// for again.
+    pub(crate) fn edit_coming(&mut self) -> Option<crate::editor::Coming> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ed = self.editor.as_ref()?;
+        let id = ed.downloading_id()?.to_owned();
+        let this = |d: &Doing| matches!(d, Doing::Download { id: i, .. } if *i == id);
+        if let Some(j) = &self.cloud.down
+            && !j.progress.cancelled_now()
+        {
+            let p = &j.progress;
+            let (got, total) = (p.sent.load(Relaxed), p.total.load(Relaxed));
+            if this(&j.doing) {
+                return Some(crate::editor::Coming::Going { got, total, left: p.left() });
+            }
+            // Its copy to play from, still coming down: the download takes
+            // it from there, so it's counted, of all that comes (an edited
+            // clip's original and edit too, which the cloud's list adds up).
+            if matches!(&j.doing, Doing::Cache(c) if *c == id) {
+                let all = if total == 0 { 0 } else { total + self.cloud.remote_of(&id).map_or(0, |r| (r.size.max(0) as u64).saturating_sub(total)) };
+                return Some(crate::editor::Coming::Going { got, total: all, left: p.left_of(all) });
+            }
+        }
+        if !self.cloud.down_queue.iter().any(this) {
+            let clip = ed.clip().to_path_buf();
+            self.download_to_edit(&clip, &id);
+        }
+        // A download that was asked for is on first; else it starts in a
+        // moment (what's on now is stopping for it, or was its copy to play
+        // from, just here).
+        let asked = self.cloud.down.as_ref().is_some_and(|j| matches!(j.doing, Doing::Download { why: Why::Asked | Why::Edit, .. }) && !j.progress.cancelled_now());
+        Some(if asked { crate::editor::Coming::Queued } else { crate::editor::Coming::Going { got: 0, total: 0, left: None } })
     }
 
     /// A viewer for a clip only in the cloud: from its copy here if it was
@@ -1688,7 +1774,7 @@ impl App {
         let doing = Doing::Cache(id.to_owned());
         // Only the clip open now: one skipped past isn't fetched.
         self.cloud.down_queue.retain(|d| !matches!(d, Doing::Cache(_)));
-        let coming = self.cloud.down.as_ref().is_some_and(|j| j.doing == doing || matches!(&j.doing, Doing::Download { id: i, .. } if i == id));
+        let coming = self.cloud.down.as_ref().is_some_and(|j| (j.doing == doing || matches!(&j.doing, Doing::Download { id: i, .. } if i == id)) && !j.progress.cancelled_now());
         if !coming {
             self.cloud.down_queue.push_front(doing);
         }
