@@ -111,7 +111,7 @@ fn decrypt_into(mut from: impl Read, to: &mut impl Write, key: &[u8; 32], plain:
         progress.cancelled()?;
         let last = i == chunks - 1;
         let len = if last { (plain - i * CHUNK as u64) as usize + TAG } else { CHUNK + TAG };
-        from.read_exact(&mut buf[..len]).map_err(|e| format!("couldn't download it: {e}"))?;
+        from.read_exact(&mut buf[..len]).map_err(|e| format!("the connection dropped ({e})"))?;
         let opened = cipher
             .decrypt(&Nonce::from(nonce(&prefix, i)), Payload { msg: &buf[..len], aad: &[u8::from(last)] })
             .map_err(|_| "it didn't decrypt: it was changed, or isn't this clip's".to_owned())?;
@@ -774,7 +774,17 @@ pub(crate) fn download(id: &str, lib: &Path, to: &Path, recorded: Option<std::ti
     }
     let to = to.to_path_buf();
     let part = to.with_extension("download");
-    let got = fetch(&d.video.url, &part, &key, d.video.size, progress);
+    // Played here, its copy to play from all here (see [`cache`]): that's
+    // the clip, so it doesn't come down again. Copied, not moved: a player
+    // may still be reading it.
+    let played = cached(id).filter(|c| std::fs::metadata(c).is_ok_and(|m| m.len() == d.video.size));
+    let got = match played {
+        Some(copy) => {
+            log::info!("cloud: {id} is here already, as it was played: its copy is taken");
+            std::fs::copy(&copy, &part).map(|_| progress.already(encrypted_len(d.video.size))).map_err(|e| format!("couldn't copy it: {e}"))
+        }
+        None => fetch(&d.video.url, &part, &key, d.video.size, progress),
+    };
     if let Err(e) = got {
         let _ = std::fs::remove_file(&part);
         return Err(e);
@@ -1427,7 +1437,7 @@ pub(crate) enum Doing {
 pub(crate) enum Why {
     /// Download: to keep on this computer.
     Asked,
-    /// Edit: the editor opens once it's here.
+    /// Edit: for the editor, which waits for it (and stops it when left).
     Edit,
     /// The cloud has a newer version of the clip here (edited on another
     /// computer): it takes this one's place.
@@ -1458,6 +1468,9 @@ impl Job {
             let took = capture::logging::Ago(started.elapsed());
             match &result {
                 Ok(_) => log::info!("cloud: {said:?} done in {took}"),
+                // Told to stop (for a game, for the editor's download, or
+                // the editor waiting for it was left): nothing went wrong.
+                Err(_) if p.cancelled_now() => log::info!("cloud: {said:?} stopped, after {took}"),
                 Err(e) => log::warn!("cloud: {said:?} didn't work, after {took}: {e}"),
             }
             let _ = tx.send(result);
