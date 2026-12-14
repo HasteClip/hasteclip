@@ -19,7 +19,7 @@ const SHADER: &str = r"
 cbuffer Place : register(b0) { float4 rect; float4 uv_rect; float4 turn; };
 Texture2D image : register(t0);
 Texture2D other : register(t1);
-cbuffer Block : register(b1) { float4 area; };
+cbuffer Block : register(b1) { float4 area; float4 flags; };
 SamplerState linear_clamp : register(s0);
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) {
@@ -42,7 +42,10 @@ float4 ps_diff(V i) : SV_Target {
         [loop] for (int x = 0; x < (int)area.z; x++) {
             int2 at = origin + int2(x, y);
             if (at.x < (int)area.x && at.y < (int)area.y) {
-                float3 d = abs(image.Load(int3(at, 0)).rgb - other.Load(int3(at, 0)).rgb);
+                float4 a = image.Load(int3(at, 0));
+                float4 b = other.Load(int3(at, 0));
+                float3 d = abs(a.rgb - b.rgb);
+                if (flags.x > 0.5) d = max(d, abs(a.a - b.a));
                 most = max(most, max(d.r, max(d.g, d.b)));
             }
         }
@@ -62,8 +65,10 @@ float4 ps_signature(V i) : SV_Target {
         [loop] for (int x = (every - (origin.x + 3 * (origin.y + y)) % every) % every; x < (int)area.z; x += every) {
             int2 at = origin + int2(x, y);
             if (at.x < (int)area.x && at.y < (int)area.y) {
-                float3 c = image.Load(int3(at, 0)).rgb * 255;
+                float4 a = image.Load(int3(at, 0));
+                float3 c = a.rgb * 255;
                 float v = c.r + 3 * c.g + 7 * c.b;
+                if (flags.x > 0.5) v += 11 * a.a * 255;
                 sum += float4(v, v * (x + 1), v * (y + 1), v * ((x * 7 + y * 3) % 16 + 1));
             }
         }
@@ -82,6 +87,17 @@ float4 ps_opaque(V i) : SV_Target { return float4(image.Sample(linear_clamp, i.u
 float3 to_light(float3 c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
 float3 from_light(float3 c) { c = saturate(c); return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
 float4 ps_to_light(V i) : SV_Target { return float4(to_light(image.Sample(linear_clamp, i.uv).rgb), 1); }
+// Premultiplied light with its coverage in alpha, for transparent sources:
+// rgb is multiplied by alpha so transparent pixels add no light, and alpha
+// averages by coverage. `turn.w` says the source's colours are premultiplied
+// already (as OBS Game Capture's Premultiplied Alpha setting does).
+float4 ps_to_light_alpha(V i) : SV_Target {
+    float4 c = image.Sample(linear_clamp, i.uv);
+    float a = saturate(c.a);
+    float3 rgb = c.rgb;
+    if (turn.w > 0.5 && a > 0.00001) rgb /= a;
+    return float4(to_light(saturate(rgb)) * a, a);
+}
 // Sampled through an sRGB view, so the graphics card turns sRGB into light
 // itself; scaled by its weight `turn.z` for ONE + INV_SRC_ALPHA mixing.
 float4 ps_linear_mix(V i) : SV_Target {
@@ -99,6 +115,19 @@ DualOut ps_linear_mix_dual(V i) {
     return o;
 }
 float4 ps_from_light(V i) : SV_Target { return float4(from_light(image.Sample(linear_clamp, i.uv).rgb), 1); }
+float4 ps_from_light_alpha(V i) : SV_Target {
+    float4 c = image.Sample(linear_clamp, i.uv);
+    float a = saturate(c.a);
+    float3 straight = a > 0.00001 ? c.rgb / a : 0.0;
+    return float4(from_light(straight), a);
+}
+// A single transparent picture scaled as it is (straight alpha out), with
+// `turn.w` saying its colours are premultiplied already.
+float4 ps_srgb_alpha(V i) : SV_Target {
+    float4 c = image.Sample(linear_clamp, i.uv);
+    if (turn.w > 0.5 && c.a > 0.00001) c.rgb /= c.a;
+    return saturate(c);
+}
 // An HDR desktop's light (scRGB: 1 is 80 nits), `turn.y` of it, back as sRGB:
 // with `turn.y` 80 over the SDR white level, SDR white comes out white.
 float4 ps_from_hdr(V i) : SV_Target { return float4(from_light(image.Sample(linear_clamp, i.uv).rgb * turn.y), 1); }
@@ -109,15 +138,23 @@ float4 ps_from_hdr(V i) : SV_Target { return float4(from_light(image.Sample(line
 enum Shader {
     /// As it is, blended by its alpha.
     Plain,
-    /// As it is, replacing what's there.
+    /// As it is, replacing what's there (alpha kept).
+    Copy,
+    /// As it is, replacing what's there, opaque.
     Opaque,
     /// Turned into light (from sRGB), replacing or mixed by a weight.
     ToLight,
+    /// Premultiplied light with alpha, for transparent sources.
+    ToLightAlpha(bool),
     /// Sampled through an sRGB view so the graphics card turns it into light
     /// itself, mixed by a premultiplied weight.
     LinearMix(f32),
     /// Turned from light back into sRGB, replacing.
     FromLight,
+    /// Premultiplied light back to straight sRGB with alpha.
+    FromLightAlpha,
+    /// A transparent sRGB picture scaled as it is (straight alpha out).
+    SrgbAlpha(bool),
     /// Scaled light (an HDR desktop's) turned into sRGB, replacing.
     FromHdr(f32),
 }
@@ -131,15 +168,20 @@ pub(crate) struct Quad {
     ps_signature: ID3D11PixelShader,
     ps_changed: ID3D11PixelShader,
     ps_to_light: ID3D11PixelShader,
+    ps_to_light_alpha: ID3D11PixelShader,
     ps_linear_mix: ID3D11PixelShader,
     ps_linear_mix_dual: ID3D11PixelShader,
     ps_from_light: ID3D11PixelShader,
+    ps_from_light_alpha: ID3D11PixelShader,
+    ps_srgb_alpha: ID3D11PixelShader,
     ps_from_hdr: ID3D11PixelShader,
     block: ID3D11Buffer,
     rasterizer: ID3D11RasterizerState,
     blend: ID3D11BlendState,
     /// Mixes by a constant (the blend factor) instead of the picture's alpha.
     mix: ID3D11BlendState,
+    /// Mixes all four channels (premultiplied light and alpha) by a weight.
+    alpha_mix: ID3D11BlendState,
     /// Mixes by per-target premultiplied weight (`rgb * w`, `a = w` -> `ONE + INV_SRC_ALPHA`).
     premul_mix: ID3D11BlendState,
     sampler: ID3D11SamplerState,
@@ -186,9 +228,12 @@ impl Quad {
         let ps_signature_code = compile(s!("ps_signature"), s!("ps_4_0"))?;
         let ps_changed_code = compile(s!("ps_changed"), s!("ps_4_0"))?;
         let ps_to_light_code = compile(s!("ps_to_light"), s!("ps_4_0"))?;
+        let ps_to_light_alpha_code = compile(s!("ps_to_light_alpha"), s!("ps_4_0"))?;
         let ps_linear_mix_code = compile(s!("ps_linear_mix"), s!("ps_4_0"))?;
         let ps_linear_mix_dual_code = compile(s!("ps_linear_mix_dual"), s!("ps_4_0"))?;
         let ps_from_light_code = compile(s!("ps_from_light"), s!("ps_4_0"))?;
+        let ps_from_light_alpha_code = compile(s!("ps_from_light_alpha"), s!("ps_4_0"))?;
+        let ps_srgb_alpha_code = compile(s!("ps_srgb_alpha"), s!("ps_4_0"))?;
         let ps_from_hdr_code = compile(s!("ps_from_hdr"), s!("ps_4_0"))?;
         unsafe {
             let mut vs = None;
@@ -205,15 +250,21 @@ impl Quad {
             dev.CreatePixelShader(bytes(&ps_changed_code), None, Some(&mut ps_changed))?;
             let mut ps_to_light = None;
             dev.CreatePixelShader(bytes(&ps_to_light_code), None, Some(&mut ps_to_light))?;
+            let mut ps_to_light_alpha = None;
+            dev.CreatePixelShader(bytes(&ps_to_light_alpha_code), None, Some(&mut ps_to_light_alpha))?;
             let mut ps_linear_mix = None;
             dev.CreatePixelShader(bytes(&ps_linear_mix_code), None, Some(&mut ps_linear_mix))?;
             let mut ps_linear_mix_dual = None;
             dev.CreatePixelShader(bytes(&ps_linear_mix_dual_code), None, Some(&mut ps_linear_mix_dual))?;
             let mut ps_from_light = None;
             dev.CreatePixelShader(bytes(&ps_from_light_code), None, Some(&mut ps_from_light))?;
+            let mut ps_from_light_alpha = None;
+            dev.CreatePixelShader(bytes(&ps_from_light_alpha_code), None, Some(&mut ps_from_light_alpha))?;
+            let mut ps_srgb_alpha = None;
+            dev.CreatePixelShader(bytes(&ps_srgb_alpha_code), None, Some(&mut ps_srgb_alpha))?;
             let mut ps_from_hdr = None;
             dev.CreatePixelShader(bytes(&ps_from_hdr_code), None, Some(&mut ps_from_hdr))?;
-            let block_desc = D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+            let block_desc = D3D11_BUFFER_DESC { ByteWidth: 32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
             let mut block = None;
             dev.CreateBuffer(&block_desc, None, Some(&mut block))?;
             let rs_desc = D3D11_RASTERIZER_DESC {
@@ -243,6 +294,10 @@ impl Quad {
             blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_BLEND_FACTOR;
             let mut mix = None;
             dev.CreateBlendState(&blend_desc, Some(&mut mix))?;
+            blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_BLEND_FACTOR;
+            blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_BLEND_FACTOR;
+            let mut alpha_mix = None;
+            dev.CreateBlendState(&blend_desc, Some(&mut alpha_mix))?;
             // Per-target premultiplied weight mix: the shader outputs `(c * w, w)`
             // for each target, and the graphics card computes `c * w + dest * (1 - w)`.
             let mut premul_desc = D3D11_BLEND_DESC::default();
@@ -279,14 +334,18 @@ impl Quad {
                 ps_signature: ps_signature.context("no pixel shader")?,
                 ps_changed: ps_changed.context("no pixel shader")?,
                 ps_to_light: ps_to_light.context("no pixel shader")?,
+                ps_to_light_alpha: ps_to_light_alpha.context("no pixel shader")?,
                 ps_linear_mix: ps_linear_mix.context("no pixel shader")?,
                 ps_linear_mix_dual: ps_linear_mix_dual.context("no pixel shader")?,
                 ps_from_light: ps_from_light.context("no pixel shader")?,
+                ps_from_light_alpha: ps_from_light_alpha.context("no pixel shader")?,
+                ps_srgb_alpha: ps_srgb_alpha.context("no pixel shader")?,
                 ps_from_hdr: ps_from_hdr.context("no pixel shader")?,
                 block: block.context("no constant buffer")?,
                 rasterizer: rasterizer.context("no rasterizer state")?,
                 blend: blend.context("no blend state")?,
                 mix: mix.context("no blend state")?,
+                alpha_mix: alpha_mix.context("no blend state")?,
                 premul_mix: premul_mix.context("no blend state")?,
                 sampler: sampler.context("no sampler")?,
                 place: place.context("no constant buffer")?,
@@ -298,6 +357,12 @@ impl Quad {
     /// by its alpha, or (`opaque`) replacing what's there.
     pub(crate) fn draw(&self, gpu: &Gpu, target: &ID3D11RenderTargetView, size: (u32, u32), source: &ID3D11ShaderResourceView, at: &Placement, opaque: bool) {
         self.run(gpu, target, size, source, at, if opaque { Shader::Opaque } else { Shader::Plain }, None);
+    }
+
+    /// Replace `target` with `source` where `at` says, keeping `source`'s
+    /// alpha if `preserve_alpha`, else making it opaque.
+    pub(crate) fn replace(&self, gpu: &Gpu, target: &ID3D11RenderTargetView, size: (u32, u32), source: &ID3D11ShaderResourceView, at: &Placement, preserve_alpha: bool) {
+        self.run(gpu, target, size, source, at, if preserve_alpha { Shader::Copy } else { Shader::Opaque }, None);
     }
 
     /// Draw all of `source` (sRGB) over `target` (a float texture, in light),
@@ -327,6 +392,27 @@ impl Quad {
     ) {
         let at = scaled(dst_area, src_size, src_area);
         self.run(gpu, target, dst_size, source, &at, Shader::LinearMix(weight), Some(weight));
+    }
+
+    /// Mix `src_area` of `source` (a plain view, sRGB values) into `dst_area`
+    /// of `target` (a float texture of premultiplied light and alpha), with
+    /// alpha preserved. `premultiplied` says the source's colours are
+    /// premultiplied already.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn average_light_alpha(
+        &self,
+        gpu: &Gpu,
+        target: &ID3D11RenderTargetView,
+        dst_size: (u32, u32),
+        dst_area: (u32, u32),
+        source: &ID3D11ShaderResourceView,
+        src_size: (u32, u32),
+        src_area: (u32, u32),
+        weight: f32,
+        premultiplied: bool,
+    ) {
+        let at = scaled(dst_area, src_size, src_area);
+        self.run(gpu, target, dst_size, source, &at, Shader::ToLightAlpha(premultiplied), Some(weight));
     }
 
     /// Reads `src_area` of an sRGB view `source` once and mixes it into both
@@ -400,6 +486,21 @@ impl Quad {
         self.run(gpu, target, dst_size, source, &scaled(area, src_size, area), Shader::FromLight, None);
     }
 
+    /// Draw `source` (premultiplied light and alpha in a float texture) back
+    /// as straight sRGB with alpha.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn to_srgb_alpha_into(
+        &self,
+        gpu: &Gpu,
+        target: &ID3D11RenderTargetView,
+        dst_size: (u32, u32),
+        source: &ID3D11ShaderResourceView,
+        src_size: (u32, u32),
+        area: (u32, u32),
+    ) {
+        self.run(gpu, target, dst_size, source, &scaled(area, src_size, area), Shader::FromLightAlpha, None);
+    }
+
     /// Draw `src_area` of an sRGB view `source` (of a texture of `src_size`)
     /// shrunk into the top-left `dst_area` of `target` (of `dst_size`), the
     /// way a blended frame is: the graphics card turns it into light as it
@@ -419,38 +520,58 @@ impl Quad {
         self.run(gpu, target, dst_size, source, &scaled(dst_area, src_size, src_area), Shader::FromLight, None);
     }
 
+    /// As [`Self::to_srgb_scaled`] for a transparent picture (a plain view,
+    /// straight or premultiplied), keeping its alpha straight.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn to_srgb_scaled_alpha(
+        &self,
+        gpu: &Gpu,
+        target: &ID3D11RenderTargetView,
+        dst_size: (u32, u32),
+        dst_area: (u32, u32),
+        source: &ID3D11ShaderResourceView,
+        src_size: (u32, u32),
+        src_area: (u32, u32),
+        premultiplied: bool,
+    ) {
+        self.run(gpu, target, dst_size, source, &scaled(dst_area, src_size, src_area), Shader::SrgbAlpha(premultiplied), None);
+    }
+
     /// Whether `now` and `before` (both `size` valid, as big as their
     /// textures) differ: drawn into `target` (`out` pixels), each pixel the
     /// largest colour difference in a block of them, nonzero where they do.
-    pub(crate) fn difference(&self, gpu: &Gpu, target: &ID3D11RenderTargetView, out: (u32, u32), now: &ID3D11ShaderResourceView, before: &ID3D11ShaderResourceView, size: (u32, u32)) {
+    /// With `alpha`, alpha differences count too.
+    pub(crate) fn difference(&self, gpu: &Gpu, target: &ID3D11RenderTargetView, out: (u32, u32), now: &ID3D11ShaderResourceView, before: &ID3D11ShaderResourceView, size: (u32, u32), alpha: bool) {
         let block = size.0.div_ceil(out.0).max(size.1.div_ceil(out.1)).max(1);
-        self.blocks(gpu, target, out, &self.ps_diff, now, Some(before), [size.0 as f32, size.1 as f32, block as f32, 0.0]);
+        self.blocks(gpu, target, out, &self.ps_diff, now, Some(before), [size.0 as f32, size.1 as f32, block as f32, 0.0], alpha);
     }
 
     /// `source`'s signature (`size` of it valid) into `target` (`out` pixels,
-    /// a float texture): see `ps_signature`. Reads one texel in `every`.
-    pub(crate) fn signature(&self, gpu: &Gpu, target: &ID3D11RenderTargetView, out: (u32, u32), source: &ID3D11ShaderResourceView, size: (u32, u32), every: u32) {
+    /// a float texture): see `ps_signature`. Reads one texel in `every`. With
+    /// `alpha`, alpha changes show too.
+    pub(crate) fn signature(&self, gpu: &Gpu, target: &ID3D11RenderTargetView, out: (u32, u32), source: &ID3D11ShaderResourceView, size: (u32, u32), every: u32, alpha: bool) {
         let block = size.0.div_ceil(out.0).max(size.1.div_ceil(out.1)).max(1);
-        self.blocks(gpu, target, out, &self.ps_signature, source, None, [size.0 as f32, size.1 as f32, block as f32, every.max(1) as f32]);
+        self.blocks(gpu, target, out, &self.ps_signature, source, None, [size.0 as f32, size.1 as f32, block as f32, every.max(1) as f32], alpha);
     }
 
     /// Draws into `target` (`out` pixels, its contents of no use) only where
     /// signatures `now` and `before` differ: inside an occlusion predicate,
     /// that says whether they do.
     pub(crate) fn changed(&self, gpu: &Gpu, target: &ID3D11RenderTargetView, out: (u32, u32), now: &ID3D11ShaderResourceView, before: &ID3D11ShaderResourceView) {
-        self.blocks(gpu, target, out, &self.ps_changed, now, Some(before), [out.0 as f32, out.1 as f32, 1.0, 0.0]);
+        self.blocks(gpu, target, out, &self.ps_changed, now, Some(before), [out.0 as f32, out.1 as f32, 1.0, 0.0], false);
     }
 
     /// One pixel shader over all of `target` (`out` pixels), reading `image`
     /// (and `other`), with `area` in its constant buffer.
     #[allow(clippy::too_many_arguments)]
-    fn blocks(&self, gpu: &Gpu, target: &ID3D11RenderTargetView, out: (u32, u32), ps: &ID3D11PixelShader, image: &ID3D11ShaderResourceView, other: Option<&ID3D11ShaderResourceView>, area: [f32; 4]) {
+    fn blocks(&self, gpu: &Gpu, target: &ID3D11RenderTargetView, out: (u32, u32), ps: &ID3D11PixelShader, image: &ID3D11ShaderResourceView, other: Option<&ID3D11ShaderResourceView>, area: [f32; 4], alpha: bool) {
         let place = [-1.0f32, 1.0, 1.0, -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        let block = [area[0], area[1], area[2], area[3], if alpha { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
         let _lock = gpu.exclusive();
         let ctx = &gpu.context;
         unsafe {
             ctx.UpdateSubresource(&self.place, 0, None, place.as_ptr().cast(), 0, 0);
-            ctx.UpdateSubresource(&self.block, 0, None, area.as_ptr().cast(), 0, 0);
+            ctx.UpdateSubresource(&self.block, 0, None, block.as_ptr().cast(), 0, 0);
             ctx.RSSetState(&self.rasterizer);
             ctx.RSSetScissorRects(Some(&[RECT { left: 0, top: 0, right: out.0 as i32, bottom: out.1 as i32 }]));
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: out.0 as f32, Height: out.1 as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
@@ -475,7 +596,11 @@ impl Quad {
         let [l, t, r, b] = at.dest;
         let scale = if let Shader::FromHdr(s) = shader { s } else { 1.0 };
         let w0 = if let Shader::LinearMix(w) = shader { w } else { 1.0 };
-        let place = [l / w * 2.0 - 1.0, 1.0 - t / h * 2.0, r / w * 2.0 - 1.0, 1.0 - b / h * 2.0, at.uv[0], at.uv[1], at.uv[2], at.uv[3], (at.turns % 4) as f32, scale, w0, 0.0];
+        let flag = match shader {
+            Shader::ToLightAlpha(p) | Shader::SrgbAlpha(p) => if p { 1.0 } else { 0.0 },
+            _ => 0.0,
+        };
+        let place = [l / w * 2.0 - 1.0, 1.0 - t / h * 2.0, r / w * 2.0 - 1.0, 1.0 - b / h * 2.0, at.uv[0], at.uv[1], at.uv[2], at.uv[3], (at.turns % 4) as f32, scale, w0, flag];
         let _lock = gpu.exclusive();
         let ctx = &gpu.context;
         unsafe {
@@ -487,6 +612,10 @@ impl Quad {
             match shader {
                 Shader::LinearMix(w) if w < 1.0 => ctx.OMSetBlendState(Some(&self.premul_mix), None, 0xffff_ffff),
                 Shader::LinearMix(_) => ctx.OMSetBlendState(None, None, 0xffff_ffff),
+                Shader::ToLightAlpha(_) => match weight {
+                    Some(w) if w < 1.0 => ctx.OMSetBlendState(Some(&self.alpha_mix), Some(&[w; 4]), 0xffff_ffff),
+                    _ => ctx.OMSetBlendState(None, None, 0xffff_ffff),
+                },
                 _ => match weight {
                     Some(w) if w < 1.0 => ctx.OMSetBlendState(Some(&self.mix), Some(&[w; 4]), 0xffff_ffff),
                     _ => ctx.OMSetBlendState(if shader == Shader::Plain { Some(&self.blend) } else { None }, None, 0xffff_ffff),
@@ -497,11 +626,14 @@ impl Quad {
             ctx.VSSetShader(&self.vs, None);
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.place.clone())]));
             let ps = match shader {
-                Shader::Plain => &self.ps,
+                Shader::Plain | Shader::Copy => &self.ps,
                 Shader::Opaque => &self.ps_opaque,
                 Shader::ToLight => &self.ps_to_light,
+                Shader::ToLightAlpha(_) => &self.ps_to_light_alpha,
                 Shader::LinearMix(_) => &self.ps_linear_mix,
                 Shader::FromLight => &self.ps_from_light,
+                Shader::FromLightAlpha => &self.ps_from_light_alpha,
+                Shader::SrgbAlpha(_) => &self.ps_srgb_alpha,
                 Shader::FromHdr(_) => &self.ps_from_hdr,
             };
             ctx.PSSetShader(ps, None);

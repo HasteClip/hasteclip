@@ -291,18 +291,19 @@ enum Mode {
 impl HookCapture {
     pub(crate) fn start(gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureRate) -> Result<Self> {
         let dir = files().context("the game capture hook's files aren't there")?.to_path_buf();
-        Self::spawn(gpu, window, latest, rate, Mode::Own(dir), true)
+        Self::spawn(gpu, window, latest, rate, Mode::Own(dir), true, false)
     }
 
     /// Take the pictures of a hook another program loaded into the game and
     /// captures with (OBS's Game Capture), at the rate `rate` needs, the
-    /// cursor drawn on them or not. Waits for its first picture as long as
-    /// it's asked to (that program may not be capturing yet).
-    pub(crate) fn join(gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureRate, cursor: bool) -> Result<Self> {
-        Self::spawn(gpu, window, latest, rate, Mode::Join, cursor)
+    /// cursor drawn on them or not, keeping `alpha` (transparent pictures).
+    /// Waits for its first picture as long as it's asked to (that program may
+    /// not be capturing yet).
+    pub(crate) fn join(gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureRate, cursor: bool, alpha: bool) -> Result<Self> {
+        Self::spawn(gpu, window, latest, rate, Mode::Join, cursor, alpha)
     }
 
-    fn spawn(gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureRate, mode: Mode, cursor: bool) -> Result<Self> {
+    fn spawn(gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureRate, mode: Mode, cursor: bool, alpha: bool) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(Mutex::new(None));
         let (stop2, ended2, gpu, latest) = (stop.clone(), ended.clone(), gpu.clone(), latest.clone());
@@ -312,7 +313,7 @@ impl HookCapture {
             // picture late, and it can land in the frame after its own.
             super::system::multimedia_thread("Capture");
             let window = window;
-            let result = run(&mode, &gpu, window.0, &latest, rate, cursor, &stop2);
+            let result = run(&mode, &gpu, window.0, &latest, rate, cursor, alpha, &stop2);
             let reason = match result {
                 Ok(()) => "stopped".to_owned(),
                 Err(e) => {
@@ -345,7 +346,7 @@ impl Drop for HookCapture {
 /// frame. (A guess; OBS retries forever.)
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn run(mode: &Mode, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureRate, draw_cursor: bool, stop: &AtomicBool) -> Result<()> {
+fn run(mode: &Mode, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureRate, draw_cursor: bool, alpha: bool, stop: &AtomicBool) -> Result<()> {
     let joined = matches!(mode, Mode::Join);
     super::system::com_init();
     // The cursor's position and the window's size in physical pixels.
@@ -476,7 +477,12 @@ fn run(mode: &Mode, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: Capture
     let target = super::quad::target_view(gpu, &latest.texture)?;
     let mut cursor = super::cursor::CursorLayer::new();
     let every = Duration::from_secs_f64(1.0 / reads_per_second(rate));
-    let mut changes = super::changes::Changes::new(gpu, latest.width, latest.height, 1.0 / (2.0 * rate.looks_per_second().max(1) as f64))?;
+    let look_every = 1.0 / (2.0 * rate.looks_per_second().max(1) as f64);
+    let mut changes = if alpha {
+        super::changes::Changes::with_alpha(gpu, latest.width, latest.height, look_every, true)?
+    } else {
+        super::changes::Changes::new(gpu, latest.width, latest.height, look_every)?
+    };
     let mut next = Instant::now();
     let result = loop {
         if stop.load(Ordering::Relaxed) {
@@ -565,7 +571,7 @@ fn run(mode: &Mode, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: Capture
                     Some(view) => {
                         let mut failed = None;
                         changes.read(gpu, &quad, i, view, (s.cx, s.cy), (at.x, at.y), &mut || {
-                            s.copy(gpu, &quad, &slot_target, &picture, &mutexes).unwrap_or_else(|e| {
+                            s.copy(gpu, &quad, &slot_target, &picture, &mutexes, alpha).unwrap_or_else(|e| {
                                 failed = Some(e);
                                 None
                             })
@@ -574,7 +580,7 @@ fn run(mode: &Mode, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: Capture
                             eprintln!("game hook: {e:#}");
                         }
                     }
-                    None => match s.copy(gpu, &quad, &slot_target, &picture, &mutexes) {
+                    None => match s.copy(gpu, &quad, &slot_target, &picture, &mutexes, alpha) {
                         Ok(Some(size)) => {
                             changes.submit(gpu, &quad, i, size, (at.x, at.y));
                             unsafe { gpu.context.Flush() };
@@ -772,7 +778,7 @@ impl Source {
     /// Copy the newest frame into `latest` (through `target`, its render
     /// target); its size there. None: no new one yet (shared memory, while
     /// the hook writes it).
-    fn copy(&self, gpu: &Gpu, quad: &Quad, target: &ID3D11RenderTargetView, latest: &Latest, mutexes: &[Owned; 2]) -> Result<Option<(u32, u32)>> {
+    fn copy(&self, gpu: &Gpu, quad: &Quad, target: &ID3D11RenderTargetView, latest: &Latest, mutexes: &[Owned; 2], alpha: bool) -> Result<Option<(u32, u32)>> {
         if let Some((view, pitch)) = &self.memory {
             let data = view.ptr::<ShmemData>();
             let last = unsafe { std::ptr::read_volatile(&(*data).last_tex) };
@@ -808,7 +814,7 @@ impl Source {
                     clip: RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 },
                     turns: 0,
                 };
-                quad.draw(gpu, target, (latest.width, latest.height), &view, &at, true);
+                quad.replace(gpu, target, (latest.width, latest.height), &view, &at, alpha);
             }
         }
         Ok(Some((w, h)))

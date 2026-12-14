@@ -56,6 +56,12 @@ pub struct Options {
     pub shape: BlendShape,
     /// Draw the cursor on a hooked game's pictures (the hook leaves it out).
     pub cursor: bool,
+    /// Preserve the source's alpha (only a hooked game's pictures have it;
+    /// OBS's Game Capture Allow Transparency). False: every frame is opaque.
+    pub alpha: bool,
+    /// The source's colours are premultiplied by its alpha already (OBS's
+    /// Game Capture Premultiplied Alpha); only with `alpha`.
+    pub premultiplied: bool,
     /// The graphics card the frames are shared on (its LUID): the other
     /// program's. None: the default one.
     pub adapter: Option<u64>,
@@ -249,7 +255,7 @@ fn run(target: Target, options: Options, shared: &Arc<Shared>, stop: &AtomicBool
     let (capture, name) = match target {
         Target::HookedGame { window } => {
             let hwnd = HWND(window as *mut _);
-            (Capture::Hook(super::hook::HookCapture::join(&gpu, hwnd, &latest, rate, options.cursor)?), "the game")
+            (Capture::Hook(super::hook::HookCapture::join(&gpu, hwnd, &latest, rate, options.cursor, options.alpha)?), "the game")
         }
         Target::Window { window } => {
             let hwnd = HWND(window as *mut _);
@@ -268,7 +274,7 @@ fn run(target: Target, options: Options, shared: &Arc<Shared>, stop: &AtomicBool
     latest.set_queue_only(true);
     let bell = Arc::new(d3d::Bell::default());
     latest.set_bell(Some(bell.clone()));
-    let blend = FrameBlend::new(&gpu, &latest, looks)?;
+    let blend = FrameBlend::new_alpha(&gpu, &latest, looks, options.alpha, options.premultiplied)?;
     let ring = Ring::new(&gpu, width, height)?;
     let quad = quad::Quad::new(&gpu)?;
     let shutter = crate::shutter::Shutter::new(looks, options.shape);

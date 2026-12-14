@@ -396,12 +396,14 @@ pub(crate) struct PoolSlot {
     pub texture: ID3D11Texture2D,
     pub target: ID3D11RenderTargetView,
     pub srgb_view: ID3D11ShaderResourceView,
+    pub plain_view: ID3D11ShaderResourceView,
 }
 
 /// A picture that came up, kept for the frame blending: its own texture.
 pub(crate) struct Queued {
     pub texture: ID3D11Texture2D,
     pub srgb_view: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+    pub plain_view: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
     pub size: (u32, u32),
     /// When it came up, host seconds.
     pub at: f64,
@@ -522,7 +524,8 @@ impl Latest {
                 )?;
                 let target = super::quad::target_view(&self.gpu, &texture)?;
                 let srgb_view = super::quad::shader_view_srgb(&self.gpu, &texture)?;
-                made.push(PoolSlot { texture, target, srgb_view });
+                let plain_view = super::quad::shader_view(&self.gpu, &texture)?;
+                made.push(PoolSlot { texture, target, srgb_view, plain_view });
             }
             pool.0 = made;
         }
@@ -555,7 +558,7 @@ impl Latest {
         }
         if self.wants_queue() {
             let mut q = self.queue.lock().unwrap();
-            q.push_back(Queued { texture: slot.texture, srgb_view: slot.srgb_view, size, at });
+            q.push_back(Queued { texture: slot.texture, srgb_view: slot.srgb_view, plain_view: slot.plain_view, size, at });
             while q.len() > QUEUE_MAX {
                 q.pop_front();
                 crate::count_missed_of(self.source.load(Ordering::Relaxed), 1);
@@ -604,7 +607,7 @@ impl Latest {
         let region = D3D11_BOX { left: 0, top: 0, front: 0, right: size.0, bottom: size.1, back: 1 };
         unsafe { self.gpu.context.CopySubresourceRegion(&slot.texture, 0, 0, 0, 0, &self.texture, 0, Some(&region)) };
         let mut queue = self.queue.lock().unwrap();
-        queue.push_back(Queued { texture: slot.texture, srgb_view: slot.srgb_view, size, at });
+        queue.push_back(Queued { texture: slot.texture, srgb_view: slot.srgb_view, plain_view: slot.plain_view, size, at });
         while queue.len() > QUEUE_MAX {
             // Frame blending fell behind: that picture missed its frame.
             queue.pop_front();

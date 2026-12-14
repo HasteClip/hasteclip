@@ -120,6 +120,8 @@ struct Pending {
 }
 
 pub(crate) struct Changes {
+    /// Alpha changes count as picture changes too (a transparent source).
+    alpha: bool,
     ring: Vec<Slot>,
     /// The most slots the ring may grow to (`RING_MAX`, fewer for a big
     /// picture, `RING_BYTES`, or once the graphics card had no room for
@@ -150,9 +152,15 @@ pub(crate) struct Changes {
 impl Changes {
     /// `look_every`: seconds between looks.
     pub(crate) fn new(gpu: &Gpu, width: u32, height: u32, look_every: f64) -> Result<Self> {
+        Self::with_alpha(gpu, width, height, look_every, false)
+    }
+
+    /// As [`Self::new`], with `alpha` saying whether alpha changes count.
+    pub(crate) fn with_alpha(gpu: &Gpu, width: u32, height: u32, look_every: f64, alpha: bool) -> Result<Self> {
         let ring = (0..RING).map(|_| Slot::new(gpu, width, height)).collect::<Result<Vec<_>>>()?;
         let blocks_texture = gpu.texture(BLOCKS.0, BLOCKS.1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 as u32, D3D11_USAGE_DEFAULT, 0)?;
         Ok(Self {
+            alpha,
             ring,
             max_slots: ((RING_BYTES / (width as u64 * height as u64 * 4).max(1)) as usize).clamp(RING, RING_MAX),
             next: 0,
@@ -227,7 +235,7 @@ impl Changes {
         let at = host_now();
         let (check, before) = match self.before {
             Some((b, before_size, before_at)) if before_size == size => {
-                quad.difference(gpu, &self.blocks, BLOCKS, &self.ring[i].view, &self.ring[b].view, size);
+                quad.difference(gpu, &self.blocks, BLOCKS, &self.ring[i].view, &self.ring[b].view, size, self.alpha);
                 unsafe { gpu.context.CopyResource(&self.ring[i].staging, &self.blocks_texture) };
                 (Check::Full, before_at)
             }
@@ -248,7 +256,7 @@ impl Changes {
         let _lock = gpu.exclusive();
         let at = host_now();
         let slot = &self.ring[i];
-        quad.signature(gpu, &slot.signature.0, BLOCKS, source, source_size, SIGNATURE_EVERY);
+        quad.signature(gpu, &slot.signature.0, BLOCKS, source, source_size, SIGNATURE_EVERY, self.alpha);
         let forced = at - self.last_new.max(self.last_forced) > FORCE_AFTER;
         let (check, before, size) = match self.before {
             // (Compared by signature, `before`'s size is the source's.)

@@ -1715,10 +1715,15 @@ fn desired_blend_size(p: &crate::ScreenPlacement, content_size: (u32, u32), src_
 
 struct FrameBlend {
     gpu: d3d::Gpu,
+    /// Whether pictures keep their alpha (a transparent source). Otherwise
+    /// every frame is opaque, as games' alpha bytes may hold anything.
+    alpha: bool,
+    /// The source's colours are premultiplied by its alpha already.
+    premultiplied: bool,
     /// Copies of the capture's newest picture, for one it puts up without
     /// queueing (a still): two, taken in turn, so a frame being made keeps
     /// the one its looks saw while the next comes up. Stored as typeless BGRA
-    /// with a hardware-sRGB view.
+    /// with a hardware-sRGB view (or a plain view when preserving alpha).
     own: [(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView); 2],
     next_own: usize,
     /// The picture that's up: a copy (`own`) or one the capture handed over
@@ -1745,8 +1750,8 @@ struct FrameBlend {
 }
 
 /// A picture a look can see: a number for each that's come up, its texture
-/// (kept from going away: a queued picture's), its hardware-sRGB view,
-/// and its valid size from the top left corner.
+/// (kept from going away: a queued picture's), its view (hardware-sRGB, or
+/// plain when preserving alpha), and its valid size from the top left corner.
 #[derive(Clone)]
 struct Seen {
     id: u64,
@@ -1793,8 +1798,17 @@ impl FrameBlend {
         Self::new_sized(gpu, latest, looks, (latest.width, latest.height))
     }
 
+    /// As [`Self::new`] with alpha kept (for a transparent game capture).
+    pub(crate) fn new_alpha(gpu: &d3d::Gpu, latest: &Arc<d3d::Latest>, looks: u32, alpha: bool, premultiplied: bool) -> Result<Self> {
+        Self::new_sized_alpha(gpu, latest, looks, (latest.width, latest.height), alpha, premultiplied)
+    }
+
     /// As [`Self::new`], capping the float light averages to `max_size`.
     fn new_sized(gpu: &d3d::Gpu, latest: &Arc<d3d::Latest>, looks: u32, max_size: (u32, u32)) -> Result<Self> {
+        Self::new_sized_alpha(gpu, latest, looks, max_size, false, false)
+    }
+
+    fn new_sized_alpha(gpu: &d3d::Gpu, latest: &Arc<d3d::Latest>, looks: u32, max_size: (u32, u32), alpha: bool, premultiplied: bool) -> Result<Self> {
         use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT};
         let src_size = (latest.width, latest.height);
         let blend_size = (src_size.0.min(max_size.0.max(2)), src_size.1.min(max_size.1.max(2)));
@@ -1802,12 +1816,14 @@ impl FrameBlend {
         let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
         let own = || -> Result<_> {
             let t = gpu.texture(src_size.0, src_size.1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_TYPELESS, bind, D3D11_USAGE_DEFAULT, 0)?;
-            let srgb_view = quad::shader_view_srgb(gpu, &t)?;
+            let srgb_view = if alpha { quad::shader_view(gpu, &t)? } else { quad::shader_view_srgb(gpu, &t)? };
             Ok((t, srgb_view))
         };
         let own = [own()?, own()?];
         Ok(Self {
             gpu: gpu.clone(),
+            alpha,
+            premultiplied,
             held: Seen { id: 0, texture: own[0].0.clone(), srgb_view: own[0].1.clone(), size: src_size },
             own,
             next_own: 0,
@@ -1879,7 +1895,8 @@ impl FrameBlend {
                             let rtv = quad::target_view(&self.gpu, &t)?;
                             let srv = quad::shader_view(&self.gpu, &t)?;
                             // Clear once so a first draw with weight 1 never multiplies uninitialised values by zero.
-                            unsafe { self.gpu.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]) };
+                            let clear = if self.alpha { [0.0, 0.0, 0.0, 0.0] } else { [0.0, 0.0, 0.0, 1.0] };
+                            unsafe { self.gpu.context.ClearRenderTargetView(&rtv, &clear) };
                             Ok((rtv, srv))
                         });
                     match made {
@@ -1915,7 +1932,8 @@ impl FrameBlend {
     /// The same, for a picture the capture handed over whole.
     fn hold_queued(&mut self, quad: &quad::Quad, q: d3d::Queued) {
         self.flush(quad);
-        self.held = Seen { id: self.held.id + 1, texture: q.texture, srgb_view: q.srgb_view, size: q.size };
+        let srgb_view = if self.alpha { q.plain_view } else { q.srgb_view };
+        self.held = Seen { id: self.held.id + 1, texture: q.texture, srgb_view, size: q.size };
     }
 
     /// Add a look at the picture that's up to frame `k`'s average, by `weight`.
@@ -1955,7 +1973,7 @@ impl FrameBlend {
     /// (another picture is coming up). When two blended frames are open at
     /// once (soft blending), both are updated in a single draw.
     fn flush(&mut self, quad: &quad::Quad) {
-        if self.blending {
+        if self.blending && !self.alpha {
             let mut ready = [usize::MAX; 2];
             let mut pending_total = 0usize;
             let mut with_light = 0usize;
@@ -2012,7 +2030,11 @@ impl FrameBlend {
         if let Some((target, _)) = &s.light {
             // Mixing in by its share of the total so far keeps it the average,
             // letting the graphics card turn sRGB into light on sampling.
-            quad.average_light_srgb(&self.gpu, target, blend_size, dst, &held.srgb_view, src_size, held.size, weight / s.weight);
+            if self.alpha {
+                quad.average_light_alpha(&self.gpu, target, blend_size, dst, &held.srgb_view, src_size, held.size, weight / s.weight, self.premultiplied);
+            } else {
+                quad.average_light_srgb(&self.gpu, target, blend_size, dst, &held.srgb_view, src_size, held.size, weight / s.weight);
+            }
         } else if !self.blending && s.first.as_ref().is_some_and(|f| f.id == held.id) {
             // One look a frame: the picture it saw, copied. The capture's
             // texture soon holds a later picture (its queue's are used in
@@ -2024,7 +2046,7 @@ impl FrameBlend {
                 match self
                     .gpu
                     .texture(src_size.0, src_size.1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_TYPELESS, bind, D3D11_USAGE_DEFAULT, 0)
-                    .and_then(|t| Ok((quad::shader_view_srgb(&self.gpu, &t)?, t)))
+                    .and_then(|t| Ok((if self.alpha { quad::shader_view(&self.gpu, &t)? } else { quad::shader_view_srgb(&self.gpu, &t)? }, t)))
                 {
                     Ok((srgb_view, texture)) => s.kept = Some((texture, srgb_view)),
                     Err(e) => eprintln_later!("frame timing: {e:#}"),
@@ -2056,10 +2078,12 @@ impl FrameBlend {
             Some(seen) => {
                 let dst = if self.blending { quad::fit_within(seen.size.0, seen.size.1, self.blend_size.0, self.blend_size.1) } else { seen.size };
                 if self.copied != Some(seen.id) {
-                    if dst == seen.size {
+                    if dst == seen.size && !(self.alpha && self.premultiplied) {
                         let (w, h) = seen.size;
                         let region = windows::Win32::Graphics::Direct3D11::D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
                         unsafe { self.gpu.context.CopySubresourceRegion(&self.average.texture, 0, 0, 0, 0, &seen.texture, 0, Some(&region)) };
+                    } else if self.alpha {
+                        quad.to_srgb_scaled_alpha(&self.gpu, &self.target, self.src_size, dst, &seen.srgb_view, self.src_size, seen.size, self.premultiplied);
                     } else {
                         quad.to_srgb_scaled(&self.gpu, &self.target, self.src_size, dst, &seen.srgb_view, self.src_size, seen.size);
                     }
@@ -2071,7 +2095,11 @@ impl FrameBlend {
                 self.flush_slot(quad, i);
                 let s = &self.slots[i];
                 if let Some((_, view)) = &s.light {
-                    quad.to_srgb_into(&self.gpu, &self.target, self.src_size, view, self.blend_size, s.area);
+                    if self.alpha {
+                        quad.to_srgb_alpha_into(&self.gpu, &self.target, self.src_size, view, self.blend_size, s.area);
+                    } else {
+                        quad.to_srgb_into(&self.gpu, &self.target, self.src_size, view, self.blend_size, s.area);
+                    }
                 }
                 self.copied = None;
                 s.size
@@ -3280,6 +3308,66 @@ mod tests {
         assert!(mixed.abs_diff(205) <= 1, "{mixed}");
     }
 
+    /// The first pixel's B, G, R, A bytes.
+    fn read_pixel(gpu: &d3d::Gpu, latest: &d3d::Latest) -> [u8; 4] {
+        let staging = gpu.texture(latest.width, latest.height, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32).unwrap();
+        unsafe {
+            gpu.context.CopyResource(&staging, &latest.texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            let p = *(mapped.pData as *const [u8; 4]);
+            gpu.context.Unmap(&staging, 0);
+            p
+        }
+    }
+
+    /// A transparent picture blended with an empty one keeps its bright
+    /// straight colour and half its coverage (not half-visible black), both
+    /// straight and premultiplied sources.
+    #[test]
+    fn alpha_blends_as_premultiplied_light() {
+        let Ok(gpu) = d3d::Gpu::new() else {
+            eprintln!("no graphics card: skipped");
+            return;
+        };
+        let latest = d3d::Latest::new(&gpu, 8, 8).unwrap();
+        let quad = quad::Quad::new(&gpu).unwrap();
+        // A source picture with its first pixel `rgba` and the rest transparent.
+        let fill = |gpu: &d3d::Gpu, latest: &d3d::Latest, rgba: [f32; 4]| {
+            let target = quad::target_view(gpu, &latest.texture).unwrap();
+            unsafe {
+                gpu.context.ClearRenderTargetView(&target, &[0.0, 0.0, 0.0, 0.0]);
+                let region = D3D11_BOX { left: 0, top: 0, front: 0, right: 1, bottom: 1, back: 1 };
+                let px = [(rgba[2] * 255.0) as u8, (rgba[1] * 255.0) as u8, (rgba[0] * 255.0) as u8, (rgba[3] * 255.0) as u8];
+                gpu.context.UpdateSubresource(&latest.texture, 0, Some(&region), px.as_ptr().cast(), 4, 0);
+            }
+        };
+        for premultiplied in [false, true] {
+            let mut blend = FrameBlend::new_alpha(&gpu, &latest, 2, true, premultiplied).unwrap();
+            fill(&gpu, &latest, [1.0, 1.0, 1.0, 1.0]);
+            blend.hold(&quad, &latest);
+            blend.add(0, 1.0);
+            fill(&gpu, &latest, [0.0, 0.0, 0.0, 0.0]);
+            blend.hold(&quad, &latest);
+            blend.add(0, 1.0);
+            blend.finish(&quad, 0);
+            let p = read_pixel(&gpu, &blend.average);
+            assert!(p[..3].iter().all(|&c| c >= 250), "premultiplied={premultiplied}: colour {p:?}");
+            assert!(p[3].abs_diff(128) <= 2, "premultiplied={premultiplied}: alpha {p:?}");
+        }
+        // A premultiplied half-transparent white picture comes out straight:
+        // white at half alpha (its colours aren't multiplied by alpha twice).
+        let mut blend = FrameBlend::new_alpha(&gpu, &latest, 2, true, true).unwrap();
+        fill(&gpu, &latest, [0.5, 0.5, 0.5, 0.5]);
+        blend.hold(&quad, &latest);
+        blend.add(0, 1.0);
+        blend.add(0, 1.0);
+        blend.finish(&quad, 0);
+        let p = read_pixel(&gpu, &blend.average);
+        assert!(p[..3].iter().all(|&c| c >= 250), "premultiplied straight colour {p:?}");
+        assert!(p[3].abs_diff(128) <= 2, "premultiplied straight alpha {p:?}");
+    }
+
     /// A fullscreen game that's seen is looked at again 5 s on, then twice as
     /// long each time, up to a minute.
     #[test]
@@ -4149,8 +4237,8 @@ mod tests {
         let mut blend = FrameBlend::new_sized(&gpu, &latest, 8, (out_w, out_h)).unwrap();
         for k in -2..=0i64 {
             for j in 0..8usize {
-                let (ref t, _, ref srgb) = srcs[(j) % srcs.len()];
-                blend.hold_queued(&quad, d3d::Queued { texture: t.clone(), srgb_view: srgb.clone(), size: (cap_w, cap_h), at: 0.0 });
+                let (ref t, ref srv, ref srgb) = srcs[(j) % srcs.len()];
+                blend.hold_queued(&quad, d3d::Queued { texture: t.clone(), srgb_view: srgb.clone(), plain_view: srv.clone(), size: (cap_w, cap_h), at: 0.0 });
                 blend.add(k, 1.0);
             }
             blend.finish(&quad, k);
@@ -4160,8 +4248,8 @@ mod tests {
         let t_even = Instant::now();
         for k in 1..=60i64 {
             for j in 0..8usize {
-                let (ref t, _, ref srgb) = srcs[(k as usize + j) % srcs.len()];
-                blend.hold_queued(&quad, d3d::Queued { texture: t.clone(), srgb_view: srgb.clone(), size: (cap_w, cap_h), at: 0.0 });
+                let (ref t, ref srv, ref srgb) = srcs[(k as usize + j) % srcs.len()];
+                blend.hold_queued(&quad, d3d::Queued { texture: t.clone(), srgb_view: srgb.clone(), plain_view: srv.clone(), size: (cap_w, cap_h), at: 0.0 });
                 blend.add(k, 1.0);
             }
             blend.finish(&quad, k);
@@ -4184,8 +4272,8 @@ mod tests {
         for k in 0..60i64 {
             let last = shutter.last_look(k);
             while m <= last {
-                let (ref t, _, ref srgb) = srcs[(m as usize) % srcs.len()];
-                blend_soft.hold_queued(&quad, d3d::Queued { texture: t.clone(), srgb_view: srgb.clone(), size: (cap_w, cap_h), at: 0.0 });
+                let (ref t, ref srv, ref srgb) = srcs[(m as usize) % srcs.len()];
+                blend_soft.hold_queued(&quad, d3d::Queued { texture: t.clone(), srgb_view: srgb.clone(), plain_view: srv.clone(), size: (cap_w, cap_h), at: 0.0 });
                 let (first, w) = shutter.split(m);
                 if first >= 0 && w[0] > 0.0 {
                     blend_soft.add(first, w[0]);
