@@ -569,7 +569,8 @@ impl App {
             // Done on its connection.
             Request::Mark => reply.ok(),
             Request::Clipping { on } => {
-                if on.unwrap_or(!self.rec_state.clipping) != self.rec_state.clipping {
+                let armed = self.rec_state.clipping || self.idle_replay.waiting;
+                if on.unwrap_or(!armed) != armed {
                     self.toggle_buffer();
                 }
                 reply.ok();

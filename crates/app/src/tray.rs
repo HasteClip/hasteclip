@@ -52,7 +52,7 @@ struct Inner {
     save: tray_icon::menu::MenuItem,
     buffer: tray_icon::menu::MenuItem,
     /// What the buffer item says now, so it's only changed when it changes.
-    buffering: std::cell::Cell<Option<bool>>,
+    buffering: std::cell::Cell<Option<(bool, bool)>>,
     /// What the icon shows now.
     status: std::cell::Cell<Status>,
     /// macOS: opens the window when the app's opened again while it's
@@ -176,14 +176,15 @@ impl Tray {
     }
 
     /// Keep the menu and the icon (and its tooltip) in step with capture.
-    pub fn update(&self, buffering: bool, status: Status) {
+    pub fn update(&self, buffering: bool, waiting: bool, status: Status) {
+        let _ = waiting;
         #[cfg(any(windows, target_os = "macos"))]
         {
             let i = &self.inner;
-            if i.buffering.get() != Some(buffering) {
-                i.buffering.set(Some(buffering));
+            if i.buffering.get() != Some((buffering, waiting)) {
+                i.buffering.set(Some((buffering, waiting)));
                 i.save.set_enabled(buffering);
-                i.buffer.set_text(if buffering { "Stop clipping" } else { "Start clipping" });
+                i.buffer.set_text(if waiting { "Stop waiting for game" } else if buffering { "Stop clipping" } else { "Start clipping" });
             }
             if i.status.replace(status) != status {
                 #[cfg(windows)]

@@ -54,6 +54,8 @@ struct State {
     watching: bool,
     /// A game on the list was open at the last look.
     listed_open: bool,
+    replay_apps: Vec<String>,
+    replay_open: Option<bool>,
 }
 
 /// What happened in the game in a clip, as it's saved.
@@ -171,6 +173,17 @@ impl Tracker {
         }
     }
 
+    /// Share the session watcher's two-second window scan, without adding
+    /// overlay windows to the list that triggers full-session recordings.
+    pub fn replay_windows(&self, apps: Vec<String>) -> Option<bool> {
+        let mut s = self.state.lock().unwrap();
+        if s.replay_apps != apps {
+            s.replay_apps = apps;
+            s.replay_open = None;
+        }
+        s.replay_open
+    }
+
     /// A game on the list was open at the last look (while watching).
     pub fn listed_open(&self) -> bool {
         self.state.lock().unwrap().listed_open
@@ -232,22 +245,25 @@ fn sample(tracker: &Tracker) {
     }
 }
 
+fn replay_present(ids: &[String], windows: &[capture::Device]) -> bool {
+    ids.iter().any(|id| windows.iter().any(|w| w.id.eq_ignore_ascii_case(id)))
+}
+
 /// Look whether a game on the list is open (has a window), while watching.
 fn look(tracker: &Tracker) {
-    let apps = {
+    let (apps, replay) = {
         let s = tracker.state.lock().unwrap();
-        if !s.watching {
+        if !s.watching && s.replay_apps.is_empty() {
             return;
         }
-        s.apps.clone()
+        (s.apps.clone(), s.replay_apps.clone())
     };
-    let open = !apps.is_empty() && {
-        let windowed = capture::list_windowed_apps();
-        apps.iter().any(|(id, _)| windowed.iter().any(|w| w.id.eq_ignore_ascii_case(id)))
-    };
+    let windowed = capture::list_windowed_apps();
     let mut s = tracker.state.lock().unwrap();
-    // Turned off while looking: stays off.
-    s.listed_open = open && s.watching;
+    s.listed_open = s.watching && apps == s.apps && apps.iter().any(|(id, _)| windowed.iter().any(|w| w.id.eq_ignore_ascii_case(id)));
+    if !replay.is_empty() && s.replay_apps == replay {
+        s.replay_open = Some(replay_present(&replay, &windowed));
+    }
 }
 
 /// The game an app is, if it's one: Discord's name for it, else its store
@@ -298,6 +314,16 @@ pub fn installed_game(exe: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_matches_any_selected_window_regardless_of_focus() {
+        let ids = vec!["first.exe".to_owned(), "second.exe".to_owned()];
+        let window = |id: &str| capture::Device { id: id.to_owned(), name: String::new() };
+        assert!(!replay_present(&ids, &[]));
+        assert!(!replay_present(&ids, &[window("unlisted.exe")]));
+        assert!(replay_present(&ids, &[window("unlisted.exe"), window("SECOND.EXE")]));
+        assert!(replay_present(&ids, &[window("first.exe")]));
+    }
 
     #[test]
     fn games_by_folder() {

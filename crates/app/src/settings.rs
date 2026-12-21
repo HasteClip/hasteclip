@@ -1651,6 +1651,8 @@ pub struct RecordSettings {
     /// Stop clipping while Steam's own Game Recording records a game, and
     /// start it again after (see `steam_recording.rs`).
     pub pause_for_steam: bool,
+    /// Release the replay encoder after the last selected app closes.
+    pub pause_without_game: bool,
     /// Download new versions in the background and install them on quit.
     pub auto_update: bool,
     /// Show what you're clipping on your Discord profile (Rich Presence).
@@ -1790,6 +1792,7 @@ impl Default for RecordSettings {
             autostart_pending: false,
             record_sessions: false,
             pause_for_steam: false,
+            pause_without_game: cfg!(windows),
             auto_update: true,
             // On to begin with: friends see what you clip, and where to get
             // HasteClip. Settings saved before keep theirs (off).

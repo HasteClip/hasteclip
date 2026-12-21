@@ -76,6 +76,7 @@ mod proxy;
 mod screenshot;
 mod service;
 mod sessions;
+mod idle_replay;
 mod steam_recording;
 mod settings;
 mod settings_ui;
@@ -836,6 +837,7 @@ struct App {
     /// Pause while Steam records: whether Steam is recording a game, and
     /// clipping stopped for it.
     steam: steam_recording::Watcher,
+    idle_replay: idle_replay::Idle,
     steam_pause: steam_recording::Pause,
     /// The game Discord shows, and since when, as its "elapsed" timer counts.
     presence_since: Option<(String, SystemTime)>,
@@ -1060,6 +1062,7 @@ impl App {
             games,
             sessions: Default::default(),
             steam: steam_recording::Watcher::new(),
+            idle_replay: Default::default(),
             steam_pause: Default::default(),
             presence_since: None,
         };
@@ -2097,6 +2100,7 @@ impl App {
         self.pump_capture_events();
         self.follow_sessions();
         self.follow_steam();
+        self.follow_idle_replay();
         let capturing = games::Capturing { buffer: self.rec_state.clipping.then_some(self.settings.replay_seconds), record: self.rec_state.recording };
         self.games.set(capturing, &self.listed_apps());
         self.games.events.set_options(self.settings.game_details.then(|| self.settings.game_titles.clone()));
@@ -2187,7 +2191,7 @@ impl App {
     fn pump_tray(&mut self, ctx: &egui::Context) {
         let Some(tray) = &self.tray else { return };
         let status = tray::Status::of(self.rec_state.clipping, self.rec_state.recording, self.rec_state.streaming);
-        tray.update(self.rec_state.clipping, status);
+        tray.update(self.rec_state.clipping, self.idle_replay.waiting, status);
         for cmd in tray.take() {
             match cmd {
                 tray::Cmd::Open => self.show_window(ctx),
@@ -3114,7 +3118,7 @@ fn file_stem(path: &std::path::Path) -> String {
 impl App {
     /// Clipping on or off; whatever else runs goes on.
     fn toggle_buffer(&mut self) {
-        if self.rec_state.clipping {
+        if self.rec_state.clipping || self.idle_replay.waiting {
             self.stop_clipping();
         } else {
             self.start_replay_buffer();
@@ -3197,6 +3201,7 @@ impl App {
             self.frame_size = None;
         }
         if mode == capture::Mode::ReplayBuffer {
+            self.idle_replay = Default::default();
             self.capturing_replay = Some(self.settings.replay_seconds);
         }
         self.service.start(mode, self.encode_settings());
@@ -3262,6 +3267,7 @@ impl App {
     }
 
     pub(crate) fn stop_clipping(&mut self) {
+        self.idle_replay = Default::default();
         self.stop_mode(capture::Mode::ReplayBuffer);
     }
 
@@ -3314,8 +3320,44 @@ impl App {
         }
     }
 
-    /// Pause while Steam records is on, and can work: never in a test
-    /// instance or a demo.
+    /// Watch only app-based scenes. Never pause a desktop or webcam scene.
+    fn replay_windows(&self) -> Vec<String> {
+        if !cfg!(windows) || self.demo.is_some() || !self.settings.pause_without_game
+            || !self.settings.screen.enabled || self.settings.webcams.iter().any(|w| w.enabled)
+            || !(self.rec_state.clipping || self.idle_replay.waiting)
+        {
+            return Vec::new();
+        }
+        let capture::VideoSource::Apps { mut ids, .. } = self.video_source() else { return Vec::new() };
+        for v in self.settings.visuals.iter().filter(|v| v.enabled) {
+            match &v.visual {
+                settings::Visual::Window { app, .. } => ids.push(app.clone()),
+                // An independent display or other live source may still have content.
+                _ => return Vec::new(),
+            }
+        }
+        ids
+    }
+
+    fn follow_idle_replay(&mut self) {
+        let ids = self.replay_windows();
+        let disabled = ids.is_empty();
+        let seen = self.games.replay_windows(ids);
+        let open = if disabled { Some(true) } else { seen };
+        match self.idle_replay.step(Instant::now(), open, self.rec_state.clipping, self.saving != 0) {
+            idle_replay::Action::Pause => self.stop_mode(capture::Mode::ReplayBuffer),
+            idle_replay::Action::Resume => {
+                if self.steam_pause_on() && self.steam.recording().is_some() {
+                    self.steam_pause.wait();
+                } else {
+                    self.start_replay_buffer();
+                }
+            }
+            idle_replay::Action::None => {}
+        }
+    }
+
+    /// Pause while Steam records is on, and can work.
     fn steam_pause_on(&self) -> bool {
         self.settings.pause_for_steam && self.persist_settings && self.demo.is_none()
     }
