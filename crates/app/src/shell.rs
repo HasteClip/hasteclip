@@ -444,9 +444,10 @@ impl App {
         let title_font = theme::font(13.0, W::Semibold);
         let sub_font = theme::font(13.0, W::Medium);
         // Clipping stopped while Steam records (Pause while Steam records).
+        let waiting = parts.is_empty() && self.idle_replay.waiting;
         let paused = parts.is_empty() && self.steam_pause.paused();
         let words: Vec<(Color32, std::sync::Arc<egui::Galley>, Option<std::sync::Arc<egui::Galley>>)> = if parts.is_empty() {
-            let (title, sub) = if paused { ("Paused", Some("Steam is recording")) } else { ("Not clipping", None) };
+            let (title, sub) = if waiting { ("Waiting", Some("No game open")) } else if paused { ("Paused", Some("Steam is recording")) } else { ("Not clipping", None) };
             let sub = sub.map(|s| ui.painter().layout_no_wrap(s.into(), sub_font.clone(), p.text3));
             vec![(Color32::TRANSPARENT, ui.painter().layout_no_wrap(title.into(), title_font.clone(), p.text), sub)]
         } else {
@@ -489,6 +490,8 @@ impl App {
             Btn::new(Kind::Stop, "Stop recording").with_icon(egui_phosphor::fill::STOP).filled().keys(self.shortcut_keys(A::ToggleRecord)).tip("Stop and save the recording")
         } else if state.streaming {
             Btn::new(Kind::Live, "End stream").with_icon(egui_phosphor::fill::STOP).filled().tip("Stop streaming, everywhere it's going")
+        } else if waiting {
+            Btn::new(Kind::Primary, "Stop waiting").keys(self.shortcut_keys(A::ToggleBuffer))
         } else {
             Btn::new(Kind::Primary, "Start clipping").keys(self.shortcut_keys(A::ToggleBuffer)).tip(if paused {
                 "Steam is recording. Clip anyway: it stays on until Steam's next recording".to_owned()
@@ -554,6 +557,8 @@ impl App {
                 let all: Vec<String> = parts.iter().map(|(_, _, t, s)| s.as_ref().map_or_else(|| (*t).to_owned(), |s| format!("{t}  {s}"))).collect();
                 if !all.is_empty() {
                     all.join(" · ")
+                } else if waiting {
+                    "Waiting for a game".to_owned()
                 } else if paused {
                     "Paused: Steam is recording".to_owned()
                 } else {
@@ -593,6 +598,8 @@ impl App {
                     self.stop_recording();
                 } else if state.streaming {
                     self.end_stream();
+                } else if waiting {
+                    self.stop_clipping();
                 } else {
                     self.start_replay_buffer();
                 }

@@ -125,7 +125,7 @@ impl Filter {
 /// it's on this system at all).
 fn group_matches(name: &str, f: &Filter) -> bool {
     match name {
-        "Clipping" => f.shows(&["clip length", "replay buffer duration", "start clipping when hasteclip opens", "auto start", "memory"]) || f.shows(STEAM_WORDS),
+        "Clipping" => f.shows(&["clip length", "replay buffer duration", "start clipping when hasteclip opens", "auto start", "memory"]) || f.shows(STEAM_WORDS) || (cfg!(windows) && f.shows(IDLE_WORDS)),
         "Video" => f.shows(RESOLUTION_WORDS) || f.shows(SHAPE_WORDS),
         "Motion" => f.shows(FPS_WORDS) || capture::frame_blending() && f.shows(BLEND_WORDS),
         "File" => f.shows(CODEC_WORDS) || f.shows(QUALITY_WORDS) || f.shows(ENCODER_WORDS) || f.shows(FORMAT_WORDS),
@@ -385,6 +385,9 @@ impl App {
             }
             if f.shows(&["start clipping when hasteclip opens", "auto start"]) {
                 l.row(Row::new("Start clipping when HasteClip opens"), |ui| ui_kit::switch(ui, &mut self.settings.auto_start_buffer));
+            }
+            if cfg!(windows) && f.shows(IDLE_WORDS) {
+                l.row(Row::new("Pause when games close").tip("Pause when games close", "Games and apps only. After 15 seconds without a selected window, discard unsaved replay and wait for one to open. Saved clips stay in your library."), |ui| ui_kit::switch(ui, &mut self.settings.pause_without_game));
             }
             if f.shows(STEAM_WORDS) {
                 l.row(Row::new("Pause while Steam records").tip("Pause while Steam records", STEAM_TIP).note(self.steam_note()), |ui| ui_kit::switch(ui, &mut self.settings.pause_for_steam));
@@ -1836,6 +1839,7 @@ const ENCODER_WORDS: &[&str] = &["encoder", "hardware", "software", "gpu"];
 /// What finds File format in the search.
 const FORMAT_WORDS: &[&str] = &["file format", "mp4", "mov", "container"];
 /// What finds Pause while Steam records in the search.
+const IDLE_WORDS: &[&str] = &["pause when games close", "idle", "games and apps"];
 const STEAM_WORDS: &[&str] = &["pause while steam records", "steam", "game recording", "background recording"];
 const STEAM_TIP: &str = "While Steam's own Game Recording is recording a game, HasteClip stops clipping, so the game isn't recorded twice. When Steam stops, clipping starts again, if it was on. Start clipping yourself to clip anyway: it stays on until Steam's next recording. Recording and going live aren't paused.";
 
