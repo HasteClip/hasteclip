@@ -150,6 +150,8 @@ struct Ready {
     resume: bool,
     /// While the selection is dragged: how far into it it was grabbed.
     grab_offset: f64,
+    /// The playhead before pressing a trim handle moved it to that edge.
+    trim_anchor: Option<f64>,
     /// The timeline's pixels per second, as last drawn.
     px_per_s: f64,
     /// Where the timeline was laid out last frame: what the pointer does on
@@ -602,6 +604,7 @@ impl Ready {
             dragging: None,
             resume: false,
             grab_offset: 0.0,
+            trim_anchor: None,
             px_per_s: 0.0,
             timeline_at: None,
             playhead_snapped: false,
@@ -1386,14 +1389,10 @@ impl Ready {
         if !self.snap {
             return None;
         }
-        let reach = 8.0 / px_per_s.max(1e-6);
         let mut targets = vec![0.0, self.info.duration];
         targets.extend(self.moments.iter().map(|m| m.t));
-        // Not while a trim edge moves: the playhead follows the edge, and
-        // snapping to it made the edge chase its own shadow (back and forth
-        // while held still).
-        if !matches!(except, Some(Drag::Playhead | Drag::Start(_) | Drag::End(_))) {
-            targets.push(self.info.snap(self.player.time()));
+        if let Some(anchor) = playhead_target(except, self.trim_anchor, || self.info.snap(self.player.time())) {
+            targets.push(anchor);
         }
         for (k, (a, b)) in self.edit.parts().into_iter().enumerate() {
             if except != Some(Drag::Start(k)) {
@@ -1403,7 +1402,7 @@ impl Ready {
                 targets.push(b);
             }
         }
-        targets.into_iter().filter(|x| (x - t).abs() < reach).min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
+        nearest_target(t, px_per_s, targets)
     }
 
     /// The edit isn't this clip's.
@@ -1789,6 +1788,11 @@ impl Ready {
             && let Some(pos) = ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.press_origin()).flatten())
             && !matches!(hit(pos, self), Some(Drag::Line(_) | Drag::Point(..)))
         {
+            // The press seeks immediately, before egui reports drag_started.
+            self.trim_anchor = match hit(pos, self) {
+                Some(Drag::Start(_) | Drag::End(_) | Drag::Split(_)) => Some(self.info.snap(self.player.time())),
+                _ => None,
+            };
             self.resume = self.player.is_playing();
             self.player.pause();
             let t = self.snapped(t_of(pos.x), px_per_s, Some(Drag::Playhead));
@@ -1968,6 +1972,7 @@ impl Ready {
                 self.push_undo(was);
             }
             self.dragging = None;
+            self.trim_anchor = None;
             self.playhead_snapped = false;
             if std::mem::take(&mut self.resume) && self.player.time() < self.edit.end - fd {
                 self.player.play(self.edit.end);
@@ -2869,6 +2874,45 @@ enum Drag {
     Line(usize),
     /// Keyframe k of track i.
     Point(usize, usize),
+}
+
+/// The preview follows a moving trim edge. Snapping to that live position
+/// would feed the last seek back into the next pointer movement.
+fn playhead_target(drag: Option<Drag>, anchor: Option<f64>, live: impl FnOnce() -> f64) -> Option<f64> {
+    match drag {
+        Some(Drag::Playhead) => None,
+        Some(Drag::Start(_) | Drag::End(_)) => anchor,
+        _ => Some(live()),
+    }
+}
+
+fn nearest_target(t: f64, px_per_s: f64, targets: Vec<f64>) -> Option<f64> {
+    let reach = 8.0 / px_per_s.max(1e-6);
+    targets.into_iter().filter(|x| (x - t).abs() < reach).min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
+}
+
+#[cfg(test)]
+mod trim_anchor_tests {
+    use super::*;
+
+    #[test]
+    fn both_edges_use_the_frame_before_the_press() {
+        for edge in [Drag::Start(0), Drag::End(1)] {
+            for preview in [3.0, 12.49, 15.0] {
+                let anchor = playhead_target(Some(edge), Some(12.5), || preview).unwrap();
+                assert_eq!(nearest_target(12.55, 100.0, vec![anchor]), Some(12.5));
+                assert_eq!(nearest_target(12.59, 100.0, vec![anchor]), None);
+            }
+        }
+    }
+
+    #[test]
+    fn other_targets_are_still_available() {
+        assert_eq!(nearest_target(12.56, 100.0, vec![12.5, 12.57]), Some(12.57));
+        assert_eq!(playhead_target(Some(Drag::Playhead), Some(4.0), || 5.0), None);
+        assert_eq!(playhead_target(Some(Drag::Start(0)), None, || 5.0), None);
+        assert_eq!(playhead_target(None, Some(4.0), || 5.0), Some(5.0));
+    }
 }
 
 /// The handles at the parts' ends: this wide, outside them.
