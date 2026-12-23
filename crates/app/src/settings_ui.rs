@@ -17,8 +17,8 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, vec2};
 
 use crate::settings::{self, Container, Encoder, OutputResolution, ShortcutAction, StreamDestination, StreamService};
 use crate::theme::{self, W, icon};
-use crate::ui_kit::{self, Btn, Choice, ChoiceField, Chosen, Item, Kind, Preset, Row, Seg, ValueField};
-use crate::{App, Page, reveal_label, shortcuts};
+use crate::ui_kit::{self, Btn, Choice, ChoiceField, Chosen, FIELD_W, Item, Kind, Preset, Row, Seg, ValueField};
+use crate::{App, Page, export_ui, reveal_label, shortcuts, video_form};
 
 /// Replay lengths offered as one-click choices (seconds).
 pub(crate) const REPLAY_CHOICES: [u32; 8] = [15, 30, 60, 120, 300, 600, 1200, 1800];
@@ -131,14 +131,14 @@ fn group_matches(name: &str, f: &Filter) -> bool {
         "File" => f.shows(CODEC_WORDS) || f.shows(QUALITY_WORDS) || f.shows(ENCODER_WORDS) || f.shows(FORMAT_WORDS),
         "Capture" => SCREEN_CAPTURE && f.shows(SCREEN_CAPTURE_WORDS),
         "Streaming" => capture::STREAMING && f.shows(STREAM_WORDS),
-        "Clips" => f.shows(&["clips folder", "location", "directory", "folder per game", "name clips after what happened", "game events", "osu", "names", "delete", "trash", "permanently", "output", "titles", "recycle"]),
+        "Clips" => f.shows(&["clips folder", "location", "directory", "folder per game", "name clips after what happened", "game events", "osu", "names", "delete", "trash", "permanently", "output", "titles", "recycle", "keep the library under", "size", "limit", "space", "auto delete", "oldest", "storage", "full"]),
         "Screenshots" => capture::SCREENSHOTS && f.shows(&["screenshots", "take a screenshot", "shortcut", "hotkey", "format", "png", "jpg", "jpeg", "copy", "clipboard", "paste", "keyboard"]),
         "Saved sound" => f.shows(&["play a sound when a clip is saved", "sound", "volume", "record the sound", "in clip", "add your own"]),
         "Shortcuts" => f.shows(&["shortcuts", "hotkey", "keyboard", "save clip", "take a screenshot", "start or stop clipping", "start or stop recording", "fullscreen games", "input monitoring", "permission", "system settings"]),
         #[cfg(target_os = "macos")]
         "Permissions" => crate::setup::Need::ALL.iter().any(|n| f.shows(n.words()) || f.shows(&[n.label()])) || f.shows(&["permissions", "privacy", "allow"]),
-        "Voice" => f.shows(&["save by voice", "hasteclip that", "speech", "command", "voice samples", "review", "keep", "improve"]),
-        "App" => f.shows(&["appearance", "theme", "dark", "light", "system", "open at login", "autostart", "startup", "start with", "start in the tray", "start in the menu bar", "start minimized", "start minimised", "closing the window", "tray", "menu bar", "quit", "discord", "activity", "rich presence"]),
+        "Voice" => f.shows(&["save by voice", "hasteclip that", "speech", "command", "voice samples", "review", "keep", "improve", "listen to", "microphone"]),
+        "App" => (crate::elevate::OFFERED && f.shows(&["run as administrator", "administrator", "admin", "elevated", "shortcuts in games"])) || f.shows(&["appearance", "theme", "dark", "light", "system", "clock", "time", "12-hour", "24-hour", "am", "pm", "open at login", "autostart", "startup", "start with", "start in the tray", "start in the menu bar", "start minimized", "start minimised", "closing the window", "tray", "menu bar", "quit", "discord", "activity", "rich presence"]),
         "About" => f.shows(&["update", "version", "what's new", "license", "licence", "about", "source code", "copyright", "open source", "reset", "defaults"]),
         "Account" => f.shows(crate::account_ui::ACCOUNT_WORDS),
         "Cloud storage" => f.shows(crate::cloud_ui::CLOUD_WORDS),
@@ -457,21 +457,18 @@ impl App {
         self.say_locked(locked_click, lock);
     }
 
-    /// The video's size and frame rate, as this page's Video pane has them:
-    /// the Sources page's video dialog shows them (the size over its
-    /// preview opens it).
-    /// Frame blending stays here.
-    pub(crate) fn video_size_rows(&mut self, ui: &mut egui::Ui) {
+    /// How the video looks, as this page's Video pane has it: its size,
+    /// motion and quality. The Sources page's video dialog shows them (the
+    /// size over its preview opens it).
+    pub(crate) fn video_look_rows(&mut self, ui: &mut egui::Ui) {
         let all = Filter { q: String::new() };
         self.video_group(ui, &all);
         ui_kit::gap(ui, 8.0);
+        self.motion_group(ui, &all);
+        ui_kit::gap(ui, 8.0);
         let lock = self.lock();
-        let mut locked_click = false;
-        ui_kit::list(ui, "scene_fps", |l| {
-            let (_, c) = l.row(Row::new("Frame rate").locked(lock.clone()), |ui| self.fps_field(ui));
-            locked_click |= c;
-        });
-        self.say_locked(locked_click, lock);
+        let clicked = ui_kit::list(ui, "video_quality", |l| self.quality_row(l, &lock));
+        self.say_locked(clicked, lock);
     }
 
     /// Video's motion: the frame rate, and frame blending's motion blur
@@ -482,12 +479,12 @@ impl App {
         let max_blend = capture::max_blend_rate(&self.video_source());
         let blends = settings::blend_choices(self.settings.fps, max_blend);
         let samples = self.settings.blend_samples();
-        let blend_note = if samples > 1 && !self.rec_state.idle() && capture::BLEND_WHILE_CAPTURING {
+        let blend_note = if blends.is_empty() {
+            max_blend.map_or(String::new(), |hz| format!("Your display shows {hz} pictures a second: blending needs {} fps or less", hz / 2))
+        } else if samples > 1 && !self.rec_state.idle() && capture::BLEND_WHILE_CAPTURING {
             format!("Captured at {} fps, blended down to {}. Changes take effect at once", self.settings.fps * samples, self.settings.fps)
         } else if samples > 1 {
             format!("Captured at {} fps, blended down to {}", self.settings.fps * samples, self.settings.fps)
-        } else if blends.is_empty() {
-            max_blend.map_or(String::new(), |hz| format!("Your display shows {hz} pictures a second: blending needs {} fps or less", hz / 2))
         } else {
             String::new()
         };
@@ -499,38 +496,47 @@ impl App {
                 locked_click |= c;
             }
             if capture::frame_blending() && f.shows(BLEND_WORDS) {
-                let (_, c) = l.row(Row::new("Frame blending").tip("Frame blending", "Captures faster than the frame rate and averages the pictures into each frame, for smooth motion like motion blur. It goes into clips, recordings and the stream alike. On macOS and Linux, up to your display's refresh rate.").note(blend_note.clone()).locked(blend_lock.clone()), |ui| self.blend_field(ui, &blends));
+                let (_, c) = l.row(Row::new("Frame blending").tip("Frame blending", "Captures faster than the frame rate and averages the pictures into each frame, for smooth motion like motion blur. It goes into clips, recordings and the stream alike. On macOS and Linux, up to your display's refresh rate.").note(blend_note.clone()).locked(blend_lock.clone()), |ui| self.blend_field(ui, &blends, blend_note));
                 locked_click |= c;
-                let on = samples > 1;
-                l.well("blend_well", on, |l| {
-                    let (_, c) = l.row(Row::new("Blend").tip("Blend", BLEND_TIP).kid().locked(blend_lock.clone()), |ui| {
-                        if let Some(s) = blend_shape_field(ui, self.settings.blend_shape) {
-                            self.settings.blend_shape = s;
-                        }
-                    });
-                    locked_click |= c;
-                });
             }
         });
         self.say_locked(locked_click, lock);
     }
 
-    /// Video's file: codec, how much detail it keeps (and so how big it is), what
-    /// encodes it, and its format.
+    /// Quality's row: a level for the picture and frame rate recorded, or a
+    /// bitrate of your own, and what that comes to. Whether it was clicked
+    /// while it's locked.
+    fn quality_row(&mut self, l: &mut ui_kit::List, lock: &Option<String>) -> bool {
+        const ABOUT: &str = "How much detail each second gets. Fast motion needs more, and files grow with it. Balanced looks good in fast motion at this size and frame rate.";
+        let note = format!("About {} per minute", human_bytes(self.estimated_bytes(60.0)));
+        let levels = self.recommended_mbps().map(presets_for);
+        let (_, clicked) = l.row(Row::new("Quality").tip("Quality", ABOUT).note(note).locked(lock.clone()), |ui| {
+            if let Some(mbps) = video_form::recording_quality(self.settings.video_bitrate_mbps, levels).show(ui, "video_quality") {
+                self.settings.video_bitrate_mbps = mbps;
+            }
+        });
+        clicked
+    }
+
+    /// Video's file: how much detail it keeps (and so how big it is), its
+    /// codec, what encodes it, and its format.
     fn file_group(&mut self, ui: &mut egui::Ui, f: &Filter) {
         let lock = self.lock();
         // Found out at start, off this thread: until then, the choice as it is.
         let av1 = capture::av1_support_now();
         let mut locked_click = false;
         ui_kit::list(ui, "video_file", |l| {
+            if f.shows(QUALITY_WORDS) {
+                locked_click |= self.quality_row(l, &lock);
+            }
             // Not on macOS: no Mac encodes AV1 (VideoToolbox has none), so
             // recordings there are H.264 and there's nothing to pick. AV1
             // clips from other computers still play and export.
             if capture::AV1_RECORDING && f.shows(CODEC_WORDS) {
                 let (note, warn) = codec_note(self.settings.codec, self.settings.encoder, av1);
-                let row = Row::new("Video codec")
+                let row = Row::new("Codec")
                     .tip(
-                        "Video codec",
+                        "Codec",
                         "H.264 plays in every app and browser. AV1 keeps the same detail in smaller files on newer graphics cards (RTX 40-series, RX 7000-series, Intel Arc). Live streams always use H.264.",
                     )
                     .note(note)
@@ -543,7 +549,7 @@ impl App {
                     // where nothing does (settings brought from another
                     // computer), H.264 can be picked back (the note says why).
                     let can = av1.is_some_and(|a| a.any()) || self.settings.codec == settings::VideoCodec::Av1;
-                    if let Some(i) = ui_kit::segmented_opts(ui, "video_codec", &opts, chosen, None, ui.is_enabled() && can) {
+                    if let Some(i) = ui_kit::segmented_opts(ui, "video_codec", &opts, chosen, Some(FIELD_W), ui.is_enabled() && can) {
                         let next = if i == 0 { settings::VideoCodec::H264 } else { settings::VideoCodec::Av1 };
                         if next != self.settings.codec {
                             let old_rec = self.recommended_mbps();
@@ -555,17 +561,9 @@ impl App {
                 });
                 locked_click |= c;
             }
-            if f.shows(QUALITY_WORDS) {
-                let per_min = human_bytes(self.estimated_bytes(60.0));
-                let rec = self.recommended_mbps();
-                let preset = rec.and_then(|r| preset_index(self.settings.video_bitrate_mbps, r));
-                let quality_note = format!("{}about {per_min} per minute", if preset.is_some() { "" } else { "Your own bitrate, " });
-                let (_, c) = l.row(Row::new("Quality").tip("Quality", "How much detail each second gets. Fast motion needs more, and files grow with it. Balanced looks good in fast motion at this size and frame rate.").note(quality_note).locked(lock.clone()), |ui| self.quality_field(ui, rec, preset));
-                locked_click |= c;
-            }
             if f.shows(ENCODER_WORDS) {
                 let (_, c) = l.row(Row::new("Encoder").tip("Encoder", "Hardware encoding barely affects your game's frame rate. Software is slower and uses the CPU.").locked(lock.clone()), |ui| {
-                    let r = ui_kit::select(ui, self.settings.encoder.label(), 150.0);
+                    let r = ui_kit::select(ui, self.settings.encoder.label(), FIELD_W);
                     ui_kit::menu_popup(&r, false, 260.0, |ui| {
                         for e in [Encoder::Auto, Encoder::Hardware, Encoder::Software] {
                             if Item::new(e.label()).check(self.settings.encoder == e).show(ui).clicked() {
@@ -586,7 +584,7 @@ impl App {
                 }
                 let (_, c) = l.row(row, |ui| {
                     let chosen = if av1_locked { 0 } else { usize::from(self.settings.container == Container::Mov) };
-                    if let Some(i) = ui_kit::segmented_opts(ui, "container", &[Seg::from("MP4"), Seg::from("MOV")], chosen, None, ui.is_enabled() && !av1_locked) {
+                    if let Some(i) = ui_kit::segmented_opts(ui, "container", &[Seg::from("MP4"), Seg::from("MOV")], chosen, Some(FIELD_W), ui.is_enabled() && !av1_locked) {
                         self.settings.container = if i == 0 { Container::Mp4 } else { Container::Mov };
                     }
                 });
@@ -606,7 +604,7 @@ impl App {
                 let apps = matches!(self.settings.capture, settings::CaptureTarget::Apps { .. });
                 let (note, warn) = screen_capture_note(self.settings.screen_capture, apps, capture::screen_capture_in_use(), capture::screen_capture_auto_duplicates());
                 let (_, c) = l.row(Row::new("Screen capture").tip("Screen capture", SCREEN_CAPTURE_TIP).note(note).warn(warn).locked(lock.clone()), |ui| {
-                    let r = ui_kit::select(ui, self.settings.screen_capture.label(), 150.0);
+                    let r = ui_kit::select(ui, self.settings.screen_capture.label(), FIELD_W);
                     ui_kit::menu_popup(&r, false, 260.0, |ui| {
                         for m in settings::ScreenCapture::ALL {
                             if Item::new(m.label()).check(self.settings.screen_capture == m).show(ui).clicked() {
@@ -782,6 +780,31 @@ impl App {
                         if Btn::normal("Customize").trail(icon::CARET_RIGHT).small().show(ui).clicked() && self.settings.game_details {
                             self.naming_open = true;
                         }
+                    }
+                });
+            }
+            if f.shows(&["keep the library under", "size", "limit", "space", "auto delete", "oldest", "storage", "full"]) {
+                let limit = self.settings.library_limit_gb;
+                let (note, warn) = match limit.map(|gb| (gb, self.limit_plan(gb))) {
+                    None => ("No limit: clips stay till you delete them.".to_owned(), false),
+                    Some((gb, plan)) if plan.short => (format!("Your library is {}. The clips that are kept come to more than {}.", crate::clips::human_bytes(plan.size), crate::library_limit::gb_words(gb)), true),
+                    Some((_, plan)) => (format!("Your library is {}. Past this, the oldest clips are deleted for good.", crate::clips::human_bytes(plan.size)), false),
+                };
+                let tip = "When your clips come to more than this, the oldest are deleted for good (the Recycle Bin or Trash would keep their room), till they're under it. A clip that's backed up stays in your library, from the cloud. Clips in a collection, shared with a link, or edited are kept, and so are screenshots.";
+                l.row(Row::new("Keep the library under").tip("Keep the library under", tip).note(note).warn(warn), |ui| {
+                    let sizes = crate::library_limit::SIZES;
+                    let mut choices = vec![Choice::new("No limit")];
+                    choices.extend(sizes.iter().map(|&gb| Choice::new(crate::library_limit::gb_words(gb))));
+                    let now = match limit {
+                        None => Some(0),
+                        Some(gb) => sizes.iter().position(|&s| s == gb).map(|i| i + 1),
+                    };
+                    let field = ChoiceField { id: "library_limit", choices, custom: Some(ui_kit::Custom { unit: "GB", range: 5..=100_000, note: "any size" }), width: 120.0 };
+                    match field.show(ui, now, limit.unwrap_or(200)) {
+                        Some(Chosen::Choice(0)) => self.choose_limit(None),
+                        Some(Chosen::Choice(i)) => self.choose_limit(Some(sizes[i - 1])),
+                        Some(Chosen::Number(gb)) => self.choose_limit(Some(gb)),
+                        None => {}
                     }
                 });
             }
@@ -1057,9 +1080,40 @@ impl App {
         };
         let (to_hear, all) = self.voice_review.summary();
         let mut review = false;
+        // The microphones it can listen to, as (id, name, device), and the
+        // one it does.
+        let mics: Vec<(String, String, String)> = self
+            .voice_mics()
+            .iter()
+            .map(|s| {
+                let device = match &s.kind {
+                    settings::SourceKind::Microphone { device } if device == capture::audio::DEFAULT_DEVICE => "System default".to_owned(),
+                    settings::SourceKind::Microphone { device } => device.clone(),
+                    _ => String::new(),
+                };
+                (s.id.clone(), s.name.clone(), device)
+            })
+            .collect();
+        let heard = self.voice_mic();
+        let voice_on = self.settings.voice_clip;
+        let mut listen_to = None;
         ui_kit::list(ui, "voice", |l| {
-            if f.shows(&["save by voice", "hasteclip that", "speech", "command", "voice"]) {
-                l.row(Row::new("Save by voice").tip("Save by voice", "While clipping, say “HasteClip that” to save a clip; while recording, to mark the moment. Listening happens on this computer, for this phrase only.").note(note), |ui| ui_kit::switch(ui, &mut self.settings.voice_clip));
+            if f.shows(&["save by voice", "hasteclip that", "speech", "command", "voice", "listen to", "microphone"]) {
+                l.row(Row::new("Save by voice").tip("Save by voice", "While clipping, say “HasteClip that” to save a clip; while recording, to mark the moment. Listening happens on this computer, for this phrase only. It isn't taken while HasteClip plays a clip, which may say it.").note(note), |ui| ui_kit::switch(ui, &mut self.settings.voice_clip));
+                l.well("voice_well", voice_on && !mics.is_empty(), |l| {
+                    let name = mics.iter().find(|m| heard.as_ref() == Some(&m.0)).map(|m| m.1.clone()).unwrap_or_default();
+                    let tip = "The microphone the command is heard through: the one you speak into. One that also hears what the computer plays (an audio interface's playback, or speakers without headphones) hears clips and games say it too.";
+                    l.row(Row::new("Listen to").kid().tip("Listen to", tip), |ui| {
+                        let r = ui_kit::select(ui, &name, 150.0);
+                        ui_kit::menu_popup(&r, false, 260.0, |ui| {
+                            for (id, name, device) in &mics {
+                                if Item::new(name.clone()).value(device.clone()).check(heard.as_ref() == Some(id)).show(ui).clicked() {
+                                    listen_to = Some(id.clone());
+                                }
+                            }
+                        });
+                    });
+                });
             }
             if f.shows(&["voice samples", "keep", "review", "improve"]) {
                 l.row(Row::new("Keep voice samples").tip("Keep voice samples", "Keeps about 6 seconds of your microphone each time the command saves a clip or nearly does. You can listen to them and mark which should have saved a clip, to help improve the detector. They stay on this computer."), |ui| ui_kit::switch(ui, &mut self.settings.voice_samples));
@@ -1072,12 +1126,16 @@ impl App {
                 });
             }
         });
+        if let Some(id) = listen_to {
+            self.settings.voice_source = Some(id);
+        }
         if review {
             self.open_voice_review();
         }
     }
 
     fn app_group(&mut self, ui: &mut egui::Ui, f: &Filter) {
+        let mut restart_admin = false;
         ui_kit::list(ui, "app", |l| {
             if f.shows(&["appearance", "theme", "dark", "light", "system"]) {
                 l.row(Row::new("Appearance"), |ui| {
@@ -1086,6 +1144,17 @@ impl App {
                     if let Some(i) = ui_kit::segmented_opts(ui, "theme", &opts, chosen, None, true) {
                         self.settings.theme = settings::Theme::ALL[i];
                         ui.ctx().set_theme(self.settings.theme.preference());
+                    }
+                });
+            }
+            if f.shows(&["clock", "time", "12-hour", "24-hour", "am", "pm"]) {
+                let note = if self.settings.clock == settings::Clock::System { format!("Times like {}, as your system shows them", crate::clock::hm(&chrono::NaiveTime::from_hms_opt(14, 30, 0).unwrap_or_default())) } else { String::new() };
+                l.row(Row::new("Clock").note(note), |ui| {
+                    let chosen = settings::Clock::ALL.iter().position(|c| *c == self.settings.clock).unwrap_or(0);
+                    let opts = [Seg::from("System"), Seg::from("24-hour"), Seg::from("12-hour")];
+                    if let Some(i) = ui_kit::segmented_opts(ui, "clock", &opts, chosen, None, true) {
+                        self.settings.clock = settings::Clock::ALL[i];
+                        crate::clock::set(self.settings.clock);
                     }
                 });
             }
@@ -1105,6 +1174,33 @@ impl App {
                 let tip = format!("Started with the computer, it waits in the {place}: clipping and shortcuts work, and the window stays closed. Off: the window opens.");
                 l.well("autostart_well", on && self.tray.is_some(), |l| {
                     l.row(Row::new(&label).kid().tip(&label, &tip), |ui| ui_kit::switch(ui, &mut self.settings.start_in_tray));
+                });
+            }
+            if crate::elevate::OFFERED && f.shows(&["run as administrator", "administrator", "admin", "elevated", "shortcuts in games"]) {
+                let elevated = crate::elevate::is_elevated();
+                let turning = self.admin_turning.as_ref().map(|t| t.0);
+                let note = match (self.settings.run_as_admin, elevated) {
+                    _ if turning.is_some() => "Waiting for you to allow it in Windows' prompt",
+                    (true, true) => "Running as administrator",
+                    (true, false) => "Starts as administrator the next time HasteClip starts",
+                    (false, true) => "Running as administrator now: it was started that way",
+                    (false, false) => "",
+                };
+                let tip = "A game that runs as administrator keeps its keys and its picture from programs that don't: HasteClip's shortcuts don't work while it's in front, and game capture can't get into it. As administrator, they do. Windows asks once to allow it, and again to turn it off; HasteClip then starts this way by itself. While it runs as administrator, files can't be dropped into it from other programs.";
+                let mut on = turning.unwrap_or(self.settings.run_as_admin);
+                let (r, _) = l.row(Row::new("Run as administrator").tip("Run as administrator", tip).note(note), |ui| ui_kit::switch(ui, &mut on));
+                if r.changed() && turning.is_none() {
+                    self.turn_admin(on);
+                }
+                let busy = if self.rec_state.streaming {
+                    Some("End your stream first".to_owned())
+                } else {
+                    self.rec_state.recording.then(|| "Finish your recording first".to_owned())
+                };
+                l.well("admin_well", self.settings.run_as_admin && !elevated, |l| {
+                    l.row(Row::new("Restart as administrator").kid(), |ui| {
+                        restart_admin = Btn::normal("Restart now").small().locked(busy.clone()).show(ui).clicked();
+                    });
                 });
             }
             if self.tray.is_some() && f.shows(&["closing the window", "tray", "menu bar", "quit"]) {
@@ -1130,6 +1226,42 @@ impl App {
                 l.row(Row::new("Discord activity").tip("Discord activity", tip).note(note), |ui| ui_kit::switch(ui, &mut self.settings.discord_presence));
             }
         });
+        if restart_admin && crate::elevate::start_elevated(false) {
+            self.quit(ui.ctx());
+        }
+    }
+
+    /// Turn Run as administrator on or off, in the background: Windows asks
+    /// first, and the window keeps drawing till it's answered.
+    fn turn_admin(&mut self, on: bool) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.ctx();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::elevate::set(on));
+            ctx.request_repaint();
+        });
+        self.admin_turning = Some((on, rx));
+    }
+
+    /// Run as administrator turned on or off: kept, or why it couldn't be.
+    pub(crate) fn pump_admin(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some((on, rx)) = &self.admin_turning else { return };
+        let on = *on;
+        let result = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(r) => r,
+            Err(TryRecvError::Disconnected) => Err("something went wrong".to_owned()),
+        };
+        self.admin_turning = None;
+        match result {
+            Ok(()) => self.settings.run_as_admin = on,
+            Err(e) => {
+                let which = if on { "on" } else { "off" };
+                log::warn!("admin: couldn't turn Run as administrator {which}: {e}");
+                self.toast_error(format!("Couldn't turn it {which}: {e}"));
+            }
+        }
     }
 
     /// The version and its updates, the license, and going back to the
@@ -1152,7 +1284,7 @@ impl App {
                 let title = format!("HasteClip {}", self.updater.version());
                 l.row(Row::new(&title).note(line.clone()), |ui| {
                     if Btn::ghost("What's new").small().show(ui).clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{}/releases", crate::update::REPO)));
+                        self.open_whats_new(ui.ctx());
                     }
                     match status {
                         Status::Ready(_) => {
@@ -1220,13 +1352,13 @@ impl App {
     fn shape_field(&mut self, ui: &mut egui::Ui, screen: Option<(u32, u32)>) {
         // A custom size is its own shape: shown, not picked.
         if let Some((w, h)) = self.settings.resolution.exact() {
-            ui.add_enabled_ui(false, |ui| ui_kit::select(ui, &ratio_label(w, h), 150.0)).inner.on_disabled_hover_text("Your custom size sets it. Pick a resolution in p to choose one.");
+            ui.add_enabled_ui(false, |ui| ui_kit::select(ui, &ratio_label(w, h), FIELD_W)).inner.on_disabled_hover_text("Your custom size sets it. Pick a resolution in p to choose one.");
             return;
         }
         // Custom starts from the screen's own shape: nothing changes till it's typed.
         let same = screen.map_or(String::new(), |(w, h)| format!("{w}×{h}"));
         let from = screen.map_or([16, 9], |(w, h)| ui_kit::ratio_of(w as f64 / h.max(1) as f64));
-        if let Some(shape) = ui_kit::ratio_field(ui, "video_shape", (SAME_AS_SCREEN, &same), self.settings.shape, from) {
+        if let Some(shape) = ui_kit::ratio_field(ui, "video_shape", FIELD_W, (SAME_AS_SCREEN, &same), self.settings.shape, from) {
             self.settings.shape = shape;
         }
     }
@@ -1241,7 +1373,7 @@ impl App {
         let aspect = capture::VideoSize { shape: self.settings.aspect_shape(), ..Default::default() };
         let native = capture::frame_size(&self.video_source(), aspect);
         let shown = if exact.is_some() { "Custom".to_owned() } else { r.label() };
-        let menu = ui_kit::select(ui, &shown, if exact.is_some() { 110.0 } else { 150.0 });
+        let menu = ui_kit::select(ui, &shown, if exact.is_some() { 110.0 } else { FIELD_W });
         let mut picked = None;
         ui_kit::menu_popup(&menu, false, 260.0, |ui| {
             for p in OutputResolution::PRESETS {
@@ -1283,7 +1415,7 @@ impl App {
             decimals: 0,
             range: 10.0..=f64::from(max),
             unit: "fps",
-            width: 104.0,
+            width: FIELD_W,
             hint: &hint,
             presets: choices.iter().map(|&f| Preset::new(format!("{f} fps"), f64::from(f)).note(hz.filter(|hz| f > *hz).map_or(String::new(), |hz| format!("above {hz} Hz")))).collect(),
         };
@@ -1292,51 +1424,23 @@ impl App {
         }
     }
 
-    /// Smaller / Balanced / High, worked out from the picture's size and
-    /// frame rate, and the bitrate itself to type.
-    fn quality_field(&mut self, ui: &mut egui::Ui, rec: Option<u32>, preset: Option<usize>) {
-        let mbps = self.settings.video_bitrate_mbps;
-        let presets: Vec<(&str, u32)> = rec.map_or(Vec::new(), |r| vec![("Smaller", round_mbps(r as f64 * 0.5)), ("Balanced", r), ("High", round_mbps(r as f64 * 2.0))]);
-        let field = ValueField {
-            id: egui::Id::new("vf_mbps"),
-            value: f64::from(mbps),
-            decimals: 0,
-            range: 1.0..=300.0,
-            unit: "Mbps",
-            width: 104.0,
-            hint: "Any bitrate from 1 to 300 Mbps",
-            presets: presets.iter().map(|&(n, m)| Preset::new(n, f64::from(m)).note(format!("{m} Mbps"))).collect(),
-        };
-        if let Some(v) = field.show(ui) {
-            self.settings.video_bitrate_mbps = v as u32;
-        }
-        if !presets.is_empty() {
-            let opts: Vec<Seg> = presets.iter().map(|(n, _)| Seg { icon: None, label: n, tip: None }).collect();
-            if let Some(i) = ui_kit::segmented_opts(ui, "quality_preset", &opts, preset.unwrap_or(usize::MAX), None, ui.is_enabled()) {
-                self.settings.video_bitrate_mbps = presets[i].1;
-            }
-        }
-    }
-
-    /// Frame blending: Off, or one of the rates it can capture at, picked.
-    /// They're whole multiples of the frame rate, so there's nothing of your
-    /// own to type.
-    fn blend_field(&mut self, ui: &mut egui::Ui, choices: &[u32]) {
+    /// Frame blending: Off, or one of the `rates` it can capture at (whole
+    /// multiples of the frame rate, so there's nothing of your own to
+    /// type), and how the pictures in each frame are weighed. `why_not`:
+    /// said where there are none.
+    fn blend_field(&mut self, ui: &mut egui::Ui, rates: &[u32], why_not: String) {
+        use settings::BlendShape::{Even, Soft};
         let fps = self.settings.fps;
         let samples = self.settings.blend_samples();
         // After the frame rate changed: the nearest multiple of it.
         if samples > 1 {
             self.settings.blend_fps = fps * samples;
         }
-        let used = choices.iter().copied().filter(|&r| r <= fps * samples).max().filter(|_| samples > 1);
-        let mut list = vec![Choice::new("Off")];
-        list.extend(choices.iter().map(|r| Choice::new(format!("From {r} fps"))));
-        let now = used.and_then(|r| choices.iter().position(|c| *c == r)).map_or(0, |i| i + 1);
-        let field = ChoiceField { id: "vf_blend", choices: list, custom: None, width: 150.0 };
-        match field.show(ui, Some(now), 0) {
-            Some(Chosen::Choice(0)) => self.settings.blend_fps = 0,
-            Some(Chosen::Choice(i)) => self.settings.blend_fps = choices[i - 1],
-            _ => {}
+        let now = rates.iter().copied().filter(|&r| r <= fps * samples).max().filter(|_| samples > 1);
+        let blending = video_form::Blending::of(rates, fps, now, why_not);
+        if let Some((from, soft)) = blending.show(ui, self.settings.blend_shape == Soft) {
+            self.settings.blend_fps = from.unwrap_or(0);
+            self.settings.blend_shape = if soft { Soft } else { Even };
         }
     }
 
@@ -1379,7 +1483,7 @@ impl App {
 
     /// The codec recordings use: AV1 where it's chosen and something here
     /// records it with the encoder chosen ([`records_av1`]), else H.264 (the
-    /// note under Video codec says so). Not found out yet (it is at start):
+    /// note under Codec says so). Not found out yet (it is at start):
     /// AV1, and the capture makes H.264 itself where no AV1 encoder starts.
     pub(crate) fn recording_codec(&self) -> settings::VideoCodec {
         match (self.settings.codec, capture::av1_support_now()) {
@@ -1521,6 +1625,7 @@ impl App {
                     self.settings = fresh;
                     self.confirm_reset = false;
                     ui.ctx().set_theme(self.settings.theme.preference());
+                    crate::clock::set(self.settings.clock);
                     self.toast_icon(icon::ARROW_COUNTER_CLOCKWISE, "Settings reset to defaults");
                 }
                 if ui.add(ui_kit::button("Cancel", false).ghost()).clicked() {
@@ -1788,12 +1893,6 @@ fn osu_parts_editor(ui: &mut egui::Ui, t: &mut crate::settings::GameTitles) {
     });
 }
 
-/// Blend's tips: how each frame's pictures are weighed (Settings, and Export
-/// in the editor).
-pub const BLEND_TIP: &str = "How the pictures in each frame are weighed. Even: all the same, so a frame shows just its own moment, and a moving thing's trail ends sharply where the next frame's starts. Soft: the middle of the frame's moment counts most, fading out into the frames either side, so one frame hands over smoothly to the next, a little blurrier.";
-pub const BLEND_EVEN_TIP: &str = "Every picture counts the same: each frame's trail ends sharply";
-pub const BLEND_SOFT_TIP: &str = "The middle of each frame counts most, fading into the frames either side: smoother, a little blurrier";
-
 /// Resolution's tip.
 const RESOLUTION_TIP: &str = "Lower makes smaller files that are quicker to share. Native keeps every pixel of your display. 1080p is 1920×1080 widescreen and 1080×1920 upright. A custom size records at exactly the width and height you give it, whatever your display is.";
 
@@ -1823,7 +1922,7 @@ const RESOLUTION_WORDS: &[&str] = &["resolution", "height", "width", "size", "cu
 const SHAPE_WORDS: &[&str] = &["aspect ratio", "shape", "same as screen", "16:9", "21:9", "9:16", "4:3", "ultrawide", "vertical", "crop", "fill", "fit", "stretched res", "stretch res", "black bars"];
 /// What finds Frame rate in the search.
 const FPS_WORDS: &[&str] = &["frame rate", "fps"];
-/// What finds Video codec in the search.
+/// What finds Codec in the search.
 const CODEC_WORDS: &[&str] = &["video codec", "codec", "av1", "h.264", "h264", "avc"];
 /// What finds Quality in the search.
 const QUALITY_WORDS: &[&str] = &["quality", "bitrate", "mbps"];
@@ -1912,13 +2011,6 @@ fn same_shape(shape: capture::Shape, (w, h): (u32, u32)) -> bool {
     (w as f64 / h.max(1) as f64 / wanted - 1.0).abs() < 0.01
 }
 
-/// Even or Soft: the one clicked, if one was.
-fn blend_shape_field(ui: &mut egui::Ui, now: settings::BlendShape) -> Option<settings::BlendShape> {
-    let opts = [Seg { icon: None, label: "Even", tip: Some(BLEND_EVEN_TIP) }, Seg { icon: None, label: "Soft", tip: Some(BLEND_SOFT_TIP) }];
-    let chosen = usize::from(now == settings::BlendShape::Soft);
-    ui_kit::segmented_opts(ui, "blend_shape", &opts, chosen, None, ui.is_enabled()).map(|i| if i == 0 { settings::BlendShape::Even } else { settings::BlendShape::Soft })
-}
-
 /// What the aspect ratio is called when it's the screen's own.
 const SAME_AS_SCREEN: &str = "Same as screen";
 
@@ -1928,15 +2020,15 @@ const STREAM_FPS_TIP: &str = "The stream's frames are your recording's own frame
 /// The stream's bitrate, explained.
 const STREAM_BITRATE_TIP: &str = "How much the stream sends each second, all the time. More looks better in fast motion, but your upload has to keep up with all of it, for every place at once, with room to spare. It doesn't change the stream's size or frame rate.";
 
-/// A place's picture size: as clips are, or a height of its own.
+/// A place's picture size: the same as clips, or a height of its own.
 fn stream_resolution_field(ui: &mut egui::Ui, i: usize, d: &mut StreamDestination, recorded: Option<(u32, u32)>) {
     const HEIGHTS: [u32; 5] = [1440, 1080, 900, 720, 480];
-    let mut choices = vec![Choice::new("As clips are").note(recorded.map_or(String::new(), |(w, h)| format!("{w}×{h}")))];
+    let mut choices = vec![Choice::new("Same as clips").note(recorded.map_or(String::new(), |(w, h)| format!("{w}×{h}")))];
     choices.extend(HEIGHTS.iter().map(|h| Choice::new(format!("{h}p"))));
     let now = if d.height == 0 { Some(0) } else { HEIGHTS.iter().position(|h| *h == d.height).map(|i| i + 1) };
     let number = if d.height == 0 { recorded.map_or(1080, |(w, h)| w.min(h)) } else { d.height };
     let id = format!("stream_resolution_{i}");
-    let field = ChoiceField { id: &id, choices, custom: Some(ui_kit::Custom { unit: "p", range: 144..=2160, note: "any height" }), width: 150.0 };
+    let field = ChoiceField { id: &id, choices, custom: Some(ui_kit::Custom { unit: "p", range: 144..=2160, note: "any height" }), width: FIELD_W };
     match field.show(ui, now, number) {
         Some(Chosen::Choice(0)) => d.height = 0,
         Some(Chosen::Choice(k)) => d.height = HEIGHTS[k - 1],
@@ -1952,7 +2044,7 @@ fn stream_fps_field(ui: &mut egui::Ui, i: usize, d: &mut StreamDestination, rate
     let now = capture::stream::stream_rate(rec_fps, d.fps);
     let choices = rates.iter().map(|r| Choice::new(format!("{r} fps"))).collect();
     let id = format!("stream_fps_{i}");
-    let field = ChoiceField { id: &id, choices, custom: None, width: 110.0 };
+    let field = ChoiceField { id: &id, choices, custom: None, width: FIELD_W };
     if let Some(Chosen::Choice(k)) = field.show(ui, rates.iter().position(|r| *r == now), now) {
         d.fps = rates[k];
     }
@@ -1962,8 +2054,8 @@ fn stream_fps_field(ui: &mut egui::Ui, i: usize, d: &mut StreamDestination, rate
 fn stream_fps_note(rec_fps: u32, fps: u32, looks: u32) -> String {
     let every = rec_fps / fps.max(1);
     match (every > 1, looks > 1) {
-        (false, true) => format!("Blended from {} fps, as your clips are", rec_fps * looks),
-        (false, false) => "As your clips are".to_owned(),
+        (false, true) => format!("Blended from {} fps, like your clips", rec_fps * looks),
+        (false, false) => "Same as your clips".to_owned(),
         (true, true) => format!("Each frame blends {every} of your {rec_fps} fps"),
         (true, false) => format!("Each frame one in {every} of your {rec_fps} fps"),
     }
@@ -1977,7 +2069,7 @@ fn stream_bitrate_field(ui: &mut egui::Ui, i: usize, d: &mut StreamDestination) 
         decimals: 0,
         range: 500.0..=51_000.0,
         unit: "kbps",
-        width: 124.0,
+        width: FIELD_W,
         hint: "Any bitrate from 500 to 51,000 kbps",
         presets: [3000, 4500, 6000, 8000, 12_000, 20_000].into_iter().map(|k| Preset::new(format!("{k} kbps"), f64::from(k))).collect(),
     };
@@ -2039,21 +2131,30 @@ fn bits_per_pixel(codec: settings::VideoCodec) -> f64 {
 }
 
 pub(crate) fn recommended_mbps_for(w: u32, h: u32, fps: u32, codec: settings::VideoCodec) -> u32 {
-    round_mbps(w as f64 * h as f64 * fps as f64 * bits_per_pixel(codec) / 1e6)
+    round_mbps(w as f64 * h as f64 * frames_cost(fps as f64) * bits_per_pixel(codec) / 1e6)
 }
 
-/// The quality presets for the recommended (Balanced) bitrate `r`:
-/// Smaller, Balanced and High.
+/// What `fps` frames a second cost in bitrate, as frames at 60 fps: one
+/// each up to 60, then less each the faster they come (each changes less
+/// from the one before: [`media::rate_cost`]). 240 fps takes 1.7 times
+/// 60's bitrate to look as good, not 4: at four times, a 240 fps clip of a
+/// couple of minutes came to nearly 2 GB (issue #133).
+pub(crate) fn frames_cost(fps: f64) -> f64 {
+    if fps <= 60.0 { fps } else { 60.0 * media::rate_cost(fps) }
+}
+
+/// The quality levels for the recommended (Balanced) bitrate `r`: High,
+/// Balanced and Low, as every clip made again has them
+/// ([`export_ui::LEVELS`]).
 fn presets_for(r: u32) -> [u32; 3] {
-    [round_mbps(r as f64 * 0.5), r, round_mbps(r as f64 * 2.0)]
+    export_ui::LEVELS.map(|(_, share, _)| round_mbps(f64::from(r) * share))
 }
 
-/// Which preset `mbps` is for the recommended bitrate `r`: Balanced first
-/// where two are the same (a small picture's Smaller rounds up to 2, as
+/// Which level `mbps` is for the recommended bitrate `r`: Balanced first
+/// where two are the same (a small picture's Low rounds up to 2, as
 /// Balanced may), so Balanced carries over as Balanced.
 fn preset_index(mbps: u32, r: u32) -> Option<usize> {
-    let presets = presets_for(r);
-    [1, 0, 2].into_iter().find(|&i| presets[i] == mbps)
+    export_ui::level_at(presets_for(r), mbps)
 }
 
 fn carry_over_preset_mbps(current: u32, old_rec: Option<u32>, new_rec: Option<u32>) -> u32 {
@@ -2071,7 +2172,7 @@ pub(crate) fn records_av1(av1: capture::Av1Support, encoder: settings::Encoder) 
     }
 }
 
-/// What Video codec says under it, and whether it's a warning: where AV1
+/// What Codec says under it, and whether it's a warning: where AV1
 /// is set but recordings are H.264, why.
 fn codec_note(codec: settings::VideoCodec, encoder: settings::Encoder, av1: Option<capture::Av1Support>) -> (&'static str, bool) {
     let av1_set = codec == settings::VideoCodec::Av1;
@@ -2157,13 +2258,17 @@ mod search_tests {
         assert_eq!(carry_over_preset_mbps(15, Some(h264), Some(av1)), 9);
         assert_eq!(carry_over_preset_mbps(30, Some(h264), Some(av1)), 18);
         assert_eq!(carry_over_preset_mbps(42, Some(h264), Some(av1)), 42);
-        // 720p30: AV1's Smaller rounds up to its Balanced (2 Mbps both), and
+        // 720p30: AV1's Low rounds up to its Balanced (2 Mbps both), and
         // Balanced still carries over as Balanced, there and back.
         let (h264, av1) = (recommended_mbps_for(1280, 720, 30, settings::VideoCodec::H264), recommended_mbps_for(1280, 720, 30, settings::VideoCodec::Av1));
         assert_eq!((h264, av1), (3, 2));
         assert_eq!(preset_index(2, av1), Some(1));
         assert_eq!(carry_over_preset_mbps(2, Some(av1), Some(h264)), 3);
         assert_eq!(carry_over_preset_mbps(3, Some(h264), Some(av1)), 2);
+        // Faster than 60 fps, the bitrate grows slower than the frame rate.
+        assert_eq!(recommended_mbps_for(1920, 1080, 240, settings::VideoCodec::H264), 25);
+        assert_eq!(recommended_mbps_for(1920, 1080, 144, settings::VideoCodec::H264), 20);
+        assert_eq!(recommended_mbps_for(2560, 1440, 60, settings::VideoCodec::H264), 25);
     }
 
     /// AV1 is recorded with an encoder that has it: Automatic takes either.

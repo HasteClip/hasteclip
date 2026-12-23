@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use crate::App;
 use crate::theme::{self, W, icon};
 use crate::ui_kit::{self, Btn, Dismissed as _, Kind};
+use crate::video_form;
 
 /// The server. `HASTECLIP_API` points the app at another one (a local one
 /// while working on it).
@@ -447,12 +448,12 @@ pub fn rename(link: &Link, named: &Named) -> Result<(), String> {
 pub(crate) const LINK_MAX_MB: u32 = 100;
 
 /// How a clip goes up unless something else is chosen: as it is, or, past
-/// [`LINK_MAX_MB`], as a copy that fits, made as Save smaller makes one: at
-/// the clip's own frame rate, never fewer frames, with the bitrate that
-/// fits and the biggest picture that bitrate carries. Only its mix goes up
-/// either way.
+/// [`LINK_MAX_MB`] (which every upload is held to: [`capped`]), as a copy
+/// that fits, made as an export with a size limit is: at the clip's own frame rate,
+/// never fewer frames, with the bitrate that fits and the biggest picture
+/// that bitrate carries. Only its mix goes up either way.
 pub fn default_output() -> media::Output {
-    media::Output { codec: Some(media::OutputCodec::H264), max_mb: Some(LINK_MAX_MB), mix_only: true, ..Default::default() }
+    media::Output { codec: Some(media::OutputCodec::H264), mix_only: true, ..Default::default() }
 }
 
 /// `output` within what a link can be: H.264 for browsers, never more than [`LINK_MAX_MB`].
@@ -620,10 +621,10 @@ fn web_copy(clip: &Path, out: &Path) -> Result<(), String> {
     let video = streams.iter().find(|(t, _)| t == "video").map(|(_, c)| c.as_str());
     let audio = streams.iter().find(|(t, _)| t == "audio").map(|(_, c)| c.as_str());
     if video != Some("h264") {
-        return Err("its video isn't H.264, which browsers need. Save a copy with Edit → Save smaller and share that".into());
+        return Err("its video isn't H.264, which browsers need. Save it again from the editor, with H.264 as its Codec under Export settings, and share that".into());
     }
     if audio.is_some_and(|a| a != "aac") {
-        return Err("its sound isn't AAC, which browsers need. Save a copy with Edit → Save smaller and share that".into());
+        return Err("its sound isn't AAC, which browsers need. Save it again from the editor, with something changed, and share that".into());
     }
     let done = media::ffmpeg()
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
@@ -643,8 +644,8 @@ fn web_copy(clip: &Path, out: &Path) -> Result<(), String> {
 
 /// What `clip` goes up as, made in `work` as `output` asks (within
 /// [`LINK_MAX_MB`]): the clip itself when nothing changes its picture and
-/// it fits the size, else a copy made as Save smaller makes one, with the
-/// mix. One too long to fit at all isn't made.
+/// it fits the size, else a copy made as an export is, with the mix. One
+/// too long to fit at all isn't made.
 pub(crate) fn made_to_upload(clip: &Path, work: &Path, output: &media::Output, progress: &Progress) -> Result<PathBuf, String> {
     let output = capped(output);
     let mb = output.max_mb.unwrap_or(LINK_MAX_MB);
@@ -1213,7 +1214,7 @@ pub struct Dialog {
 
 /// How a clip goes up, as the dialog shows it: what the clip is, and an
 /// edit of all of it whose output is how it's made ([`default_output`] to
-/// start with), changed with the editor's export settings.
+/// start with), changed with the video settings every export has.
 struct UploadForm {
     info: media::ClipInfo,
     edit: media::Edit,
@@ -1224,12 +1225,28 @@ struct UploadForm {
 }
 
 impl UploadForm {
-    fn of(clip: &Path) -> Option<Self> {
+    /// How `clip` would go up: as the last one did (`kept`), else the usual.
+    fn of(clip: &Path, kept: Option<crate::settings::ExportKept>) -> Option<Self> {
         let info = media::probe(clip).ok()?;
         let mut edit = media::Edit::new(&info);
-        edit.output = default_output();
+        edit.output = kept.map_or_else(default_output, |k| Self::recall(&info, k));
         let bytes = std::fs::metadata(clip).ok()?.len();
         Some(Self { info, edit, bytes, open: false })
+    }
+
+    /// The settings kept from the last clip shared, for `info`'s. (No size
+    /// limit is the most a link can be, and so is that size.)
+    fn recall(info: &media::ClipInfo, mut kept: crate::settings::ExportKept) -> media::Output {
+        kept.output.codec = Some(media::OutputCodec::H264);
+        kept.output.max_mb = kept.output.max_mb.filter(|&mb| mb < LINK_MAX_MB);
+        crate::export_ui::recall(info, &kept)
+    }
+
+    /// The settings to keep for the next clip shared; none when they're the
+    /// usual.
+    fn to_keep(&self) -> Option<crate::settings::ExportKept> {
+        let o = &self.edit.output;
+        (*o != default_output()).then(|| crate::export_ui::remember(&self.info, o))
     }
 
     /// The most it can take, in MB: the size chosen, within [`LINK_MAX_MB`].
@@ -1242,44 +1259,57 @@ impl UploadForm {
         !reshapes(&self.info, &capped(&self.edit.output)) && self.bytes <= u64::from(self.most()) << 20
     }
 
+    /// Why it goes up as a copy when it would fit and nothing's changed:
+    /// its video, which not every browser plays.
+    fn why_a_copy(&self) -> Option<&'static str> {
+        let as_h264 = media::ClipInfo { codec: media::VideoCodec::H264, ..self.info.clone() };
+        let only_codec = self.info.codec != media::VideoCodec::H264 && self.bytes <= u64::from(self.most()) << 20 && !reshapes(&as_h264, &capped(&self.edit.output));
+        only_codec.then_some(match self.info.codec {
+            media::VideoCodec::Av1 => "Links are H.264, which every browser plays. This clip is AV1, so its copy takes a bit more room to look the same.",
+            _ => "Links are H.264, which every browser plays. This clip isn't, so a copy goes up.",
+        })
+    }
+
     /// Even a copy can't fit: it's too long for the size, at the frame
     /// rate it goes up at.
     fn too_long(&self) -> bool {
         !self.as_it_is() && !fits_in(self.most(), self.info.duration, self.edit.output.frame_rate(&self.info))
     }
 
-    /// What to do when it's too long: trim it, or, when that would fit,
-    /// choose a lower frame rate (a size never lowers it by itself).
-    fn way_out(&self) -> &'static str {
-        if slower_fits(self.most(), self.info.duration, self.edit.output.frame_rate(&self.info)) {
-            "Choose a lower frame rate under Change, or trim it in the editor."
+    /// Why it can't go up, too long, and what to do: trim it, or, when that
+    /// would fit, choose a lower frame rate (a size never lowers it by
+    /// itself).
+    fn way_out(&self) -> String {
+        let (mb, fps) = (self.most(), self.edit.output.frame_rate(&self.info));
+        if slower_fits(mb, self.info.duration, fps) {
+            format!("It's too long to fit in {mb} MB at {fps:.0} fps. Choose a lower frame rate under Video settings, or trim it in the editor.")
         } else {
-            "Trim it in the editor, then share the part you want."
+            format!("It's too long to fit in {mb} MB. Trim it in the editor, then share the part you want.")
         }
     }
 
-    /// What goes up, in short ("As it is, 42 MB"; "A copy under 100 MB";
-    /// "Too long to fit in 100 MB"), and in a line under it its picture
-    /// ("1920×1080 · 60 fps · 15 Mbps"), or what to do.
-    fn what(&self) -> (String, String) {
-        use crate::export_ui::{human_bytes, mbps, picture_words};
-        let info = &self.info;
-        let mb = self.most();
-        if self.as_it_is() {
-            let kbps = info.video_kbps.map_or(String::new(), |k| format!(" · {}", mbps(k)));
-            return (format!("As it is, {}", human_bytes(self.bytes)), format!("{}×{} · {:.0} fps{kbps}", info.width, info.height, info.fps));
-        }
-        if self.too_long() {
-            return (format!("Too long to fit in {mb} MB"), self.way_out().to_owned());
-        }
-        let edit = media::Edit { output: capped(&self.edit.output), ..self.edit.clone() };
-        let what = if reshapes(info, &edit.output) {
-            let est = edit.output.estimate_bytes(info, &edit).unwrap_or(self.bytes).min(u64::from(mb) << 20);
-            format!("A copy, about {}", human_bytes(est))
-        } else {
-            format!("A copy under {mb} MB")
-        };
-        (what, picture_words(info, &edit))
+    /// As the video settings take it.
+    fn making(&self) -> video_form::Making<'_> {
+        video_form::Making { info: &self.info, edit: &self.edit, cap: Some(self.cap()) }
+    }
+
+    fn cap(&self) -> video_form::Cap {
+        video_form::Cap { mb: LINK_MAX_MB, as_it_is: self.as_it_is().then_some(self.bytes) }
+    }
+
+    /// How big what goes up is, and what it is in words ("1920×1080 ·
+    /// 60 fps · 15 Mbps").
+    fn what(&self) -> (Option<u64>, String) {
+        let (bytes, words) = self.making().comes_to();
+        (bytes.map(|b| b.min(u64::from(self.most()) << 20)), words)
+    }
+
+    /// How it goes up, on the button its settings open with: "Original
+    /// quality", or what's changed ("1080p · under 100 MB").
+    fn summary(&self) -> String {
+        let limit = if self.making().limited() { Some(self.most()) } else { self.edit.output.max_mb };
+        let edit = media::Edit { output: media::Output { mix_only: false, max_mb: limit, ..self.edit.output }, ..self.edit.clone() };
+        crate::export_ui::summary(&self.info, &edit)
     }
 }
 
@@ -1314,7 +1344,7 @@ impl App {
     pub(crate) fn open_link_dialog(&mut self, clip: PathBuf) {
         self.check_link(&clip);
         // Not shared yet: how it would go up (reading its file is quick).
-        let form = if self.links.get(&clip).is_none() { UploadForm::of(&clip) } else { None };
+        let form = if self.links.get(&clip).is_none() { UploadForm::of(&clip, self.settings.link_export) } else { None };
         self.link_dialog = Some(Dialog { clip, error: None, note: None, views: None, stops: None, revive: None, copied: None, form });
     }
 
@@ -1666,14 +1696,17 @@ impl App {
         if copied {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        let under = format!("{} · {}", found.folder.as_deref().unwrap_or("Other"), found.human_size());
+        // (Before it's shared, its size is next to the upload's.)
+        let sized = link.is_some() || uploading.is_some() || d.form.is_none();
+        let folder = found.folder.as_deref().unwrap_or("Other");
+        let under = if sized { format!("{folder} · {}", found.human_size()) } else { folder.to_owned() };
         // How it goes up, shown and changed while the dialog's drawn.
         let mut form = self.link_dialog.as_mut().and_then(|d| d.form.take());
         // A value being typed as the frame began: Enter and Esc are its
         // (applying it, putting it back), not the dialog's.
         let typing = ctx.memory(|m| m.focused().is_some());
         let mut pick = None;
-        let modal = ui_kit::dialog(ctx, "share_link", 420.0, |ui| {
+        let modal = ui_kit::dialog(ctx, "share_link", 480.0, |ui| {
             let p = theme::pal(ui);
             ui_kit::dialog_title(ui, if link.is_some() { "Shared with a link" } else { "Share with a link" });
             crate::library::clip_row(ui, &found, tex.as_ref(), Some(&under));
@@ -1736,11 +1769,8 @@ impl App {
                 if let Some(n) = &note {
                     ui_kit::dialog_text(ui, n);
                 }
-                ui_kit::dialog_text(ui, "Uploads the clip to HasteClip for a link that plays it in any browser, and right in chats. Anyone with the link can watch it, until you stop sharing.");
-                if let Some(plan) = &plan {
-                    ui.add_space(2.0);
-                    ui_kit::dialog_text(ui, &format!("With {plan}, its link never stops working."));
-                }
+                let lasts = plan.as_ref().map_or(String::new(), |plan| format!(" With {plan}, it never stops working by itself."));
+                ui_kit::dialog_text(ui, &format!("Anyone with the link can watch it, in any browser or right in a chat, until you stop sharing.{lasts}"));
                 if let Some(f) = &mut form {
                     upload_form(ui, f);
                 }
@@ -1781,7 +1811,7 @@ impl App {
                 } else {
                     let upload = Btn::primary(if error.is_some() { "Try again" } else { "Upload" }).with_icon(icon::CLOUD_ARROW_UP).enabled(!blocked);
                     let upload = match form.as_ref().filter(|_| blocked) {
-                        Some(f) => upload.tip(format!("It doesn't fit in {} MB. {}", f.most(), f.way_out())),
+                        Some(f) => upload.tip(f.way_out()),
                         None => upload,
                     };
                     if upload.show(ui).clicked() {
@@ -1798,6 +1828,8 @@ impl App {
             }
         });
         let output = form.as_ref().map_or_else(default_output, |f| f.edit.output);
+        // How it went up, for the next clip shared: none when it's the usual.
+        let kept = form.as_ref().map(UploadForm::to_keep);
         if let Some(d) = &mut self.link_dialog {
             d.form = form;
         }
@@ -1808,6 +1840,9 @@ impl App {
                     d.note = None;
                 }
                 let revive = self.link_dialog.as_ref().and_then(|d| d.revive.clone());
+                if let Some(kept) = kept {
+                    self.settings.link_export = kept;
+                }
                 self.start_share(clip, output, revive);
             }
             Some(Pick::CancelUpload) => {
@@ -1841,42 +1876,34 @@ impl App {
     }
 }
 
-/// Before it's shared: what goes up ("As it is, 42 MB"; "A copy under
-/// 100 MB"), and on asking the settings it's made with, the editor's
-/// export settings as far as an upload can change them: always a size, up
-/// to [`LINK_MAX_MB`].
+/// Before it's shared: what goes up, next to the clip, and the video
+/// settings it's made with, opened on asking.
 fn upload_form(ui: &mut egui::Ui, f: &mut UploadForm) {
-    let p = theme::pal(ui);
+    ui.add_space(12.0);
+    let (size, words) = f.what();
+    let trouble = f.too_long().then(|| f.way_out());
+    let sizes = video_form::Sizes {
+        names: ["Clip", "Upload"],
+        now: Some(f.bytes),
+        after: size,
+        about: !f.as_it_is(),
+        words: trouble.as_deref().unwrap_or(&words),
+        trouble: trouble.is_some(),
+        why: f.why_a_copy().filter(|_| trouble.is_none()),
+        pad: ui_kit::ROW_PAD,
+    };
+    video_form::size_card(ui, "share", &sizes);
     ui.add_space(10.0);
-    let (what, under) = f.what();
-    ui.horizontal(|ui| {
-        ui.label(theme::text(what, 13.5, W::Medium).color(if f.too_long() { p.danger } else { p.text }));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (label, caret) = if f.open { ("Done", icon::CARET_UP) } else { ("Change", icon::CARET_DOWN) };
-            if Btn::ghost(label).trail(caret).small().tip("The resolution, frame rate and size it goes up at").show(ui).clicked() {
-                f.open = !f.open;
-            }
-        });
-    });
-    ui_kit::hint(ui, &under);
-    if f.open {
-        ui.add_space(4.0);
-        let form = crate::export_ui::Form {
-            id: "share",
-            crop: None,
-            more: false,
-            size_hint: "The most the upload can take: up to 100 MB",
-            cap_mb: Some(LINK_MAX_MB),
-            size_note: Some((LINK_MAX_MB, "the most")),
-        };
-        crate::export_ui::rows(ui, &f.info, &mut f.edit, form);
-        if f.edit.output != default_output() {
-            ui.add_space(4.0);
-            if Btn::ghost("Back to the usual").small().tip(format!("As it is, or a copy under {LINK_MAX_MB} MB when it's bigger")).show(ui).clicked() {
-                f.edit.output = default_output();
-            }
+    ui_kit::list(ui, "share_settings", |l| {
+        let (mut open, chosen) = (f.open, f.edit.output != default_output());
+        let row = ui_kit::Row::new("Video settings").note(f.summary());
+        if l.fold("share_settings_row", row, &mut open, |ui| f.open && video_form::reset(ui, chosen)) {
+            f.edit.output = default_output();
         }
-    }
+        f.open = open;
+        let form = video_form::Form { id: "share", crop: None, file: false, cap: Some(f.cap()) };
+        l.well("share_settings_open", open, |l| video_form::rows(l, &f.info, &mut f.edit, form));
+    });
 }
 
 /// The link, and a Copy button beside it. True when Copy was clicked.
@@ -2368,18 +2395,29 @@ mod tests {
         let mut edit = media::Edit::new(&info);
         edit.output = default_output();
         let form = |bytes: u64, edit: &media::Edit, duration: f64| UploadForm { info: media::ClipInfo { duration, ..info.clone() }, edit: edit.clone(), bytes, open: false };
-        assert_eq!(form(50 << 20, &edit, 60.0).what().0, "As it is, 50 MB");
-        let (what, picture) = form(300 << 20, &edit, 60.0).what();
-        assert_eq!(what, "A copy under 100 MB");
-        assert!(picture.contains("fps"), "{picture}");
-        // No size at all is still the most a link can be.
-        edit.output.max_mb = None;
-        assert_eq!(form(300 << 20, &edit, 60.0).what().0, "A copy under 100 MB");
+        let fits = form(50 << 20, &edit, 60.0);
+        assert_eq!(fits.what(), (Some(50 << 20), "1920×1080 · 60 fps · 40 Mbps".to_owned()), "the clip itself");
+        assert_eq!(fits.summary(), "Original quality");
+        let big = form(300 << 20, &edit, 60.0);
+        let (size, picture) = big.what();
+        assert!(size.is_some_and(|b| b <= 100 << 20 && b > 80 << 20), "{size:?}");
+        assert_eq!(picture, "1920×1080 · 60 fps · 13 Mbps");
+        assert_eq!(big.summary(), "Under 100 MB");
+        assert_eq!(big.why_a_copy(), None, "it's too big, which the sizes say");
+        // A size chosen: under that.
+        edit.output.max_mb = Some(25);
+        let size = form(50 << 20, &edit, 60.0).what().0;
+        assert!(size.is_some_and(|b| b <= 25 << 20), "{size:?}");
+        assert_eq!(form(50 << 20, &edit, 60.0).summary(), "Under 25 MB");
+        assert_eq!(form(20 << 20, &edit, 60.0).what().0, Some(20 << 20), "it fits as it is");
+        // A quality that fits by itself: that's what decides.
+        edit.output = media::Output { height: Some(720), video_kbps: Some(5_000), ..default_output() };
+        assert_eq!(form(300 << 20, &edit, 60.0).summary(), "720p · 5 Mbps");
+        edit.output = default_output();
         // An hour doesn't fit in 100 MB however small: said, and not uploaded.
         let hour = form(3 << 30, &edit, 3600.0);
         assert!(hour.too_long());
-        assert_eq!(hour.what().0, "Too long to fit in 100 MB");
-        assert_eq!(hour.what().1, "Trim it in the editor, then share the part you want.", "not even at 30 fps");
+        assert_eq!(hour.way_out(), "It's too long to fit in 100 MB. Trim it in the editor, then share the part you want.", "not even at 30 fps");
         assert!(!form(300 << 20, &edit, 60.0).too_long());
 
         // A 240 fps clip goes up at 240 fps, however long: three minutes
@@ -2390,14 +2428,12 @@ mod tests {
             edit.output = default_output();
             UploadForm { info, edit, bytes, open: false }
         };
-        let (what, picture) = form(900 << 20, 180.0).what();
-        assert_eq!(what, "A copy under 100 MB");
-        assert_eq!(picture, "960×540 · 240 fps · 4.2 Mbps");
+        assert_eq!(form(900 << 20, 180.0).what().1, "960×540 · 240 fps · 4.2 Mbps");
         // Twenty minutes is too long at 240 fps, but not at a lower rate,
         // which is the user's to choose.
         let long = form(6 << 30, 20.0 * 60.0);
         assert!(long.too_long());
-        assert_eq!(long.what().1, "Choose a lower frame rate under Change, or trim it in the editor.");
+        assert_eq!(long.way_out(), "It's too long to fit in 100 MB at 240 fps. Choose a lower frame rate under Video settings, or trim it in the editor.");
         let mut thirty = long.edit.clone();
         thirty.output.fps = Some(30);
         assert!(!UploadForm { edit: thirty, ..long }.too_long());
@@ -2408,9 +2444,33 @@ mod tests {
         av1_edit.output = default_output();
         let av1_form = UploadForm { info: av1_info, edit: av1_edit, bytes: 20 << 20, open: false };
         assert!(!av1_form.as_it_is());
-        let (av1_what, av1_pic) = av1_form.what();
-        assert!(av1_what.starts_with("A copy, about "), "{av1_what}");
-        assert_eq!(av1_pic, "1920×1080 · 60 fps · 14 Mbps");
+        assert_eq!(av1_form.what().1, "1920×1080 · 60 fps · 14 Mbps");
+        assert_eq!(av1_form.summary(), "H.264 · original quality");
+        assert!(av1_form.why_a_copy().is_some_and(|w| w.contains("AV1")), "why, when it would fit");
+        let mut smaller = av1_form.edit.clone();
+        smaller.output.height = Some(720);
+        assert_eq!(UploadForm { edit: smaller, ..av1_form }.why_a_copy(), None, "a copy asked for");
+    }
+
+    /// What's chosen for one link is there for the next one: a quality level
+    /// as that level for its picture, a size as that size, and a link's own
+    /// limit not as a size anyone chose.
+    #[test]
+    fn a_links_settings_are_kept_for_the_next() {
+        use crate::export_ui::{LEVELS, level_kbps};
+        let clip = |duration: f64, height: u32| media::ClipInfo { duration, fps: 60.0, width: height * 16 / 9, height, codec: media::VideoCodec::H264, video_kbps: Some(60_000), audio: Vec::new(), id: None, bt601: false };
+        let form = |info: media::ClipInfo, output: media::Output| UploadForm { edit: media::Edit { output, ..media::Edit::new(&info) }, info, bytes: 1 << 30, open: false };
+        assert!(form(clip(60.0, 1080), default_output()).to_keep().is_none(), "the usual");
+        let low = |h: u32| Some(level_kbps(h * 16 / 9, h, 60.0, media::VideoCodec::H264, LEVELS[2].1));
+        let kept = form(clip(30.0, 1080), media::Output { video_kbps: low(1080), ..default_output() }).to_keep().expect("a level");
+        assert_eq!(kept.level, Some(2));
+        let next = UploadForm::recall(&clip(30.0, 720), kept);
+        assert_eq!((next.video_kbps, next.max_mb), (low(720), None));
+        let kept = form(clip(30.0, 1080), media::Output { max_mb: Some(10), ..default_output() }).to_keep().expect("a size");
+        assert_eq!(UploadForm::recall(&clip(30.0, 720), kept).max_mb, Some(10));
+        // Kept by an earlier version, which could choose the most as a size.
+        let most = crate::settings::ExportKept { output: media::Output { max_mb: Some(LINK_MAX_MB), ..default_output() }, level: None };
+        assert_eq!(UploadForm::recall(&clip(30.0, 720), most), default_output());
     }
 
     #[test]

@@ -1,12 +1,13 @@
-//! The Sources page: what goes into your clips. Beside the panel of the
-//! preset's scenes (`scenes_ui`), a scene's page has its layers, the one in
-//! front first (each with an eye to hide it, a grip to drag it in front or
-//! behind), and the preview as big as there's room for, its sources placed
-//! on it (`canvas_ui`: click one to select it, drag it, crop it). Under
-//! both, the preset's sound, the same in every scene: the clip's mix, then
-//! each source with its level, volume and mute. Each list's Add puts
-//! another source in. A source's settings are in a dialog (`inspector_ui`):
-//! double-click its row, or its row's settings button, or Settings… in its menu.
+//! The Sources page: what goes into your clips, in four sections edge to
+//! edge, as big as you drag the lines between them ([`Sections`]). The
+//! preset's scenes (`scenes_ui`); beside them the preview, its sources
+//! placed on it (`canvas_ui`: click one to select it, drag it, crop it);
+//! under it the scene's layers, the one in front first (each with an eye to
+//! hide it, dragged in front or behind), and the preset's sound, the same
+//! in every scene: the clip's mix, then each source with its level, volume
+//! and mute. Each list's Add puts another source in. A source's settings
+//! are in a dialog (`inspector_ui`): double-click its row, or its row's
+//! settings button, or Settings… in its menu.
 //!
 //! Deliberately says nothing about "tracks": a source is either part of what the
 //! clip sounds like ("In the clip"), kept separately for editing, or both.
@@ -26,23 +27,42 @@ pub(crate) const FADER_MIN_DB: f32 = -60.0;
 pub(crate) const FADER_MAX_DB: f32 = 12.0;
 /// How long the "limiting" note stays after the limiter last worked.
 const LIMIT_HOLD: Duration = Duration::from_secs(3);
-/// Under this page width, a scene's layers and its sound go one under
-/// another, under its preview (else side by side).
 /// The margin round the preview, where a source past the video's edge
 /// shows its outline and handles.
 const OUTSIDE: f32 = 16.0;
-const ONE_COLUMN: f32 = 700.0;
-/// The layers beside the sound, under the preview: a third of the page,
-/// at least and at most these.
-const LAYERS_MIN: f32 = 280.0;
-const LAYERS_MOST: f32 = 360.0;
-/// Between the page's columns.
-const COLUMN_GAP: f32 = 20.0;
-/// The layers and the sound under the preview take this much of the
-/// page's height at most (their rows scroll past it).
-const DOCKS_SHARE: f32 = 0.42;
+/// Inside a section, its margin at the page's edge, and beside another.
+const PAD: f32 = crate::ui_kit::PAGE_MARGIN as f32;
+const PAD_INNER: f32 = 20.0;
+/// Over a section's heading, between it and what's in it, and under that.
+const PAD_TOP: f32 = 8.0;
+const HEAD_GAP: f32 = 4.0;
+const PAD_BOTTOM: f32 = 12.0;
+/// A section's heading, its Add at the end.
+const SECTION_HEAD: f32 = 30.0;
+/// The scenes' narrowest and widest.
+const SCENES_W: std::ops::RangeInclusive<f32> = 180.0..=360.0;
+/// The least the preview, and what's under it, can be dragged to.
+const PREVIEW_LEAST: f32 = 150.0;
+const UNDER_LEAST: f32 = 110.0;
+/// What's under the preview takes this much of the height at most till it's
+/// dragged (its rows scroll past it).
+const UNDER_SHARE: f32 = 0.42;
+/// The layers' and the sound's narrowest, beside each other. Where they
+/// can't both be, they go one under another in one list.
+const LAYERS_LEAST: f32 = 224.0;
+const SOUND_LEAST: f32 = 350.0;
+/// The sound's list with none in it.
+const NO_SOUND: &str = "No sound yet: add your microphone, or what your computer plays.";
 /// A row in the video's or the sound's list.
 const ROW_H: f32 = 36.0;
+/// A sound source's strip (the sound as strips side by side): as wide as
+/// shares the room out, within these, and as tall as the section, but for
+/// the least it can be (then it scrolls). `STRIP_H`: till it's dragged.
+const STRIP_W: std::ops::RangeInclusive<f32> = 92.0..=112.0;
+const STRIP_H: f32 = 250.0;
+const STRIP_LEAST: f32 = 184.0;
+/// Under the strips, for the bar they scroll by.
+const STRIP_BAR: f32 = 10.0;
 /// A sound source's name, in its row, before its fader (less in a row too
 /// narrow for both: see `name_width`).
 const NAME_W: f32 = 120.0;
@@ -50,6 +70,69 @@ const NAME_W: f32 = 120.0;
 const MIN_FADER: f32 = 80.0;
 /// Two columns from this width on the camera's and the crop's pages.
 pub(crate) const TWO_COLUMNS: f32 = 860.0;
+
+/// The lines between the sections ([`crate::ui_kit::split_line`]).
+fn scenes_line() -> egui::Id {
+    egui::Id::new("sources_split_scenes")
+}
+fn under_line() -> egui::Id {
+    egui::Id::new("sources_split_under")
+}
+fn layers_line() -> egui::Id {
+    egui::Id::new("sources_split_layers")
+}
+
+/// Where the page's sections are, edge to edge (each has its own margins).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Sections {
+    /// The scenes; none while a narrow window has them in the heading.
+    scenes: Option<egui::Rect>,
+    /// The page's heading, beside them.
+    head: egui::Rect,
+    preview: egui::Rect,
+    layers: egui::Rect,
+    /// Beside the layers; none: under them, in one list with them.
+    sound: Option<egui::Rect>,
+}
+
+impl Sections {
+    /// The sections of `page`, as dragged (`kept`). `under`: how tall
+    /// what's under the preview is: as dragged, or, `fitted`, what's in it
+    /// with all of it showing (then only up to a share of the page). None is
+    /// ever too small to use, however small the window.
+    fn of(page: egui::Rect, kept: &crate::settings::SourcesLayout, under: f32, fitted: bool) -> Self {
+        use egui::{Rect, pos2};
+        let wide = page.width() - 2.0 * PAD >= crate::library_view::PANEL_FROM;
+        // The scenes never push the sound under the layers.
+        let room = page.width() - LAYERS_LEAST - SOUND_LEAST;
+        let scenes_w = kept.scenes.unwrap_or(crate::library_view::PANEL_W).min(room).clamp(*SCENES_W.start(), *SCENES_W.end());
+        let left = if wide { page.left() + scenes_w.round() } else { page.left() };
+        let scenes = wide.then(|| Rect::from_min_max(page.min, pos2(left, page.bottom())));
+        let head = Rect::from_min_max(pos2(left, page.top()), pos2(page.right(), page.top() + crate::shell::HEAD_H + 4.0));
+        let (w, h) = (page.right() - left, page.bottom() - head.bottom());
+        let beside = w >= LAYERS_LEAST + SOUND_LEAST;
+        let under = match (fitted, beside) {
+            (false, _) => under,
+            (true, true) => under.min(h * UNDER_SHARE),
+            (true, false) => h * 0.55,
+        };
+        let line = page.bottom() - Self::under_within(h, under).round();
+        let preview = Rect::from_min_max(head.left_bottom(), pos2(page.right(), line));
+        let docks = Rect::from_min_max(pos2(left, line), page.max);
+        if !beside {
+            return Self { scenes, head, preview, layers: docks, sound: None };
+        }
+        let layers_w = kept.layers.unwrap_or(((w - 2.0 * PAD) * 0.3).clamp(280.0, 360.0) + PAD + PAD_INNER);
+        let x = left + layers_w.clamp(LAYERS_LEAST, w - SOUND_LEAST).round();
+        let (layers, sound) = docks.split_left_right_at_x(x);
+        Self { scenes, head, preview, layers, sound: Some(sound) }
+    }
+
+    /// How tall what's under the preview can be, in `h` for both.
+    fn under_within(h: f32, under: f32) -> f32 {
+        under.clamp(UNDER_LEAST, (h - PREVIEW_LEAST).max(UNDER_LEAST))
+    }
+}
 
 /// Meters for one source: what it delivers (before volume) and what goes into
 /// the clip (after volume and mute).
@@ -162,6 +245,12 @@ fn name_width(row_w: f32) -> f32 {
     (row_w - 36.0 - GEAR_ROOM - MIN_FADER - 66.0 - 26.0 - 12.0).clamp(48.0, NAME_W)
 }
 
+/// A row's (or a strip's) fill in a section's list: `selected`, or the
+/// pointer on it (`hover`, 0 to 1).
+pub(crate) fn row_fill(pal: &crate::theme::Pal, selected: bool, hover: f32) -> Color32 {
+    if selected { pal.control } else { crate::theme::fade(pal.control, hover * 0.55) }
+}
+
 /// What a row keeps at its right end for its settings button.
 const GEAR_ROOM: f32 = 36.0;
 
@@ -182,6 +271,50 @@ fn settings_button(ui: &mut egui::Ui, id: egui::Id, rect: egui::Rect, shown: boo
     r.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// A strip's buttons' size.
+const STRIP_BUTTON: egui::Vec2 = egui::vec2(26.0, 24.0);
+
+/// Where a strip's parts are, on lines every strip shares and in the middle
+/// of it: its symbol, its name, its volume (the mix's: its peak), its level
+/// standing up in the room left, its buttons.
+struct StripParts {
+    icon: egui::Rect,
+    name: egui::Rect,
+    value: egui::Rect,
+    /// The mix's bars, and a fader's track: from the same height to the same.
+    level: egui::Rect,
+    buttons: egui::Rect,
+}
+
+impl StripParts {
+    fn of(strip: egui::Rect) -> Self {
+        use egui::{Rect, pos2, vec2};
+        let cx = strip.center().x;
+        let line = |y: f32, w: f32, h: f32| Rect::from_center_size(pos2(cx, y), vec2(w, h));
+        Self {
+            icon: line(strip.top() + 18.0, 17.0, 17.0),
+            name: line(strip.top() + 39.0, strip.width() - 8.0, 20.0),
+            value: line(strip.top() + 60.0, 66.0, 22.0),
+            level: Rect::from_x_y_ranges(strip.x_range(), strip.top() + 80.0..=strip.bottom() - 44.0),
+            buttons: line(strip.bottom() - 20.0, 2.0 * STRIP_BUTTON.x + 4.0, STRIP_BUTTON.y),
+        }
+    }
+
+    /// A fader's place, its track where the level is (the knob goes past
+    /// its ends by [`FADER_END`]).
+    fn fader(&self) -> egui::Rect {
+        egui::Rect::from_center_size(self.level.center(), egui::vec2(24.0, self.level.height() + 2.0 * FADER_END))
+    }
+}
+
+/// A strip's settings button, in the middle of `at`, beside its mute and
+/// like it: whether it was clicked.
+fn strip_settings(ui: &mut egui::Ui, id: egui::Id, at: egui::Pos2, tip: &str) -> bool {
+    let rect = egui::Rect::from_center_size(at, STRIP_BUTTON);
+    ui.painter().rect_filled(rect, 4, crate::theme::pal(ui).control);
+    settings_button(ui, id, rect, true, tip)
+}
+
 /// A sound source's symbol.
 fn sound_icon(s: &AudioSourceCfg) -> &'static str {
     use egui_phosphor::regular as icon;
@@ -196,7 +329,7 @@ fn sound_icon(s: &AudioSourceCfg) -> &'static str {
 }
 
 /// Mute: a speaker, struck through and lit while it's muted.
-fn mute_button(ui: &mut egui::Ui, muted: &mut bool) {
+pub(crate) fn mute_button(ui: &mut egui::Ui, muted: &mut bool) {
     use crate::theme;
     let pal = theme::pal(ui);
     let (r, resp) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), Sense::click());
@@ -205,7 +338,7 @@ fn mute_button(ui: &mut egui::Ui, muted: &mut bool) {
     ui.painter().rect_filled(r, 4, theme::mix(theme::mix(pal.control, pal.control_h, hv), pal.warn, on));
     let glyph = if *muted { egui_phosphor::regular::SPEAKER_SLASH } else { egui_phosphor::regular::SPEAKER_HIGH };
     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(14.0), theme::mix(pal.text2, Color32::from_rgb(20, 21, 24), on));
-    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if *muted { "Unmute" } else { "Mute: keep the source but record silence" }).clicked() {
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if *muted { "Unmute" } else { "Mute: left out of your clips, till you unmute it" }).clicked() {
         *muted = !*muted;
     }
 }
@@ -259,33 +392,70 @@ impl App {
             return;
         }
         let aspect = self.frame_aspect().unwrap_or(16.0 / 9.0);
-        // The panel where Clips and Settings have theirs (from the rail's
-        // edge, the page's margin inside it), the page beside it. Narrow,
-        // the panel folds into the heading.
-        let full = ui.max_rect();
-        let wide = full.width() >= crate::library_view::PANEL_FROM;
-        let edge = full.left() - crate::ui_kit::PAGE_MARGIN as f32;
-        let panel = egui::Rect::from_min_max(egui::pos2(edge, full.top()), egui::pos2(edge + crate::library_view::PANEL_W, full.bottom()));
-        let page = egui::Rect::from_min_max(egui::pos2(if wide { panel.right() + 24.0 } else { full.left() }, full.top()), full.max);
+        // The whole page, its margins too (the central panel's, `main`): the
+        // sections go edge to edge.
+        let inner = ui.max_rect();
+        let top = if crate::shell::under_titlebar() { 0.0 } else { 4.0 };
+        let page = egui::Rect::from_min_max(inner.min - egui::vec2(PAD, top), inner.max + egui::vec2(PAD, 0.0));
+        let places = self.sections(ui.ctx(), page);
         // A click anywhere nothing else takes it (the heading, the panel,
         // round the preview and the lists; under them all, so only there)
         // lets go of what's selected. Not one that only closes a menu.
         let menu_open = egui::Popup::is_any_open(ui.ctx());
-        let around = ui.interact(if wide { full.union(panel) } else { full }, ui.id().with("sources_around"), Sense::click());
-        let mut page_ui = ui.new_child(egui::UiBuilder::new().max_rect(page).layout(egui::Layout::top_down(egui::Align::Min)));
+        let around = ui.interact(page, ui.id().with("sources_around"), Sense::click());
+        let child = |ui: &mut egui::Ui, r: egui::Rect| ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
+        let mut head_ui = child(ui, egui::Rect::from_min_max(places.head.min + egui::vec2(PAD, top), places.head.max - egui::vec2(PAD, 0.0)));
         // The keys: undo, redo, and what's done to the source selected.
-        self.source_keys(page_ui.ctx(), aspect);
-        self.sources_head(&mut page_ui, wide);
-        let frame = crate::ui_kit::arrive(&mut page_ui, |ui| self.scene_editor(ui, aspect, now, dt));
-        if wide {
-            let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel).layout(egui::Layout::top_down(egui::Align::Min)));
-            self.sources_panel(&mut panel_ui);
+        self.source_keys(head_ui.ctx(), aspect);
+        self.sources_head(&mut head_ui, places.scenes.is_some());
+        let mut under = child(ui, egui::Rect::from_min_max(places.preview.min, page.max - egui::vec2(PAD, 0.0)));
+        let frame = crate::ui_kit::arrive(&mut under, |ui| self.scene_editor(ui, &places, aspect, now, dt));
+        if let Some(scenes) = places.scenes {
+            self.sources_panel(&mut child(ui, egui::Rect::from_min_max(scenes.min + egui::vec2(0.0, top), scenes.max)));
+            crate::ui_kit::split_line(ui, scenes_line(), scenes.right_top(), scenes.right_bottom(), "Drag to resize the scenes. Double-click for their usual width.");
         }
         self.settings_dialog(ui.ctx(), frame.as_deref(), aspect);
         self.live_audio.set_limiter(self.settings.limiter);
         if around.clicked() && !menu_open {
             self.select_nothing();
         }
+    }
+
+    /// Where `page`'s sections are this frame, the lines between them
+    /// dragged and double-clicked as they are now.
+    fn sections(&mut self, ctx: &egui::Context, page: egui::Rect) -> Sections {
+        use crate::ui_kit::{Split, split_moved};
+        let fit = self.layers_height().max(self.sound_height());
+        let kept = &mut self.settings.sources_layout;
+        // As the last frame's lines have them, to keep what's dragged within
+        // what the window has room for now.
+        let was = Sections::of(page, kept, kept.under.unwrap_or(fit), kept.under.is_none());
+        match split_moved(ctx, scenes_line()) {
+            Split::To(x) => kept.scenes = Some((x - page.left()).round().clamp(*SCENES_W.start(), *SCENES_W.end())),
+            Split::Fit => kept.scenes = None,
+            Split::Nothing => {}
+        }
+        match split_moved(ctx, layers_line()) {
+            Split::To(x) => kept.layers = Some((x - was.layers.left()).round().clamp(LAYERS_LEAST, (page.right() - was.layers.left() - SOUND_LEAST).max(LAYERS_LEAST))),
+            Split::Fit => kept.layers = None,
+            Split::Nothing => {}
+        }
+        let dragged = match split_moved(ctx, under_line()) {
+            Split::To(y) => {
+                kept.under = Some(Sections::under_within(page.bottom() - was.head.bottom(), page.bottom() - y).round());
+                true
+            }
+            Split::Fit => {
+                kept.under = None;
+                false
+            }
+            Split::Nothing => false,
+        };
+        // Growing and shrinking as rows come and go (the preview with it),
+        // not at once; dragged, it's where the pointer is.
+        let secs = if dragged { 0.0 } else { crate::theme::NORMAL };
+        let under = crate::theme::value(ctx, egui::Id::new("scene_docks_h"), kept.under.unwrap_or(fit), secs);
+        Sections::of(page, kept, under, kept.under.is_none())
     }
 
     /// Nothing selected: no source or group, none picked, not cropping.
@@ -295,48 +465,69 @@ impl App {
         self.canvas.crop_mode = None;
     }
 
-    /// The scene shown, in three places of its own: the preview, as big as
-    /// there's room for, over its layers and the preset's sound (the same
-    /// in every scene) side by side, as tall as the taller of them is with
-    /// all of it showing (a share of the page at most, past which they
-    /// scroll), as OBS has its docks. Narrow, the layers under the preview
-    /// and the sound under them. A source's settings are in a dialog (see
-    /// `inspector_ui`). The frame shown.
-    fn scene_editor(&mut self, ui: &mut egui::Ui, aspect: f32, now: Instant, dt: f32) -> Option<std::sync::Arc<capture::preview::PreviewFrame>> {
-        use egui::{Rect, pos2};
-        ui.add_space(4.0);
-        let full = ui.available_rect_before_wrap();
-        // The page's margin under it, as the panel's beside it: what's in
-        // it ends where the panel's card does.
-        let area = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - (crate::ui_kit::PAGE_MARGIN as f32 - 10.0)));
-        let (w, h) = (area.width(), area.height());
-        let place = |ui: &mut egui::Ui, r: Rect| ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
-        let frame = if w >= ONE_COLUMN {
-            // Growing and shrinking as rows come and go (the preview with
-            // them), not at once.
-            let docks_h = crate::theme::value(ui.ctx(), egui::Id::new("scene_docks_h"), self.layers_height().max(self.sound_height()), crate::theme::NORMAL).min(h * DOCKS_SHARE);
-            let top = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - docks_h - crate::ui_kit::STACK_GAP));
-            let frame = self.picture_column(&mut place(ui, top), top.height().max(120.0), true);
-            let layers_w = (w * 0.3).clamp(LAYERS_MIN, LAYERS_MOST);
-            let docks_top = area.bottom() - docks_h;
-            let layers = Rect::from_min_max(pos2(area.left(), docks_top), pos2(area.left() + layers_w, area.bottom()));
-            let sound = Rect::from_min_max(pos2(layers.right() + COLUMN_GAP, docks_top), area.max);
-            crate::ui_kit::scroll(&mut place(ui, layers), "scene_layers", |ui| self.video_list(ui, frame.as_deref(), aspect));
-            crate::ui_kit::scroll(&mut place(ui, sound), "scene_sound", |ui| self.sound_list(ui, now, dt));
-            frame
-        } else {
-            let mut top = place(ui, area);
-            let frame = self.picture_column(&mut top, h * 0.45, false);
-            let below = Rect::from_min_max(pos2(area.left(), top.min_rect().bottom() + crate::ui_kit::STACK_GAP), area.max);
-            crate::ui_kit::scroll(&mut place(ui, below), "scene_lists", |ui| {
-                self.video_list(ui, frame.as_deref(), aspect);
-                crate::ui_kit::gap(ui, crate::ui_kit::STACK_GAP);
-                self.sound_list(ui, now, dt);
-                ui.add_space(28.0);
-            });
-            frame
+    /// The scene shown, in sections of its own (`places`): the preview over
+    /// its layers and the preset's sound (the same in every scene), side by
+    /// side, or, in a narrow window, one under another in one list. Their
+    /// headings stay where they are as their rows scroll. A source's
+    /// settings are in a dialog (see `inspector_ui`). The frame shown.
+    fn scene_editor(&mut self, ui: &mut egui::Ui, places: &Sections, aspect: f32, now: Instant, dt: f32) -> Option<std::sync::Arc<capture::preview::PreviewFrame>> {
+        use egui::{Rect, pos2, vec2};
+        let pal = crate::theme::pal(ui);
+        // A section's own `Ui`, its margins off its sides.
+        let section = |ui: &mut egui::Ui, r: Rect, left: f32, right: f32| {
+            let inner = Rect::from_min_max(r.min + vec2(left, PAD_TOP), r.max - vec2(right, 0.0));
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+            ui.set_clip_rect(r.intersect(ui.clip_rect()));
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui
         };
-        ui.allocate_rect(area, Sense::hover());
+        // The preview, on the frame's colour: a space to work on, behind the
+        // lists round it.
+        ui.painter().rect_filled(places.preview, 0, pal.ground);
+        let mut stage = ui.new_child(egui::UiBuilder::new().max_rect(places.preview));
+        stage.set_clip_rect(places.preview.intersect(ui.clip_rect()));
+        let frame = self.picture_column(&mut stage);
+        let tip = "Drag to resize the preview and what's under it. Double-click to fit them again.";
+        if let Some(sound) = places.sound {
+            let mut lui = section(ui, places.layers, PAD, PAD_INNER);
+            self.layers_head(&mut lui, aspect);
+            crate::ui_kit::scroll_beside(&mut lui, "scene_layers", PAD_INNER, |ui| {
+                self.layers_rows(ui, frame.as_deref(), aspect);
+                ui.add_space(PAD_BOTTOM);
+            });
+            let mut sui = section(ui, sound, PAD_INNER, PAD);
+            self.sound_head(&mut sui);
+            if self.settings.sound_layout == crate::settings::SoundLayout::Strips {
+                let height = sound.bottom() - sui.cursor().top() - 4.0;
+                self.sound_strips(&mut sui, height, now, dt);
+            } else {
+                crate::ui_kit::scroll(&mut sui, "scene_sound", |ui| {
+                    self.sound_rows(ui, now, dt);
+                    ui.add_space(PAD_BOTTOM);
+                });
+            }
+            crate::ui_kit::split_line(ui, layers_line(), sound.left_top(), sound.left_bottom(), "Drag to resize the layers and the sound. Double-click to fit them again.");
+        } else {
+            let mut both = section(ui, places.layers, PAD, PAD);
+            crate::ui_kit::scroll(&mut both, "scene_lists", |ui| {
+                self.layers_head(ui, aspect);
+                self.layers_rows(ui, frame.as_deref(), aspect);
+                ui.add_space(PAD_BOTTOM);
+                let y = ui.cursor().top();
+                ui.painter().hline(ui.max_rect().x_range().expand(PAD), y, egui::Stroke::new(1.0, pal.line));
+                ui.add_space(PAD_TOP);
+                self.sound_head(ui);
+                if self.settings.sound_layout == crate::settings::SoundLayout::Strips {
+                    self.sound_strips(ui, STRIP_H + STRIP_BAR, now, dt);
+                } else {
+                    self.sound_rows(ui, now, dt);
+                }
+                ui.add_space(PAD_BOTTOM);
+            });
+        }
+        let y = places.preview.bottom();
+        crate::ui_kit::split_line(ui, under_line(), pos2(places.preview.left(), y), pos2(places.preview.right(), y), tip);
+        ui.allocate_rect(ui.max_rect(), Sense::hover());
         frame
     }
 
@@ -352,14 +543,18 @@ impl App {
             })
             .sum::<usize>()
             .max(1);
-        48.0 + rows as f32 * (ROW_H + 2.0)
+        PAD_TOP + SECTION_HEAD + HEAD_GAP + rows as f32 * (ROW_H + 2.0) + PAD_BOTTOM
     }
 
     /// How tall the sound is with all of it showing: its head, then the
     /// clip mix's row and each source's (or the line saying there's none).
     fn sound_height(&self) -> f32 {
+        let head = PAD_TOP + SECTION_HEAD + HEAD_GAP;
+        if self.settings.sound_layout == crate::settings::SoundLayout::Strips {
+            return head + STRIP_H + STRIP_BAR + 4.0;
+        }
         let rows = 1 + self.settings.audio_sources.len().max(1);
-        56.0 + rows as f32 * (ROW_H + 6.0)
+        head + rows as f32 * (ROW_H + 6.0) + PAD_BOTTOM
     }
 
     /// The capture's newest preview frame, taken (so the next is made),
@@ -382,10 +577,9 @@ impl App {
         frame
     }
 
-    /// The preview, at most `max_h` tall with the margin round it, in the
-    /// middle of its room (`fill`: all of the room's height, else just what
-    /// it takes). The frame shown.
-    fn picture_column(&mut self, ui: &mut egui::Ui, max_h: f32, fill: bool) -> Option<std::sync::Arc<capture::preview::PreviewFrame>> {
+    /// The preview, as big as its section has room for with the margin round
+    /// it, in the middle of it. The frame shown.
+    fn picture_column(&mut self, ui: &mut egui::Ui) -> Option<std::sync::Arc<capture::preview::PreviewFrame>> {
         let frame = self.pull_preview(ui.ctx());
         // Which listed apps are open, for their status; cheap, so every 2 s.
         let apps_mode = matches!(self.settings.capture, CaptureTarget::Apps { .. });
@@ -394,13 +588,7 @@ impl App {
             self.windowed_apps = capture::list_windowed_apps();
         }
         if capture::preview::AVAILABLE {
-            // As wide as its room makes it (a tall window): in the middle of
-            // its height, not at its top over a gap.
-            let shape = frame.as_ref().map(|f| f.width as f32 / f.height.max(1) as f32).or_else(|| self.preview_size().map(|(w, h)| w as f32 / h.max(1) as f32)).unwrap_or(16.0 / 9.0);
-            let (w, h) = (ui.available_width(), ui.available_height().min(max_h));
-            let tall = ((w - 2.0 * OUTSIDE) / shape).min(h - 2.0 * OUTSIDE) + 2.0 * OUTSIDE;
-            let room = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(w, if fill { h } else { tall.min(h) }));
-            self.preview_picture(ui, frame.as_deref(), room);
+            self.preview_picture(ui, frame.as_deref(), ui.max_rect());
         }
         frame
     }
@@ -412,46 +600,45 @@ impl App {
         size.map_or_else(|| format!("{} fps", self.settings.fps), |(w, h)| format!("{w}×{h} · {} fps", self.settings.fps))
     }
 
+    /// The layers' heading: Add puts another source in the scene.
+    fn layers_head(&mut self, ui: &mut egui::Ui, aspect: f32) {
+        use crate::theme::{self, W};
+        let pal = theme::pal(ui);
+        self.webcam_fit_pending(ui.ctx(), aspect);
+        ui.horizontal(|ui| {
+            ui.set_height(SECTION_HEAD);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(theme::text("Layers", 15.0, W::Semibold).color(pal.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.video_add_menu(ui, aspect));
+        });
+        ui.add_space(HEAD_GAP);
+    }
+
     /// The video's sources, the one in front first: a row each, with its
     /// symbol, name, what it shows and an eye to hide it; a group's row over
     /// its sources' (see `groups_ui`), theirs set in under it unless it's
     /// folded. A click selects one (on the preview too; Ctrl or Shift picks
     /// more, to group), twice or its settings button opens its settings,
     /// dragged it goes in front or behind (into a group or out of one, see
-    /// `reorder_rows`), a right-click opens its menu; Add puts another in.
-    fn video_list(&mut self, ui: &mut egui::Ui, frame: Option<&capture::preview::PreviewFrame>, aspect: f32) {
-        use crate::theme::{self, W};
-        let pal = theme::pal(ui);
-        self.webcam_fit_pending(ui.ctx(), aspect);
-        ui.horizontal(|ui| {
-            ui.set_min_height(30.0);
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(theme::text("Layers", 15.0, W::Semibold).color(pal.text));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.video_add_menu(ui, aspect));
-        });
-        ui.add_space(4.0);
+    /// `reorder_rows`), a right-click opens its menu.
+    fn layers_rows(&mut self, ui: &mut egui::Ui, frame: Option<&capture::preview::PreviewFrame>, aspect: f32) {
         self.canvas.card_hover = None;
         let (keys, indent) = layer_rows(&self.settings);
-        let mut places = Vec::new();
-        let mut lift = None;
-        egui::Frame::new().fill(pal.raise).corner_radius(8).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let drag = self.sources_view.row_drag.as_ref().map(|d| (d.rows.clone(), d.held.clone(), d.grab));
-            let lifted = drag.as_ref().map(|(rows, held, grab)| crate::ui_kit::Lifted { rows, grabbed: held, grab: *grab });
-            (places, lift) = crate::ui_kit::sliding_rows(ui, egui::Id::new("layer_rows"), &keys, 2.0, lifted, |ui, i| match &keys[i].0 {
-                Selected::Group(id) => {
-                    self.group_row(ui, *id);
-                }
-                Selected::Layer(l) => {
-                    self.video_row(ui, *l, frame, aspect, indent[i]);
-                }
-            });
+        let drag = self.sources_view.row_drag.as_ref().map(|d| (d.rows.clone(), d.held.clone(), d.grab));
+        let lifted = drag.as_ref().map(|(rows, held, grab)| crate::ui_kit::Lifted { rows, grabbed: held, grab: *grab });
+        let (places, lift) = crate::ui_kit::sliding_rows(ui, egui::Id::new("layer_rows"), &keys, 2.0, lifted, |ui, i| match &keys[i].0 {
+            Selected::Group(id) => {
+                self.group_row(ui, *id);
+            }
+            Selected::Layer(l) => {
+                self.video_row(ui, *l, frame, aspect, indent[i]);
+            }
         });
         let rows: Vec<(Selected, egui::Rect)> = keys.into_iter().map(|(k, _)| k).zip(places).collect();
         self.reorder_rows(ui, &rows, lift);
     }
 
-    /// One video source's row (see `video_list`), set in by `indent` in its
+    /// One video source's row (see `layers_rows`), set in by `indent` in its
     /// group: where it was drawn.
     fn video_row(&mut self, ui: &mut egui::Ui, layer: crate::canvas_ui::Layer, frame: Option<&capture::preview::PreviewFrame>, aspect: f32, indent: f32) -> egui::Rect {
         use crate::theme::{self, W};
@@ -464,8 +651,7 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
         crate::demo::mark(ui.ctx(), || format!("row:{}", self.settings.layer_title(layer)), rect);
         let hv = theme::toggle(ui.ctx(), resp.id.with("hv"), resp.hovered() || held, theme::FAST);
-        let fill = if selected { pal.sel } else { theme::fade(pal.control, hv) };
-        ui.painter().rect_filled(rect, 6, fill);
+        ui.painter().rect_filled(rect, 6, row_fill(pal, selected, hv));
         if resp.hovered() {
             self.canvas.card_hover = Some(layer);
         }
@@ -856,16 +1042,14 @@ impl App {
         }
     }
 
-    /// The preset's sound, the same in every scene: the clip's mix first,
-    /// then each source, a row each with its level and volume as one
-    /// control, its volume as a number, and mute. Twice on a row, or its
-    /// settings button, opens its settings; Add puts another in. While
-    /// capturing, a lock by its name says what changes now and what waits.
-    fn sound_list(&mut self, ui: &mut egui::Ui, now: Instant, dt: f32) {
+    /// The sound's heading: a list or a mixer, and Add, which puts another
+    /// source in. While capturing, a lock by its name says what changes now
+    /// and what waits.
+    fn sound_head(&mut self, ui: &mut egui::Ui) {
         use crate::theme::{self, W};
         let pal = theme::pal(ui);
         ui.horizontal(|ui| {
-            ui.set_min_height(30.0);
+            ui.set_height(SECTION_HEAD);
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.add(egui::Label::new(theme::text("Sound", 15.0, W::Semibold).color(pal.text)).sense(Sense::hover())).on_hover_text("The preset's sound: the same in every scene");
             if !self.rec_state.idle() {
@@ -878,32 +1062,85 @@ impl App {
                 };
                 ui.add(egui::Label::new(theme::ic(egui_phosphor::regular::LOCK_SIMPLE, 12.0).color(pal.text3)).sense(Sense::hover())).on_hover_text(note);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.sound_add_menu(ui));
-        });
-        ui.add_space(4.0);
-        let mut menu_action = None;
-        egui::Frame::new().fill(pal.raise).corner_radius(8).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 2.0;
-            // The clip's mix, then each source: sliding to their places as
-            // one's added, taken out or moved.
-            let keys: Vec<(Option<String>, f32)> = std::iter::once((None, ROW_H + 4.0)).chain(self.settings.audio_sources.iter().map(|s| (Some(s.id.clone()), ROW_H + 4.0))).collect();
-            crate::ui_kit::sliding_rows(ui, egui::Id::new("sound_rows"), &keys, 2.0, None, |ui, i| {
-                if i == 0 {
-                    self.mix_row(ui, now, dt);
-                } else if let Some(a) = self.sound_row(ui, i - 1, now, dt) {
-                    menu_action = Some((i - 1, a));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.sound_add_menu(ui);
+                // In words, both showing: upright bars as an icon, over sound,
+                // read as pause.
+                use crate::settings::SoundLayout;
+                let views = [
+                    crate::ui_kit::Seg { icon: None, label: "List", tip: Some("A row for each sound") },
+                    crate::ui_kit::Seg { icon: None, label: "Mixer", tip: Some("Upright faders side by side, like a mixing desk") },
+                ];
+                let mixer = self.settings.sound_layout == SoundLayout::Strips;
+                if let Some(i) = crate::ui_kit::segmented_opts(ui, "sound_layout", &views, usize::from(mixer), None, true) {
+                    self.settings.sound_layout = if i == 1 { SoundLayout::Strips } else { SoundLayout::Rows };
                 }
             });
-            if self.settings.audio_sources.is_empty() {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(10.0);
-                    ui.label(theme::text("No sound yet: add your microphone, or what your computer plays.", 12.5, W::Regular).color(pal.text3));
-                });
-                ui.add_space(8.0);
+        });
+        ui.add_space(HEAD_GAP);
+    }
+
+    /// The preset's sound, the same in every scene, as strips side by side
+    /// (as a mixing desk), in `height`, the bar they scroll by under them:
+    /// the clip's mix first, a line after it, then each source. As tall as
+    /// there's room for, so a taller section gives finer faders.
+    fn sound_strips(&mut self, ui: &mut egui::Ui, height: f32, now: Instant, dt: f32) {
+        use crate::theme::{self, W};
+        let pal = theme::pal(ui);
+        const LINE: f32 = 17.0;
+        let n = self.settings.audio_sources.len();
+        let strip = egui::vec2(((ui.available_width() - LINE) / (n + 1) as f32).clamp(*STRIP_W.start(), *STRIP_W.end()).floor(), (height - STRIP_BAR).max(STRIP_LEAST));
+        let mut menu_action = None;
+        ui.spacing_mut().scroll = crate::ui_kit::strip_scroll_style();
+        // Too short for them at their least: up and down as well.
+        egui::ScrollArea::new([true, strip.y + STRIP_BAR > height + 0.5]).id_salt("sound_strips").auto_shrink([false, false]).max_height(height).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                self.mix_strip(ui, strip, now, dt);
+                let (line, _) = ui.allocate_exact_size(egui::vec2(LINE, strip.y), Sense::hover());
+                ui.painter().vline(line.center().x, line.y_range().shrink(8.0), egui::Stroke::new(1.0, pal.line));
+                for i in 0..n {
+                    if let Some(a) = self.sound_strip(ui, i, strip, now, dt) {
+                        menu_action = Some((i, a));
+                    }
+                }
+                if n == 0 {
+                    ui.label(theme::text(NO_SOUND, 12.5, W::Regular).color(pal.text3));
+                }
+            });
+            ui.add_space(STRIP_BAR);
+        });
+        if let Some((i, a)) = menu_action {
+            self.sound_action(i, a);
+        }
+        self.keep_listening();
+    }
+
+    /// The preset's sound, the same in every scene: the clip's mix first,
+    /// then each source, a row each with its level and volume as one
+    /// control, its volume as a number, and mute. Twice on a row, or its
+    /// settings button, opens its settings.
+    fn sound_rows(&mut self, ui: &mut egui::Ui, now: Instant, dt: f32) {
+        use crate::theme::{self, W};
+        let pal = theme::pal(ui);
+        let mut menu_action = None;
+        // The clip's mix, then each source: sliding to their places as one's
+        // added, taken out or moved.
+        let keys: Vec<(Option<String>, f32)> = std::iter::once((None, ROW_H + 4.0)).chain(self.settings.audio_sources.iter().map(|s| (Some(s.id.clone()), ROW_H + 4.0))).collect();
+        crate::ui_kit::sliding_rows(ui, egui::Id::new("sound_rows"), &keys, 2.0, None, |ui, i| {
+            if i == 0 {
+                self.mix_row(ui, now, dt);
+            } else if let Some(a) = self.sound_row(ui, i - 1, now, dt) {
+                menu_action = Some((i - 1, a));
             }
         });
+        if self.settings.audio_sources.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(theme::text(NO_SOUND, 12.5, W::Regular).color(pal.text3));
+            });
+        }
         if let Some((i, a)) = menu_action {
             self.sound_action(i, a);
         }
@@ -917,16 +1154,10 @@ impl App {
         use crate::theme::{self, W};
         use egui::{Align2, FontId, pos2, vec2};
         let pal = theme::pal(ui);
-        let view = &mut self.sources_view;
-        view.master.update(self.live_audio.master.take(), now, dt);
-        let reduction = self.live_audio.take_reduction_db();
-        view.reduction_db = if reduction > view.reduction_db { reduction } else { (view.reduction_db - 12.0 * dt).max(reduction) };
-        if reduction > 0.5 {
-            view.limiting_at = Some(now);
-        }
+        self.update_master(now, dt);
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H + 4.0), Sense::click());
         let hv = theme::toggle(ui.ctx(), resp.id.with("hv"), resp.hovered(), theme::FAST);
-        ui.painter().rect_filled(rect, 6, theme::fade(pal.control, hv));
+        ui.painter().rect_filled(rect, 6, row_fill(pal, false, hv));
         let cy = rect.center().y;
         let right = rect.right() - GEAR_ROOM;
         ui.painter().text(pos2(rect.left() + 18.0, cy), Align2::CENTER_CENTER, egui_phosphor::regular::WAVEFORM, FontId::proportional(16.0), pal.text2);
@@ -948,7 +1179,135 @@ impl App {
         }
     }
 
-    /// One sound source's row (see `sound_list`): a menu's action, if one
+    /// The clip mix's level and the limiter's, as they are now.
+    fn update_master(&mut self, now: Instant, dt: f32) {
+        let view = &mut self.sources_view;
+        view.master.update(self.live_audio.master.take(), now, dt);
+        let reduction = self.live_audio.take_reduction_db();
+        view.reduction_db = if reduction > view.reduction_db { reduction } else { (view.reduction_db - 12.0 * dt).max(reduction) };
+        if reduction > 0.5 {
+            view.limiting_at = Some(now);
+        }
+    }
+
+    /// The clip's mix as a strip `size` big (see [`StripParts`]): its peak
+    /// where a source has its volume, its level standing up, both sides;
+    /// twice, or its settings button, opens its settings (the limiter).
+    fn mix_strip(&mut self, ui: &mut egui::Ui, size: egui::Vec2, now: Instant, dt: f32) {
+        use crate::theme::{self, W};
+        use egui::{Align2, FontId};
+        let pal = theme::pal(ui);
+        self.update_master(now, dt);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let hv = theme::toggle(ui.ctx(), resp.id.with("hv"), resp.hovered(), theme::FAST);
+        ui.painter().rect_filled(rect, 6, row_fill(pal, false, hv));
+        let at = StripParts::of(rect);
+        let master = &self.sources_view.master;
+        ui.painter().text(at.icon.center(), Align2::CENTER_CENTER, egui_phosphor::regular::WAVEFORM, FontId::proportional(16.0), pal.text2);
+        ui.painter().text(at.name.center(), Align2::CENTER_CENTER, "Clip mix", theme::font(12.5, W::Medium), pal.text);
+        ui.painter().text(at.value.center(), Align2::CENTER_CENTER, format!("{} dB", master.readout().replace('-', "−")), theme::font(12.5, W::Medium), master.readout_color(ui.visuals()));
+        ui.interact(at.value, resp.id.with("peak"), Sense::hover()).on_hover_text("Its loudest peak in the last few seconds");
+        meter::stereo_vertical(ui, at.level, egui::Id::new("mix_strip_meter"), master);
+        let gear = strip_settings(ui, resp.id.with("gear"), at.buttons.center(), "Its settings: the limiter  (double-click it)");
+        if crate::ui_kit::double_clicked(&resp.on_hover_text("Every source in the clip's sound, mixed: what people hear")) || gear {
+            self.sources_view.editing = Some(crate::inspector_ui::Editing::Mix);
+        }
+    }
+
+    /// One sound source as a strip `size` big (see [`StripParts`]): its
+    /// volume as a number, its level and volume standing up as one control,
+    /// mute and its settings. A menu's action, if one was picked on its
+    /// right-click.
+    fn sound_strip(&mut self, ui: &mut egui::Ui, i: usize, size: egui::Vec2, now: Instant, dt: f32) -> Option<CardAction> {
+        use crate::theme::{self, W};
+        use egui::{Align2, FontId, pos2, vec2};
+        let pal = theme::pal(ui);
+        let id = self.settings.audio_sources[i].id.clone();
+        let channel = self.live_audio.channel(&id);
+        let meters = self.sources_view.meters.entry(id.clone()).or_default();
+        meters.input.update(channel.input.take(), now, dt);
+        meters.output.update(channel.meter.take(), now, dt);
+        let meters = meters.clone();
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let hv = theme::toggle(ui.ctx(), resp.id.with("hv"), resp.hovered(), theme::FAST);
+        ui.painter().rect_filled(rect, 6, row_fill(pal, false, hv));
+        let s = &self.settings.audio_sources[i];
+        let on = s.enabled;
+        let dim = |c: Color32| if on { c } else { theme::fade(c, 0.5) };
+        let at = StripParts::of(rect);
+        let glyph = sound_icon(s);
+        let lead = at.icon;
+        let own = match &s.kind {
+            SourceKind::App { bundle_id, .. } => crate::app_icons::paint(ui, &mut self.app_icons, &bundle_id.clone(), lead),
+            _ => false,
+        };
+        let s = &self.settings.audio_sources[i];
+        if !own {
+            ui.painter().text(lead.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(16.0), dim(pal.text2));
+        }
+        // What's wrong with it: a mark in its top corner, its words on hover.
+        if let Some((text, color)) = status_text(channel.status()).filter(|_| on) {
+            let r = egui::Rect::from_center_size(pos2(rect.right() - 12.0, rect.top() + 14.0), vec2(16.0, 16.0));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, egui_phosphor::regular::WARNING, FontId::proportional(13.0), color(pal));
+            ui.interact(r, resp.id.with("problem"), Sense::hover()).on_hover_text(text);
+        }
+        // Its name, or a box for it while it's renamed (as its row has).
+        let name_rect = at.name;
+        let rename_id = egui::Id::new(("rename_sound_row", &id));
+        let draft_id = rename_id.with("draft");
+        let in_dialog = matches!(&self.sources_view.editing, Some(crate::inspector_ui::Editing::Sound(open)) if *open == id);
+        match ui.data(|d| d.get_temp::<String>(draft_id)).filter(|_| !in_dialog) {
+            Some(mut draft) => {
+                let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(name_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                if name_field(&mut fui, rename_id, &mut draft, theme::font(12.5, W::Medium), name_rect.width()) {
+                    ui.data_mut(|d| d.remove::<String>(draft_id));
+                    self.settings.audio_sources[i].name = draft;
+                } else {
+                    ui.data_mut(|d| d.insert_temp(draft_id, draft));
+                }
+            }
+            None => {
+                if !in_dialog {
+                    forget_name_field(ui, rename_id);
+                }
+                let g = ui.painter().layout_job(crate::ui_kit::single_line_job(&s.name, theme::font(12.5, W::Medium), dim(if s.muted { pal.text2 } else { pal.text }), name_rect.width()));
+                ui.painter().galley(name_rect.center() - g.size() / 2.0, g, pal.text);
+                ui.interact(name_rect, resp.id.with("name"), Sense::hover()).on_hover_text(s.name.clone());
+            }
+        }
+        // Its volume, the fader standing up, mute.
+        let mut action = None;
+        let (left, right) = at.buttons.split_left_right_at_x(at.buttons.center().x);
+        if on {
+            let source = &mut self.settings.audio_sources[i];
+            let state = if source.muted { &meters.input } else { &meters.output };
+            let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(at.fader()));
+            let fresp = fader_vertical(&mut fui, &mut source.volume_db, state, source.muted, at.fader().height(), &source.id);
+            let mut vui = ui.new_child(egui::UiBuilder::new().max_rect(at.value));
+            volume_value_at(&mut vui, &mut source.volume_db, fresp.secondary_clicked(), &source.id, egui::Align::Center);
+            let mut mui = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(left.center(), STRIP_BUTTON)));
+            mute_button(&mut mui, &mut source.muted);
+        } else {
+            ui.painter().text(at.level.center(), Align2::CENTER_CENTER, "Off", theme::font(12.5, W::Regular), pal.text3);
+        }
+        // Volume applies live, even mid-recording.
+        let s = &self.settings.audio_sources[i];
+        channel.set_volume(from_db(s.volume_db), s.muted);
+        channel.set_denoise(s.noise_reduction.into());
+        channel.set_mono(s.mono);
+        let gear_at = if on { right.center() } else { at.buttons.center() };
+        if strip_settings(ui, resp.id.with("gear"), gear_at, "Its settings  (double-click it)") || crate::ui_kit::double_clicked(&resp) {
+            action = Some(CardAction::Settings);
+        }
+        crate::ui_kit::context_menu(&resp, 220.0, |ui| {
+            if let Some(a) = self.sound_menu(ui, i) {
+                action = Some(a);
+            }
+        });
+        action
+    }
+
+    /// One sound source's row (see `sound_rows`): a menu's action, if one
     /// was picked on its right-click.
     fn sound_row(&mut self, ui: &mut egui::Ui, i: usize, now: Instant, dt: f32) -> Option<CardAction> {
         use crate::theme::{self, W};
@@ -962,7 +1321,7 @@ impl App {
         let meters = meters.clone();
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H + 4.0), Sense::click());
         let hv = theme::toggle(ui.ctx(), resp.id.with("hv"), resp.hovered(), theme::FAST);
-        ui.painter().rect_filled(rect, 6, theme::fade(pal.control, hv));
+        ui.painter().rect_filled(rect, 6, row_fill(pal, false, hv));
         let s = &self.settings.audio_sources[i];
         let on = s.enabled;
         let dim = |c: Color32| if on { c } else { theme::fade(c, 0.5) };
@@ -978,6 +1337,28 @@ impl App {
             ui.painter().text(lead.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(16.0), dim(pal.text2));
         }
         let name_w = name_width(rect.width());
+        // Being renamed (Rename in its menu): a box for its name, over its
+        // controls too, till Enter or a click away. Not while its settings
+        // are open: their head has it.
+        let rename_id = egui::Id::new(("rename_sound_row", &id));
+        let draft_id = rename_id.with("draft");
+        let in_dialog = matches!(&self.sources_view.editing, Some(crate::inspector_ui::Editing::Sound(open)) if *open == id);
+        let renaming = ui.data(|d| d.get_temp::<String>(draft_id)).filter(|_| !in_dialog);
+        let mut action = None;
+        if let Some(mut draft) = renaming {
+            let field = egui::Rect::from_min_max(pos2(rect.left() + 32.0, rect.top() + 5.0), pos2(rect.right() - GEAR_ROOM, rect.bottom() - 5.0));
+            let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            if name_field(&mut fui, rename_id, &mut draft, theme::font(13.5, W::Medium), field.width()) {
+                ui.data_mut(|d| d.remove::<String>(draft_id));
+                self.settings.audio_sources[i].name = draft;
+            } else {
+                ui.data_mut(|d| d.insert_temp(draft_id, draft));
+            }
+            return None;
+        }
+        if !in_dialog {
+            forget_name_field(ui, rename_id);
+        }
         // What's wrong with it, on its row: a mark after its name (its words
         // on hover), the name a little shorter for it; the fader keeps its
         // length.
@@ -995,7 +1376,6 @@ impl App {
         // The fader, its value and mute, in what's left of the row (but its
         // settings button's room).
         let controls = egui::Rect::from_min_max(pos2(rect.left() + 36.0 + name_w, rect.top()), pos2(rect.right() - GEAR_ROOM, rect.bottom()));
-        let mut action = None;
         if on {
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(controls).layout(egui::Layout::left_to_right(egui::Align::Center)));
             cui.spacing_mut().item_spacing.x = 6.0;
@@ -1038,10 +1418,18 @@ impl App {
         let has_app_sources = self.settings.audio_sources.iter().any(|s| matches!(s.kind, SourceKind::App { .. }));
         let n = self.settings.audio_sources.len();
         let mut action = None;
-        // Its settings, but in their dialog (whose ⋯ this is).
+        // Its settings, but in their dialog (whose ⋯ this is); its name, in
+        // its row (the dialog's head has it there).
         if self.sources_view.editing.is_none() {
             if Item::new("Settings…").icon(icon::SLIDERS_HORIZONTAL).show(ui).clicked() {
                 action = Some(CardAction::Settings);
+            }
+            let source = &self.settings.audio_sources[i];
+            let named_by = sound_named_by(source);
+            if Item::new("Rename").icon(icon::PENCIL_SIMPLE).enabled(named_by.is_none()).tip_opt(named_by.map(str::to_owned)).show(ui).clicked() {
+                let name = source.name.clone();
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(("rename_sound_row", &source.id)).with("draft"), name));
+                ui.close();
             }
             crate::ui_kit::menu_sep(ui);
         }
@@ -1260,9 +1648,17 @@ impl App {
                 None => {
                     forget_name_field(ui, rename_id);
                     let name = self.settings.audio_sources[i].name.clone();
-                    let r = ui.add(egui::Label::new(theme::text(&name, 16.0, W::Semibold).color(pal.text)).truncate().sense(Sense::click()));
-                    if r.on_hover_text("Click to rename it").on_hover_cursor(egui::CursorIcon::Text).clicked() {
-                        ui.data_mut(|d| d.insert_temp(draft_id, name.clone()));
+                    let named_by = sound_named_by(&self.settings.audio_sources[i]);
+                    let r = ui.add(egui::Label::new(theme::text(&name, 16.0, W::Semibold).color(pal.text)).truncate().sense(if named_by.is_some() { Sense::hover() } else { Sense::click() }));
+                    match named_by {
+                        Some(why) => {
+                            r.on_hover_text(why);
+                        }
+                        None => {
+                            if r.on_hover_text("Click to rename it").on_hover_cursor(egui::CursorIcon::Text).clicked() {
+                                ui.data_mut(|d| d.insert_temp(draft_id, name.clone()));
+                            }
+                        }
                     }
                 }
             });
@@ -1620,7 +2016,7 @@ impl App {
             let mark = egui::pos2(rect.right() - 11.0, rect.center().y);
             ui.painter().text(mark, egui::Align2::CENTER_CENTER, egui_phosphor::regular::LOCK_SIMPLE, egui::FontId::proportional(12.0), ink);
         }
-        let tip = if locked { format!("Locked while {}: the video's size is set when the capture starts", self.rec_state.words()) } else { "The video's size and frame rate: click to change them".to_owned() };
+        let tip = if locked { format!("Locked while {}: the video's size is set when the capture starts", self.rec_state.words()) } else { "The video's size and frame rate: click to change how your video looks".to_owned() };
         if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.sources_view.editing = Some(crate::inspector_ui::Editing::Video);
         }
@@ -1771,7 +2167,7 @@ impl App {
                 let (_, c) = l.row(Row::new("Aspect ratio"), |ui| {
                     let now = crate::ui_kit::size_field_keeps(ui.ctx(), "screen_crop").map(crate::ui_kit::ratio_of);
                     let from = crate::ui_kit::ratio_of(w as f64 / h.max(1) as f64);
-                    match crate::ui_kit::ratio_field(ui, "screen_crop_ratio", ("Any", ""), now, from) {
+                    match crate::ui_kit::ratio_field(ui, "screen_crop_ratio", 150.0, ("Any", ""), now, from) {
                         Some(None) => crate::ui_kit::set_size_field_keeps(ui.ctx(), "screen_crop", None),
                         Some(Some([aw, ah])) => {
                             crate::ui_kit::set_size_field_keeps(ui.ctx(), "screen_crop", Some(aw as f64 / ah as f64));
@@ -2333,6 +2729,16 @@ impl Route {
     }
 }
 
+/// Why a sound source can't be given a name of its own, if it can't: one
+/// that's a video source's sound is named after it, always.
+pub(crate) fn sound_named_by(s: &AudioSourceCfg) -> Option<&'static str> {
+    match s.kind {
+        SourceKind::Video { .. } => Some("Named after its video source: rename that one"),
+        SourceKind::App { .. } if s.window.is_some() => Some("Named after its window source: rename that one"),
+        _ => None,
+    }
+}
+
 /// A name edited in place: focused as it opens (once: taking the focus
 /// back every frame left no way out of it). Enter or clicking away keeps
 /// what's typed, trimmed; Esc, or leaving it empty, puts back what it was.
@@ -2514,7 +2920,7 @@ fn db_step(db: f32, steps: i64, fine: bool) -> f32 {
 /// and a tick marks 0 dB. Drag the knob, or anywhere on the track (Shift:
 /// finer); clicked, ← and → step it a dB (Shift: a tenth); double-click for
 /// 0 dB. A right-click on it types one (see [`volume_value`]).
-fn fader(ui: &mut egui::Ui, db: &mut f32, state: &MeterState, dimmed: bool, width: f32, id: &str) -> egui::Response {
+pub(crate) fn fader(ui: &mut egui::Ui, db: &mut f32, state: &MeterState, dimmed: bool, width: f32, id: &str) -> egui::Response {
     let pal = crate::theme::pal(ui);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::click_and_drag());
     let track = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 7.0), egui::pos2(rect.right(), rect.top() + 15.0));
@@ -2556,7 +2962,8 @@ fn fader(ui: &mut egui::Ui, db: &mut f32, state: &MeterState, dimmed: bool, widt
     }
     // Lit while it has the keys too.
     let hv = crate::theme::toggle(ui.ctx(), egui::Id::new(("fader_hv", id)), resp.hovered() || resp.dragged() || resp.has_focus(), crate::theme::FAST);
-    let x = crate::theme::value(ui.ctx(), egui::Id::new(("fader_x", id)), track.left() + track.width() * pos(*db) - rect.left(), if resp.dragged() { 0.0 } else { crate::theme::FAST }) + rect.left();
+    // Sliding along the track, not with it (a section dragged wider).
+    let x = track.left() + track.width() * crate::theme::value(ui.ctx(), egui::Id::new(("fader_x", id)), pos(*db), if resp.dragged() { 0.0 } else { crate::theme::FAST });
     let knob = egui::Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(8.0 + 2.0 * hv, 20.0));
     let shadow = egui::Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha(110) };
     ui.painter().add(shadow.as_shape(knob, 3));
@@ -2564,10 +2971,88 @@ fn fader(ui: &mut egui::Ui, db: &mut f32, state: &MeterState, dimmed: bool, widt
     resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text("Volume: drag the knob, or click it and use ← → (Shift: finer). Double-click for 0 dB, right-click to type one")
 }
 
+/// How far past its track's ends a fader standing up reaches, for its knob.
+const FADER_END: f32 = 6.0;
+
+/// [`fader`] standing up, `height` tall: louder upward. Drag the knob, or
+/// anywhere on the track (Shift: finer); clicked, ↑ and ↓ step it a dB
+/// (Shift: a tenth); double-click for 0 dB.
+fn fader_vertical(ui: &mut egui::Ui, db: &mut f32, state: &MeterState, dimmed: bool, height: f32, id: &str) -> egui::Response {
+    let pal = crate::theme::pal(ui);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, height), Sense::click_and_drag());
+    let track = egui::Rect::from_min_max(egui::pos2(rect.center().x - 4.0, rect.top() + FADER_END), egui::pos2(rect.center().x + 4.0, rect.bottom() - FADER_END));
+    let pos = |d: f32| ((d - FADER_MIN_DB) / (FADER_MAX_DB - FADER_MIN_DB)).clamp(0.0, 1.0);
+    meter::fader_meter_vertical(ui.painter(), track, state, dimmed, |d| track.bottom() - track.height() * pos(d), pal);
+    let zero = track.bottom() - track.height() * pos(0.0);
+    ui.painter().hline(rect.left() + 4.0..=rect.right() - 4.0, zero, egui::Stroke::new(1.0, crate::theme::fade(pal.text3, 0.5)));
+    let raw_key = egui::Id::new(("fader_raw", id));
+    let fine = ui.input(|i| i.modifiers.shift);
+    let raw = if resp.drag_started() {
+        resp.interact_pointer_pos().map(|p| FADER_MIN_DB + ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0) * (FADER_MAX_DB - FADER_MIN_DB))
+    } else if resp.dragged() {
+        let was = ui.data(|d| d.get_temp::<f32>(raw_key)).unwrap_or(*db);
+        Some(was - resp.drag_delta().y / track.height() * (FADER_MAX_DB - FADER_MIN_DB) * if fine { 0.2 } else { 1.0 })
+    } else {
+        None
+    };
+    if let Some(raw) = raw {
+        ui.data_mut(|d| d.insert_temp(raw_key, raw));
+        let mut v = raw.clamp(FADER_MIN_DB, FADER_MAX_DB);
+        if !fine && v.abs() < 0.6 {
+            v = 0.0;
+        }
+        *db = (v * 10.0).round() / 10.0;
+    }
+    if crate::ui_kit::double_clicked(&resp) {
+        *db = 0.0;
+    }
+    if let Some((steps, fine)) = up_down_keys(ui, &resp) {
+        *db = db_step(*db, steps, fine);
+    }
+    let hv = crate::theme::toggle(ui.ctx(), egui::Id::new(("fader_hv", id)), resp.hovered() || resp.dragged() || resp.has_focus(), crate::theme::FAST);
+    let y = track.bottom() - track.height() * crate::theme::value(ui.ctx(), egui::Id::new(("fader_y", id)), pos(*db), if resp.dragged() { 0.0 } else { crate::theme::FAST });
+    let knob = egui::Rect::from_center_size(egui::pos2(rect.center().x, y), egui::vec2(20.0, 8.0 + 2.0 * hv));
+    let shadow = egui::Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha(110) };
+    ui.painter().add(shadow.as_shape(knob, 3));
+    ui.painter().rect_filled(knob, 3, Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::ResizeVertical).on_hover_text("Volume: drag the knob, or click it and use ↑ ↓ (Shift: finer). Double-click for 0 dB, right-click to type one")
+}
+
+/// ↑ and ↓ on a fader standing up that has the keys (clicked, it takes
+/// them): how many steps (up is more), and whether Shift's held for fine
+/// ones. As `transport::arrow_keys` has ← and →.
+fn up_down_keys(ui: &egui::Ui, fader: &egui::Response) -> Option<(i64, bool)> {
+    if (fader.clicked() || fader.drag_started()) && !fader.has_focus() {
+        fader.request_focus();
+    }
+    if !fader.has_focus() {
+        return None;
+    }
+    ui.memory_mut(|m| m.set_focus_lock_filter(fader.id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
+    let mut d = 0;
+    let shift = ui.input_mut(|i| {
+        let shift = i.modifiers.shift;
+        let mods = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        for (key, sign) in [(egui::Key::ArrowDown, -1), (egui::Key::ArrowUp, 1)] {
+            while i.consume_key(mods, key) {
+                d += sign;
+            }
+        }
+        shift
+    });
+    (d != 0).then_some((d, shift))
+}
+
 /// A source's volume, shown, and typed over on a click (or a right-click,
 /// or `start`: one on its fader). Enter or clicking away sets it, Esc
 /// leaves it as it was.
-fn volume_value(ui: &mut egui::Ui, db: &mut f32, start: bool, id: &str) {
+pub(crate) fn volume_value(ui: &mut egui::Ui, db: &mut f32, start: bool, id: &str) {
+    volume_value_at(ui, db, start, id, egui::Align::Max);
+}
+
+/// [`volume_value`], its number at the end of its box (`Max`) or in the
+/// middle of it.
+fn volume_value_at(ui: &mut egui::Ui, db: &mut f32, start: bool, id: &str, align: egui::Align) {
     use crate::theme::{self, W};
     let pal = theme::pal(ui);
     let key = egui::Id::new(("volume_typing", id));
@@ -2582,7 +3067,9 @@ fn volume_value(ui: &mut egui::Ui, db: &mut f32, start: bool, id: &str) {
         None => {
             let hv = theme::toggle(ui.ctx(), resp.id.with("hv"), resp.hovered(), theme::FAST);
             ui.painter().rect_filled(r, 4, theme::fade(pal.sel, hv));
-            ui.painter().text(r.right_center() - egui::vec2(6.0, 0.0), egui::Align2::RIGHT_CENTER, db_text(*db), theme::font(12.5, W::Medium), theme::mix(pal.text2, pal.text, hv));
+            let within = r.shrink2(egui::vec2(6.0, 0.0));
+            let anchor = egui::Align2([align, egui::Align::Center]);
+            ui.painter().text(anchor.pos_in_rect(&within), anchor, db_text(*db), theme::font(12.5, W::Medium), theme::mix(pal.text2, pal.text, hv));
             resp.on_hover_cursor(egui::CursorIcon::Text).on_hover_text("Click to type a volume");
         }
         Some(text) => {
@@ -2781,6 +3268,121 @@ fn preview_message(p: &egui::Painter, rect: egui::Rect, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::SourcesLayout;
+
+    fn window(w: f32, h: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(56.0, 0.0), egui::vec2(w, h))
+    }
+
+    /// The sections meet edge to edge and fill the page, whatever the
+    /// window's size and however they were left: never one too small to
+    /// use, nor one past the page.
+    #[test]
+    fn sections_fill_any_window() {
+        let left = [None, Some(0.0), Some(260.0), Some(5000.0)];
+        for (w, h) in [(504.0, 380.0), (748.0, 500.0), (830.0, 600.0), (1100.0, 700.0), (2500.0, 1400.0)] {
+            for scenes in left {
+                for under in left {
+                    for layers in left {
+                        let (page, kept) = (window(w, h), SourcesLayout { scenes, under, layers });
+                        let s = Sections::of(page, &kept, under.unwrap_or(300.0), under.is_none());
+                        let what = format!("{w}×{h}, {kept:?}: {s:?}");
+                        let edge = s.scenes.map_or(page.left(), |r| r.right());
+                        assert_eq!((s.head.left(), s.head.right()), (edge, page.right()), "{what}");
+                        assert_eq!((s.preview.top(), s.preview.x_range()), (s.head.bottom(), s.head.x_range()), "{what}");
+                        assert_eq!((s.layers.left_top(), s.layers.bottom()), (s.preview.left_bottom(), page.bottom()), "{what}");
+                        match s.sound {
+                            Some(sound) => {
+                                assert_eq!((sound.left_top(), sound.max), (s.layers.right_top(), page.max), "{what}");
+                                assert!(s.layers.width() >= LAYERS_LEAST && sound.width() >= SOUND_LEAST, "{what}");
+                            }
+                            None => assert!(s.layers.right() == page.right() && w < 760.0, "{what}"),
+                        }
+                        assert!(s.layers.height() >= UNDER_LEAST && s.preview.height() >= PREVIEW_LEAST.min(h - 56.0 - UNDER_LEAST), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Till they're dragged: the scenes as wide as the other pages' panels,
+    /// what's under the preview as tall as fits it, up to a share.
+    #[test]
+    fn sections_start_fitted() {
+        let page = window(1100.0, 700.0);
+        let of = |under: f32| Sections::of(page, &SourcesLayout::default(), under, true);
+        assert_eq!(of(200.0).scenes.unwrap().width(), crate::library_view::PANEL_W);
+        assert_eq!(of(200.0).layers.height(), 200.0);
+        assert_eq!(of(900.0).layers.height(), (644.0 * UNDER_SHARE).round(), "a long list scrolls");
+        // Dragged, it's as tall as asked for.
+        let dragged = Sections::of(page, &SourcesLayout { under: Some(400.0), ..Default::default() }, 400.0, false);
+        assert_eq!(dragged.layers.height(), 400.0);
+    }
+
+    /// The line between two sections goes where it's dragged to, kept as
+    /// far from the pointer as it was taken hold of, in the same frame; a
+    /// double-click has them fitted again.
+    #[test]
+    fn a_line_follows_the_pointer() {
+        use crate::ui_kit::{Split, split_line, split_moved};
+        use egui::{Event, PointerButton, pos2};
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("line");
+        let mut at = 200.0;
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>, dt: f64| {
+            time += dt;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))), time: Some(time), events, ..Default::default() };
+            let mut did = Split::Nothing;
+            ctx.run_ui(input, |ui| {
+                let now = split_moved(ui.ctx(), id);
+                if now != Split::Nothing {
+                    did = now;
+                }
+                if let Split::To(x) = now {
+                    at = x;
+                }
+                split_line(ui, id, pos2(at, 0.0), pos2(at, 400.0), "");
+            })
+            .textures_delta
+            .clear();
+            (did, at)
+        };
+        let button = |x: f32, pressed| Event::PointerButton { pos: pos2(x, 90.0), button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let to = |x: f32| Event::PointerMoved(pos2(x, 90.0));
+        frame(Vec::new(), 0.1);
+        frame(vec![to(202.0)], 0.1);
+        frame(vec![button(202.0, true)], 0.1);
+        assert_eq!(frame(vec![to(252.0)], 0.1), (Split::To(250.0), 250.0), "2 to the right of it, still");
+        assert_eq!(frame(vec![to(132.0)], 0.1), (Split::To(130.0), 130.0));
+        frame(vec![button(132.0, false)], 0.1);
+        assert_eq!(frame(vec![to(300.0)], 0.1), (Split::Nothing, 130.0), "let go of");
+        // Twice on it.
+        frame(vec![to(130.0)], 1.0);
+        frame(vec![button(130.0, true)], 0.05);
+        frame(vec![button(130.0, false)], 0.05);
+        frame(vec![button(130.0, true)], 0.05);
+        assert_eq!(frame(vec![button(130.0, false)], 0.05).0, Split::Fit);
+    }
+
+    /// Every strip's parts are in its middle and on the same lines, and
+    /// none run into another, down to the shortest it gets.
+    #[test]
+    fn a_strips_parts_line_up() {
+        for h in [STRIP_LEAST, STRIP_H, 700.0] {
+            for w in [*STRIP_W.start(), *STRIP_W.end()] {
+                let strip = egui::Rect::from_min_size(egui::pos2(300.0, 40.0), egui::vec2(w, h));
+                let p = StripParts::of(strip);
+                for r in [p.icon, p.name, p.value, p.level, p.fader(), p.buttons] {
+                    assert_eq!(r.center().x, strip.center().x);
+                    assert!(strip.contains_rect(r), "{r:?} in {strip:?}");
+                }
+                assert!(p.icon.bottom() <= p.name.top() && p.name.bottom() <= p.value.top());
+                assert!(p.value.bottom() <= p.fader().top() && p.fader().bottom() <= p.buttons.top());
+                assert!(p.level.height() >= 50.0);
+            }
+        }
+    }
 
     /// A name field being edited, frame by frame, with what was pressed.
     struct Field {

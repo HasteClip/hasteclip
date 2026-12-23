@@ -1630,6 +1630,12 @@ impl App {
         self.toast_action(icon::CLOUD, format!("Removed {what} from the cloud. {stays}{unsafe_now}{links}"), "Undo", crate::shell::ToastAction::Restore(ids));
     }
 
+    /// Whether clips are on their way to the cloud only (see
+    /// [`Self::keep_only_in_cloud`]).
+    pub(crate) fn leaving_for_cloud(&self) -> bool {
+        self.cloud.removing.is_some()
+    }
+
     /// Free the room these clips take here, keeping them in the library from
     /// the cloud: once the server says, now, that it has them as they are
     /// here.

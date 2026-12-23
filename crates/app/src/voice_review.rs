@@ -172,7 +172,7 @@ fn to_preview(audio: &[f32], gain: f32) -> Vec<f32> {
 }
 
 fn when(s: &Sample) -> String {
-    chrono::DateTime::from_timestamp(s.meta.at, 0).map(|t| t.with_timezone(&chrono::Local).format("%d %b %H:%M").to_string()).unwrap_or_default()
+    chrono::DateTime::from_timestamp(s.meta.at, 0).map(|t| t.with_timezone(&chrono::Local)).map(|t| format!("{} {}", t.format("%d %b"), crate::clock::hm(&t))).unwrap_or_default()
 }
 
 impl App {

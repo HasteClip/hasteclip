@@ -16,6 +16,8 @@ use std::sync::mpsc::{self, Receiver};
 use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use media::{ClipInfo, Edit};
 
+use crate::settings::ExportKept;
+
 use crate::filmstrip::Filmstrip;
 use crate::handoff::{Handoff, Kept};
 use crate::player::Player;
@@ -170,6 +172,9 @@ struct Ready {
     /// The recording the edit is of (the original, once it's been edited),
     /// in bytes: what Save ▾'s ways to free up space free.
     original_bytes: u64,
+    /// The clip's own file's size, which the export settings say what
+    /// saving comes to next to (the original's, never edited).
+    clip_bytes: Option<u64>,
     /// "Save and delete the original?" is asked.
     confirm_delete_original: bool,
     /// "Save as new clip" dialog: the name being typed, and any problem with it.
@@ -294,17 +299,20 @@ pub struct Editor {
     /// What the player handed over, until the clip has loaded; then what's
     /// kept, to hand back.
     handoff: Handoff,
+    /// How a clip never edited is exported: as the last edit saved was.
+    output: ExportKept,
 }
 
 impl Editor {
     /// Edit the clip at `clip`. An edited clip is decoded from its original, so
     /// every earlier decision can still be changed. Opened from the player:
-    /// `from` where it was, with what it handed over.
-    pub fn open(ctx: &egui::Context, clip: &Path, preview_share: Option<f32>, snap: bool, from: Option<Resume>, mut handoff: Handoff) -> Self {
+    /// `from` where it was, with what it handed over. A clip never edited
+    /// starts with `output`'s export settings (the last edit saved's).
+    pub fn open(ctx: &egui::Context, clip: &Path, preview_share: Option<f32>, snap: bool, from: Option<Resume>, mut handoff: Handoff, output: ExportKept) -> Self {
         let target = EditTarget::of(clip);
         let state = if handoff.kept.info(&target.source).is_some() {
             match load(&target.source, &mut handoff.kept) {
-                Ok(l) => State::Ready(Box::new(Ready::new(ctx, &target, l, snap, from, &mut handoff))),
+                Ok(l) => State::Ready(Box::new(Ready::new(ctx, &target, l, snap, from, &mut handoff, output))),
                 Err(e) => {
                     handoff.let_go();
                     State::Failed(COULDNT_OPEN, e)
@@ -322,7 +330,7 @@ impl Editor {
             });
             State::Loading(rx)
         };
-        Self { target, state, preview_share, snap, from, handoff }
+        Self { target, state, preview_share, snap, from, handoff, output }
     }
 
     /// Edit `clip`, only in the cloud as `id`: the editor opens at once and
@@ -331,10 +339,10 @@ impl Editor {
     /// where it was, for the editor to open there, or the player to be
     /// back there; paused, as nothing starts playing by itself after the
     /// wait.
-    pub fn downloading(clip: &Path, id: &str, preview_share: Option<f32>, snap: bool, from: Option<Resume>) -> Self {
+    pub fn downloading(clip: &Path, id: &str, preview_share: Option<f32>, snap: bool, from: Option<Resume>, output: ExportKept) -> Self {
         let target = EditTarget::of(clip);
         let from = from.map(|r| Resume { playing: false, ..r });
-        Self { target, state: State::Downloading { id: id.to_owned(), last: None }, preview_share, snap, from, handoff: Handoff::default() }
+        Self { target, state: State::Downloading { id: id.to_owned(), last: None }, preview_share, snap, from, handoff: Handoff::default(), output }
     }
 
     /// The cloud clip it's waiting for, while that's coming down.
@@ -348,7 +356,7 @@ impl Editor {
     /// The clip it waited for is on this computer, as `clip`: it's read as
     /// any clip is.
     pub fn arrived(&mut self, ctx: &egui::Context, clip: &Path) {
-        *self = Self::open(ctx, clip, self.preview_share, self.snap, self.from, Handoff::default());
+        *self = Self::open(ctx, clip, self.preview_share, self.snap, self.from, Handoff::default(), self.output);
     }
 
     /// The clip it waited for couldn't be downloaded (`e` says why).
@@ -395,7 +403,7 @@ impl Editor {
             }
             // Still in the cloud: it's read once it's here, as it's named then.
             State::Downloading { .. } => {}
-            _ => *self = Self::open(ctx, to, self.preview_share, self.snap(), self.from, Handoff::default()),
+            _ => *self = Self::open(ctx, to, self.preview_share, self.snap(), self.from, Handoff::default(), self.output),
         }
     }
 
@@ -447,7 +455,7 @@ impl Editor {
             if let Ok((result, kept)) = rx.try_recv() {
                 self.handoff.kept = kept;
                 self.state = match result {
-                    Ok(l) => State::Ready(Box::new(Ready::new(ui.ctx(), &self.target, l, self.snap, self.from, &mut self.handoff))),
+                    Ok(l) => State::Ready(Box::new(Ready::new(ui.ctx(), &self.target, l, self.snap, self.from, &mut self.handoff, self.output))),
                     Err(e) => {
                         self.handoff.let_go();
                         State::Failed(COULDNT_OPEN, e)
@@ -555,9 +563,12 @@ fn downloading_ui(ui: &mut egui::Ui, rect: Rect, coming: Option<&Coming>) {
 }
 
 impl Ready {
-    fn new(ctx: &egui::Context, target: &EditTarget, l: Loaded, snap: bool, from: Option<Resume>, handoff: &mut Handoff) -> Self {
+    fn new(ctx: &egui::Context, target: &EditTarget, l: Loaded, snap: bool, from: Option<Resume>, handoff: &mut Handoff, output: ExportKept) -> Self {
         let source = &target.source;
-        let mut edit = store::load_edit(target).unwrap_or_else(|| Edit::new(&l.info));
+        // Never edited: exported as the last edit was (its size, frame rate,
+        // sound), what it'd be set to again. Nothing that's only this
+        // clip's (its crop).
+        let mut edit = store::load_edit(target).unwrap_or_else(|| Edit { output: crate::export_ui::recall(&l.info, &output), ..Edit::new(&l.info) });
         // Sidecar from an older layout or a hand-edited file: make it fit.
         if edit.tracks.len() != l.pcm.len() {
             edit.tracks = Edit::new(&l.info).tracks;
@@ -611,6 +622,7 @@ impl Ready {
             view: (0.0, full),
             confirm_discard: false,
             original_bytes: std::fs::metadata(source).map(|m| m.len()).unwrap_or(0),
+            clip_bytes: std::fs::metadata(&target.clip).map(|m| m.len()).ok(),
             confirm_delete_original: false,
             save_as: None,
             rename_requested: false,
@@ -790,7 +802,7 @@ impl Ready {
             let export = if narrow {
                 Btn::icon(Kind::Ghost, icon::SLIDERS_HORIZONTAL).id("export_btn").tip(format!("Export settings: {summary}")).show(ui)
             } else {
-                Btn::ghost(summary).with_icon(icon::SLIDERS_HORIZONTAL).trail(icon::CARET_DOWN).id("export_btn").tip("Export settings: a crop, resolution, frame rate, quality, a size to fit under, sound tracks").show(ui)
+                Btn::ghost(summary).with_icon(icon::SLIDERS_HORIZONTAL).trail(icon::CARET_DOWN).id("export_btn").tip("Export settings: a crop, resolution, frame rate, quality, a size limit, sound tracks").show(ui)
             };
             if export.clicked() {
                 self.export_open = !self.export_open;
@@ -807,13 +819,17 @@ impl Ready {
             let dropdown_open = egui::Popup::is_any_open(ui.ctx());
             let before = self.edit.output;
             let mut crop_on_picture = false;
+            // The room under the button, less the popover's gap and margins
+            // and a little above the window's edge.
+            let room = ui.ctx().content_rect().bottom() - export.rect.bottom() - 6.0 - 2.0 * 14.0 - 12.0;
+            let sizes = (self.clip_bytes, original_bytes);
             let shown = egui::Popup::from_response(&export)
                 .open_bool(&mut self.export_open)
                 .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
                 .align(egui::RectAlign::BOTTOM_END)
                 .gap(6.0)
                 .frame(crate::ui_kit::pop_frame(ui).inner_margin(egui::Margin::same(14)))
-                .show(|ui| crate::export_ui::ui(ui, &self.info, &mut self.edit, &mut crop_on_picture));
+                .show(|ui| crate::export_ui::ui(ui, &self.info, &mut self.edit, sizes, room, &mut crop_on_picture));
             if shown.is_some_and(|r| r.response.clicked_elsewhere()) && !dropdown_open && !export.clicked() {
                 self.export_open = false;
             }
@@ -2986,12 +3002,11 @@ fn silent_tracks(pcm: &media::pcm::Pcm) -> Vec<bool> {
 }
 
 /// How far each sound lane should show (1, or 0: folded away), from which
-/// tracks are silent all through. A clip with no sound on any track keeps
-/// every lane (there'd be nothing left to show it has sound tracks at all),
-/// and so does the lane `held` (its volume being dragged).
+/// tracks are silent all through: also when all of them are, as in a clip
+/// saved with every sound muted (kept, they were lanes whose volume did
+/// nothing). The lane `held` stays (its volume being dragged).
 fn fold_targets(silent: &[bool], held: Option<usize>) -> Vec<f32> {
-    let any_sound = silent.iter().any(|s| !s);
-    silent.iter().enumerate().map(|(i, &s)| if s && any_sound && held != Some(i) { 0.0 } else { 1.0 }).collect()
+    silent.iter().enumerate().map(|(i, &s)| if s && held != Some(i) { 0.0 } else { 1.0 }).collect()
 }
 
 /// How the editor's height splits between the picture and, under the
@@ -3449,7 +3464,7 @@ mod split_tests {
     #[test]
     fn silent_lanes_fold_away() {
         assert_eq!(fold_targets(&[false, true, true, false], None), [1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(fold_targets(&[true, true], None), [1.0, 1.0], "no sound anywhere");
+        assert_eq!(fold_targets(&[true, true], None), [0.0, 0.0], "no sound anywhere");
         assert_eq!(fold_targets(&[false, true], Some(1)), [1.0, 1.0], "held");
         assert_eq!(fold_targets(&[], None), Vec::<f32>::new());
     }
@@ -3534,7 +3549,7 @@ mod downloading_tests {
         crate::theme::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0));
         let clip = std::env::temp_dir().join("hc-only-in-the-cloud").join("Clutch.mp4");
-        let mut ed = Editor::downloading(&clip, "cloud-id", None, true, None);
+        let mut ed = Editor::downloading(&clip, "cloud-id", None, true, None, ExportKept::default());
         assert_eq!(ed.downloading_id(), Some("cloud-id"));
         let mut frame = |coming: &Coming, events: Vec<egui::Event>| {
             let raw = egui::RawInput { screen_rect: Some(screen), max_texture_side: Some(8192), events, ..Default::default() };
@@ -3566,13 +3581,13 @@ mod downloading_tests {
     /// It couldn't come down: the editor says so, and why.
     #[test]
     fn says_why_it_didnt_come() {
-        let mut ed = Editor::downloading(Path::new("/nowhere/Clutch.mp4"), "cloud-id", None, true, None);
+        let mut ed = Editor::downloading(Path::new("/nowhere/Clutch.mp4"), "cloud-id", None, true, None, ExportKept::default());
         ed.not_downloaded("HasteClip's server can't be reached. Check your connection".into());
         assert_eq!(ed.downloading_id(), None);
         assert!(matches!(&ed.state, State::Failed("Couldn't download this clip", e) if e.starts_with("HasteClip's server")));
         // Back in the player, it's where it was, paused (it was a while ago).
         let from = Resume { at: 12.5, playing: true };
-        let ed = Editor::downloading(Path::new("/nowhere/Clutch.mp4"), "cloud-id", None, true, Some(from));
+        let ed = Editor::downloading(Path::new("/nowhere/Clutch.mp4"), "cloud-id", None, true, Some(from), ExportKept::default());
         assert!(ed.resume().is_some_and(|r| r.at == 12.5 && !r.playing));
     }
 }

@@ -980,11 +980,11 @@ pub(crate) struct MixInput {
 pub(crate) struct TrackBlock {
     pub frame: i64,
     pub pcm: Vec<f32>,
-    /// What it was made from was silent: exact zeros from its sources (an
-    /// app that doesn't run, a device that sends nothing, or no source in
-    /// it), before their volume and mute. Not a level: the faintest noise
-    /// isn't silent. A clip leaves out a track that's silent all through
-    /// (see `crate::writer`).
+    /// Nothing in it: exact zeros from its sources (an app that doesn't run,
+    /// a device that sends nothing, or no source in it), or the source
+    /// muted. Not a level: the faintest noise isn't silent. A clip leaves
+    /// out a track that's silent all through (see `crate::writer`): a sound
+    /// muted all that time isn't in it, rather than there and never heard.
     pub silent: bool,
 }
 
@@ -1262,10 +1262,11 @@ impl Mixing {
             let (mut mix_silent, mut rest_silent, mut clip_rest_silent) = (true, true, true);
             for input in &mut self.inputs {
                 let mut block = input.mix.feed.take(*from, n);
-                // Before its volume and mute: one muted keeps its track.
-                let silent = block.iter().all(|f| f[0] == 0.0 && f[1] == 0.0);
                 // Ramp to the new volume across the block so fader moves don't click.
                 let target_gain = input.mix.channel.effective_gain();
+                // Muted all through it, or nothing came.
+                let muted = input.gain == 0.0 && target_gain == 0.0;
+                let silent = muted || block.iter().all(|f| f[0] == 0.0 && f[1] == 0.0);
                 for (k, f) in block.iter_mut().enumerate() {
                     let g = input.gain + (target_gain - input.gain) * (k + 1) as f32 / n as f32;
                     f[0] *= g;
@@ -1849,8 +1850,8 @@ mod tests {
     /// A source added while clipping with a track started for it: its
     /// sound goes on that track from where the mix is, and into the mix; in
     /// the recording's rest track (a recording begun before hasn't that
-    /// track), not the clip's. Each block says whether its sources were
-    /// silent, before volume and mute: a muted source's track isn't.
+    /// track), not the clip's. Each block says whether there's anything in
+    /// it: while its source is muted there isn't, so a clip leaves it out.
     #[test]
     fn a_source_added_with_a_track_of_its_own() {
         let clock = clock_at_zero();
@@ -1871,18 +1872,22 @@ mod tests {
         input.track = Some(OwnTrack { tx: mic_tx, late: true });
         live.channel("mic").set_volume(1.0, true);
         mixer.change(MixChange::Add(input));
-        mic.push(1001.0, &steady(0.5, 1.0), 2);
+        mic.push(1001.0, &steady(0.5, 2.0), 2);
         mixer.mix(2.25, false);
         let mic_blocks: Vec<TrackBlock> = mic_track.try_iter().collect();
         assert_eq!(mic_blocks[0].frame, frame(1.0) as i64, "from where the mix was");
-        assert!(mic_blocks.iter().all(|b| !b.silent), "muted, but not silent");
-        assert!(mic_blocks.iter().all(|b| b.pcm.iter().all(|s| *s == 0.0)), "muted");
+        assert!(mic_blocks.iter().all(|b| b.silent && b.pcm.iter().all(|s| *s == 0.0)), "muted: nothing in it");
+        // Unmuted, there is, from the first block (its volume coming up).
+        live.channel("mic").set_volume(1.0, false);
+        mixer.mix(3.25, false);
+        let mic_blocks: Vec<TrackBlock> = mic_track.try_iter().collect();
+        assert!(mic_blocks.iter().all(|b| !b.silent && b.pcm.iter().any(|s| *s != 0.0)), "unmuted");
         assert!(game_track.try_iter().all(|b| b.silent), "the game's app doesn't run");
         let silent = |rx: &Receiver<TrackBlock>| rx.try_iter().map(|b| (b.frame, b.silent)).collect::<Vec<_>>();
         let (rest, clip_rest) = (silent(&rest), silent(&clip_rest));
-        assert!(rest.iter().all(|(f, s)| *s == (*f < frame(1.0) as i64)), "the mic in the recording's rest track: {rest:?}");
+        assert!(rest.iter().all(|(f, s)| *s == (*f < frame(2.0) as i64)), "the mic in the recording's rest track, once it's heard: {rest:?}");
         assert!(clip_rest.iter().all(|(_, s)| *s), "not in the clip's: it has a track of its own");
-        assert!(mix.try_iter().all(|b| b.silent == (b.frame < frame(1.0) as i64)));
+        assert!(mix.try_iter().all(|b| b.silent == (b.frame < frame(2.0) as i64)));
     }
 
     /// A source taken out while mixing (its capture stopped when the mix is

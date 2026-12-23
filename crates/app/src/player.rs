@@ -260,6 +260,8 @@ struct Shared {
     /// editor), as `f32` bits: applied to what's heard after the meters, so
     /// they show the edit's own levels.
     listen: AtomicU32,
+    /// At another speed, the sound at its own pitch (see [`Scrub::next`]).
+    keep_pitch: AtomicBool,
     /// The stretches cut out of the clip, which playing jumps over.
     skips: Mutex<Vec<Skip>>,
     /// Frames played before their sound was decoded (silent), for the debug
@@ -313,6 +315,7 @@ impl Shared {
             output_error: Mutex::new(None),
             speed: AtomicU32::new(1.0f32.to_bits()),
             listen: AtomicU32::new(1.0f32.to_bits()),
+            keep_pitch: AtomicBool::new(false),
             skips: Mutex::new(Vec::new()),
             unheard: AtomicU64::new(0),
         }
@@ -466,6 +469,18 @@ fn past_cuts(skips: &[Skip], from: f64, by: f64) -> f64 {
 /// [`uptime`] in µs.
 fn uptime_us() -> f64 {
     uptime() * 1e6
+}
+
+/// When a player last put sound out on the speakers ([`uptime`] in ms, 0:
+/// never), after the volume and mute: what HasteClip plays itself.
+static LAST_HEARD_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a clip played by HasteClip was heard on the speakers in the last
+/// `secs`: a microphone near them, or a "microphone" that's really what the
+/// computer plays (an audio interface's loopback), hears it too.
+pub fn heard_lately(secs: f64) -> bool {
+    let at = LAST_HEARD_MS.load(Ordering::Relaxed);
+    at != 0 && uptime() * 1000.0 - (at as f64) < secs * 1000.0
 }
 
 pub struct Player {
@@ -1209,6 +1224,12 @@ impl Player {
         if let Ok(mut m) = self.shared.mix.lock() {
             m.tracks = gains;
         }
+    }
+
+    /// At a speed other than 1, whether the sound keeps its own pitch
+    /// (stretched) rather than going up or down with it.
+    pub fn set_keep_pitch(&self, on: bool) {
+        self.shared.keep_pitch.store(on, Ordering::Relaxed);
     }
 
     /// How loud you listen, 0 (muted) to 1: the mix as it is, quieter.
@@ -2193,6 +2214,26 @@ impl Scrub {
         self.prev = Some(start);
     }
 
+    /// One output frame playing at another speed at the sound's own pitch:
+    /// the slices taken where the playhead (`target`, source frames) is as
+    /// each is made, which at a steady speed is a time stretch (WSOLA), the
+    /// same as scrubbing. Fades in from a start. With its master (left,
+    /// right); each track's level is in `track_peak` (as the last slice).
+    fn next(&mut self, pcm: &Pcm, tracks: &[TrackEdit], target: usize) -> (f32, f32) {
+        self.frac += PREVIEW_RATE as f64 / self.rate;
+        while self.frac >= 1.0 {
+            self.frac -= 1.0;
+            if self.made.is_empty() {
+                self.make(pcm, tracks, target);
+            }
+            self.a = self.b;
+            self.b = self.made.pop_front().unwrap_or((0.0, 0.0));
+        }
+        self.level += (1.0 - self.level) / (Self::FADE * self.rate);
+        let (f, g) = (self.frac as f32, self.level as f32);
+        ((self.a.0 + (self.b.0 - self.a.0) * f) * g, (self.a.1 + (self.b.1 - self.a.1) * f) * g)
+    }
+
     /// Fill `out` following the playhead at `target` (source frames); `active`
     /// false fades out. Returns the master's (peak, rms) and each track's.
     fn render(&mut self, out: &mut [f32], channels: usize, pcm: &Pcm, tracks: &[TrackEdit], target: f64, active: bool) -> (f32, f32, Vec<(f32, f32)>) {
@@ -2331,6 +2372,7 @@ fn start_audio(shared: Arc<Shared>, errors: impl FnMut(cpal::Error) + Send + 'st
                 // Silence needn't be handed over: a gap is silent.
                 if out.iter().any(|&x| x != 0.0) {
                     recorded.push_frames(out, channels, heard_in.as_secs_f64().min(0.5));
+                    LAST_HEARD_MS.store(((uptime() + heard_in.as_secs_f64()) * 1000.0) as u64, Ordering::Relaxed);
                 }
             },
             errors,
@@ -2357,6 +2399,8 @@ fn mixer(shared: Arc<Shared>, out_rate: f64, channels: usize) -> impl FnMut(&mut
     let mut frac = 0.0f64;
     let mut was_playing = false;
     let mut scrub = Scrub::new(out_rate);
+    // Playing at another speed at the sound's own pitch.
+    let mut stretch = Scrub::new(out_rate);
     move |out: &mut [f32], heard_in: std::time::Duration| {
         out.fill(0.0);
         shared.heard.now();
@@ -2422,8 +2466,12 @@ fn mixer(shared: Arc<Shared>, out_rate: f64, channels: usize) -> impl FnMut(&mut
         let (mut lr_peak, mut lr_sq) = ([0.0f32; 2], [0.0f64; 2]);
         // Faster or slower: through the sound in bigger or smaller steps,
         // between its samples where a step lands between two (the pitch
-        // follows, like tape).
+        // follows, like tape); or, keeping the pitch, stretched.
         let step = base_step * shared.speed();
+        let stretching = shared.keep_pitch.load(Ordering::Relaxed) && (shared.speed() - 1.0).abs() > 1e-3;
+        if !stretching {
+            stretch.reset();
+        }
 
         // A track's sound at `pos` (between it and the next sample by `frac`).
         let read = |track: &media::pcm::PcmTrack, pos: u64, frac: f64| -> Option<(f32, f32)> {
@@ -2454,7 +2502,14 @@ fn mixer(shared: Arc<Shared>, out_rate: f64, channels: usize) -> impl FnMut(&mut
             let across = skips.iter().find_map(|s| s.across(pos));
             let (mut l, mut r) = (0.0f32, 0.0f32);
             unheard += u64::from(pcm.tracks().first().is_some_and(|t| t.frame(pos as usize).is_none()));
-            for (t, track) in pcm.tracks().iter().enumerate() {
+            if stretching {
+                (l, r) = stretch.next(&pcm, &tracks, pos as usize);
+                for (t, &p) in stretch.track_peak.iter().enumerate().take(n_tracks) {
+                    track_peak[t] = track_peak[t].max(p);
+                    track_sq[t] += (f64::from(p) * 0.7).powi(2);
+                }
+            }
+            for (t, track) in pcm.tracks().iter().enumerate().filter(|_| !stretching) {
                 // Not decoded yet (just opened, jumped far ahead): silence.
                 if let Some((a, b)) = read(track, pos, frac) {
                     let g = gains.get(t).copied().unwrap_or(1.0);
@@ -2744,6 +2799,38 @@ mod tests {
             assert!((hz - 440.0).abs() < 15.0, "at {speed}× it came out at {hz:.0} Hz");
             let loud = out[out.len() / 2..].iter().fold(0.0f32, |a, &b| a.max(b.abs()));
             assert!(loud > 0.3, "at {speed}× it's quiet ({loud})");
+        }
+    }
+
+    /// Playing at another speed with Keep the pitch: the sound at its own
+    /// pitch, as loud, and the playhead moving at that speed; without it,
+    /// the pitch goes with the speed (as before).
+    #[test]
+    fn playing_faster_or_slower_can_keep_the_pitch() {
+        for (speed, keep) in [(1.5f32, true), (0.5, true), (2.0, true), (1.5, false)] {
+            let shared = shared_for(Pcm::from_tracks(vec![tone(440.0, 20.0)]), vec![TrackEdit { index: 0, gain: 1.0, muted: false, points: Vec::new() }]);
+            shared.speed.store(speed.to_bits(), Ordering::Relaxed);
+            shared.keep_pitch.store(keep, Ordering::Relaxed);
+            shared.pos.store(2 * PREVIEW_RATE as u64, Ordering::Relaxed);
+            shared.playing.store(true, Ordering::Relaxed);
+            shared.moved_at_us.store(uptime_us() as u64, Ordering::Relaxed);
+            let mut mix = mixer(shared.clone(), 48_000.0, 2);
+            let mut out = Vec::new();
+            let callbacks = 100; // 1 s of 10 ms callbacks
+            for _ in 0..callbacks {
+                let mut buf = vec![0.0f32; 960];
+                mix(&mut buf, std::time::Duration::ZERO);
+                out.extend(buf.chunks(2).map(|f| f[0]));
+            }
+            let hz = pitch(&out);
+            let want = if keep { 440.0 } else { 440.0 * f64::from(speed) };
+            assert!((hz - want).abs() < want * 0.03, "at {speed}× (keep {keep}) it came out at {hz:.0} Hz, not {want:.0}");
+            let loud = out[out.len() / 2..].iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+            assert!(loud > 0.4, "at {speed}× it's quiet ({loud})");
+            // The playhead moved a second's worth at that speed (give or
+            // take the clock running on between callbacks).
+            let moved = (shared.pos.load(Ordering::Relaxed) as f64 / PREVIEW_RATE as f64) - 2.0;
+            assert!((moved - f64::from(speed)).abs() < 0.05, "at {speed}× the playhead moved {moved:.3} s");
         }
     }
 

@@ -766,7 +766,7 @@ impl App {
         let aspect = self.frame_aspect().unwrap_or(16.0 / 9.0);
         self.clipboard_items(ui, false, aspect);
         crate::ui_kit::menu_sep(ui);
-        if Item::new("Video size and frame rate…").icon(icon::FRAME_CORNERS).show(ui).clicked() {
+        if Item::new("Video settings…").icon(icon::FRAME_CORNERS).show(ui).clicked() {
             self.sources_view.editing = Some(crate::inspector_ui::Editing::Video);
             ui.close();
         }

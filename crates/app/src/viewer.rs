@@ -53,6 +53,9 @@ pub enum ViewerOutcome {
     DeleteNow,
     /// Show this clip instead (the next or previous one).
     Open(PathBuf),
+    /// Put this in the clip, as Tracks has it: each source track's gain and
+    /// mute (see `track_mix.rs`).
+    SaveSound(Vec<(f32, bool)>),
     Share(crate::library::ShareChoice),
     Rename,
     /// Put the clip in this collection, or take it out (`false`).
@@ -229,6 +232,10 @@ struct Ready {
     source: PathBuf,
     /// When it was ready to play.
     opened: Instant,
+    /// Each sound track's volume, for a clip with them (Tracks).
+    tracks: Option<crate::track_mix::TrackMix>,
+    /// Tracks' Save, for the app to do.
+    save_sound: Option<Vec<(f32, bool)>>,
 }
 
 impl Viewer {
@@ -469,7 +476,12 @@ impl Viewer {
                     ui.label(crate::theme::text(e.as_str(), 13.0, crate::theme::W::Regular).color(p.text3));
                 });
             }
-            State::Ready(r) => r.ui(ui),
+            State::Ready(r) => {
+                r.ui(ui);
+                if let Some(sound) = r.save_sound.take() {
+                    out = ViewerOutcome::SaveSound(sound);
+                }
+            }
             State::Picture(pic) => {
                 if pic.ui(ui, is_fullscreen(&ctx)) {
                     set_fullscreen(&ctx, true);
@@ -720,7 +732,10 @@ impl Ready {
             // Opened to watch: start right away.
             player.play_on(l.info.duration);
         }
+        let tracks = crate::track_mix::TrackMix::of(clip, &source, &l.info);
         let r = Self {
+            tracks,
+            save_sound: None,
             strip: handoff.strip(&source).unwrap_or_else(|| Filmstrip::build(ctx, &source, &l.info)),
             info: l.info,
             player,
@@ -884,6 +899,13 @@ impl Ready {
         });
         // As loud as you listen, in the editor too (they share it).
         self.player.set_listening(crate::transport::listening_gain(&ctx));
+        // Its tracks, as Tracks sets them, once they're wanted (taken over,
+        // the player plays at 1×: at the speed chosen again).
+        if let Some(t) = &mut self.tracks
+            && t.tick(&ctx, &mut self.player, &self.source)
+        {
+            self.player.set_speed(self.speed);
+        }
         if let Some(picture) = picture.filter(|_| self.player.is_playing()) {
             crate::transport::muted_note(ui, picture);
         }
@@ -1018,18 +1040,31 @@ impl Ready {
                     set_fullscreen(ui.ctx(), !full);
                 }
                 crate::transport::volume(ui, Some(100.0));
+                // Each track's volume, beside the clip's.
+                if let Some(t) = &mut self.tracks
+                    && let crate::track_mix::Asked::Save(sound) = t.button(ui, &self.player, &self.source)
+                {
+                    self.save_sound = Some(sound);
+                }
                 // How fast it plays: lit when it isn't as recorded.
                 let kind = if self.speed == 1.0 { Kind::Ghost } else { Kind::On };
                 let r = Btn::new(kind, speed_label(self.speed)).small().id("viewer_speed").tip("Playback speed  (< >)").show(ui);
                 let mut chosen = None;
-                crate::ui_kit::menu_popup(&r, false, 130.0, |ui| {
+                let keep = keep_pitch(ui.ctx()).unwrap_or(true);
+                crate::ui_kit::menu_popup(&r, false, 150.0, |ui| {
                     for s in SPEEDS {
                         let label = if s == 1.0 { "1×  Normal".to_owned() } else { speed_label(s) };
                         if crate::ui_kit::Item::new(label).check(self.speed == s).show(ui).clicked() {
                             chosen = Some(s);
                         }
                     }
+                    crate::ui_kit::menu_sep(ui);
+                    let tip = "Faster or slower, the sound stays at its own pitch, as voices sound. Off: it goes higher or lower with the speed, as a tape's.";
+                    if crate::ui_kit::Item::new("Keep the pitch").check(keep).tip(tip).show(ui).clicked() {
+                        set_keep_pitch(ui.ctx(), !keep);
+                    }
                 });
+                self.player.set_keep_pitch(keep_pitch(ui.ctx()).unwrap_or(true));
                 if let Some(s) = chosen {
                     self.set_speed(ui.ctx(), s);
                 }
@@ -1495,6 +1530,20 @@ fn speed(ctx: &egui::Context) -> f32 {
 
 fn speed_id() -> egui::Id {
     egui::Id::new("viewer_speed")
+}
+
+/// Whether the sound keeps its pitch at another speed (Keep the pitch, in
+/// the speed menu), as last set: `None` until the app has put the setting in.
+pub fn keep_pitch(ctx: &egui::Context) -> Option<bool> {
+    ctx.data(|d| d.get_temp::<bool>(keep_pitch_id()))
+}
+
+pub fn set_keep_pitch(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(keep_pitch_id(), on));
+}
+
+fn keep_pitch_id() -> egui::Id {
+    egui::Id::new("viewer_keep_pitch")
 }
 
 /// "0.25×", "1×", "1.5×".

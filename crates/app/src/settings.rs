@@ -246,6 +246,57 @@ impl Theme {
     }
 }
 
+/// An export's settings, kept for the next clip's (see
+/// `export_ui::remember`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExportKept {
+    /// All of it but the crop (that was the clip's own picture).
+    pub output: media::Output,
+    /// Its quality level, when it was one (of `export_ui::LEVELS`): worked
+    /// out again for each clip's picture (Balanced at 720p is less than at
+    /// 1440p). Else the bitrate in `output`, as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<usize>,
+}
+
+/// How the Sources page shows its sound: a row each, or a strip each,
+/// standing side by side (as a mixing desk), which fits more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SoundLayout {
+    #[default]
+    Rows,
+    Strips,
+}
+
+/// How big the Sources page's sections are, as dragged by the lines between
+/// them, in points; none till then (and after a double-click on the line):
+/// as fits what's in them. Kept as asked for: a window too small for it
+/// shows less, and gets it back when it's bigger again.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourcesLayout {
+    /// The scenes' width.
+    pub scenes: Option<f32>,
+    /// The height of what's under the preview.
+    pub under: Option<f32>,
+    /// The layers' width, beside the sound.
+    pub layers: Option<f32>,
+}
+
+/// How times of day are shown: the system's way, or a 24- or 12-hour clock
+/// (see `clock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Clock {
+    #[default]
+    System,
+    H24,
+    H12,
+}
+
+impl Clock {
+    pub const ALL: [Clock; 3] = [Clock::System, Clock::H24, Clock::H12];
+}
+
 /// File format for recordings. Both survive a crash mid-recording (written as
 /// fragmented files). MKV used to be offered; old settings load as MP4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1664,6 +1715,11 @@ pub struct RecordSettings {
     /// Keep short snippets of the microphone around what the voice detector fires on or
     /// nearly fires on, to listen through and label (never sent anywhere by itself).
     pub voice_samples: bool,
+    /// The microphone "HasteClip that" is heard through: a sound source's
+    /// id. `None`, or one that isn't on the Sources page now (another
+    /// preset's): the first microphone there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_source: Option<String>,
 
     // --- Advanced (collapsible; sane defaults) ---
     #[serde(alias = "video_codec")]
@@ -1680,6 +1736,8 @@ pub struct RecordSettings {
     pub game_folders: std::collections::BTreeMap<String, String>,
     /// Light, dark, or the system's.
     pub theme: Theme,
+    /// Times of day in 12 hours or 24, or as the system has them.
+    pub clock: Clock,
     /// Closing the window keeps HasteClip running in the tray (where
     /// there is one) instead of quitting.
     pub close_to_tray: bool,
@@ -1693,6 +1751,14 @@ pub struct RecordSettings {
     /// ([`crate::setup::SETUP_ROUND`]): it's shown again, once, when a
     /// release needs everyone to allow them again.
     pub setup_shown: u32,
+    /// Windows: start as administrator, through a task made for it (see
+    /// `elevate`), so shortcuts and game capture work in games that run as
+    /// administrator.
+    pub run_as_admin: bool,
+    /// Keep the library under this many GB: past it, the oldest clips go
+    /// (see `library_limit`). `None`: no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_limit_gb: Option<u32>,
     /// Deleting a clip removes it for good instead of moving it to the
     /// Recycle Bin / Trash (then it asks first).
     pub delete_permanently: bool,
@@ -1743,8 +1809,22 @@ pub struct RecordSettings {
     /// so a clip never opens at full blast after you'd turned it down.
     pub player_volume: f32,
     pub player_muted: bool,
+    /// The player at another speed: the sound at its own pitch (stretched),
+    /// not higher or lower with it as a tape's. Kept as last set.
+    pub player_keep_pitch: bool,
     /// The library's order.
     pub library_sort: LibrarySort,
+    /// The Sources page's sound: rows, or strips side by side.
+    pub sound_layout: SoundLayout,
+    /// That page's sections, as dragged.
+    pub sources_layout: SourcesLayout,
+    /// How the editor last saved an edit (its size, frame rate, quality,
+    /// sound): a clip never edited starts with it.
+    pub export: ExportKept,
+    /// How a clip last went up to a link, when that wasn't the usual (see
+    /// `links::default_output`): the next one starts with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_export: Option<ExportKept>,
     /// Asking for a star on GitHub: what's counted, and whether it was
     /// answered (see `star.rs`).
     pub star: crate::star::Ask,
@@ -1797,6 +1877,7 @@ impl Default for RecordSettings {
             stream: StreamCfg::default(),
             voice_clip: false,
             voice_samples: false,
+            voice_source: None,
             codec: VideoCodec::H264,
             encoder: Encoder::Auto,
             container: Container::Mp4,
@@ -1806,10 +1887,17 @@ impl Default for RecordSettings {
             game_folders: Default::default(),
             game_details: true,
             delete_permanently: false,
+            run_as_admin: false,
+            library_limit_gb: None,
             cloud_backup: true,
             keep_local_days: None,
             library_sort: LibrarySort::Newest,
+            sound_layout: SoundLayout::Rows,
+            sources_layout: SourcesLayout::default(),
+            export: ExportKept::default(),
+            link_export: None,
             theme: Theme::System,
+            clock: Clock::System,
             close_to_tray: true,
             start_in_tray: true,
             close_asked: false,
@@ -1827,6 +1915,7 @@ impl Default for RecordSettings {
             editor_snap: false,
             player_volume: 1.0,
             player_muted: false,
+            player_keep_pitch: true,
             star: Default::default(),
             audio_tracks: None,
         }

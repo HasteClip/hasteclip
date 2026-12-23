@@ -1072,6 +1072,19 @@ pub fn foreground_exe() -> Option<String> {
     }
 }
 
+/// Whether the app in focus keeps HasteClip's shortcuts from it: on Windows,
+/// one that runs as administrator while HasteClip doesn't. Elsewhere, never.
+pub fn front_keeps_keys() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win::front_above_us()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Whether Windows shows the cursor, and its image's handle (for a debug log).
 #[cfg(target_os = "windows")]
 pub fn win_cursor_state() -> Option<(bool, usize)> {

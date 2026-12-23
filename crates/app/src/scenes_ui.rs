@@ -55,16 +55,15 @@ impl App {
         (s.recording || s.streaming).then(|| format!("Stop {} to switch presets", crate::RecState { clipping: false, ..s }.words()))
     }
 
-    /// The panel, where Clips and Settings have theirs: the title, the
-    /// preset in use, then the card of its scenes.
+    /// The scenes' section, where Clips and Settings have their panel: the
+    /// title, the preset in use, then its scenes.
     pub(crate) fn sources_panel(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal(ui);
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, p.base);
-        // As Settings' panel: its rows line up with the page title, the same
-        // gap below the card as beside it.
+        // As Settings' panel: its rows' names line up with the page title.
         let side = ui_kit::PAGE_MARGIN as f32 - 10.0;
-        let inner = Rect::from_min_max(rect.min + vec2(side, 0.0), rect.max - vec2(0.0, side));
+        let inner = Rect::from_min_max(rect.min + vec2(side, 0.0), rect.max - vec2(side, 0.0));
         let head = Rect::from_min_size(inner.min, vec2(inner.width(), crate::shell::HEAD_H));
         crate::shell::drag_window_area(ui, Rect::from_min_size(head.min, vec2(70.0, head.height())), "sources_panel_head");
         let title_x = rect.left() + ui_kit::PAGE_MARGIN as f32;
@@ -73,17 +72,22 @@ impl App {
         let picker = Rect::from_min_size(Pos2::new(inner.left(), head.bottom()), vec2(inner.width(), ui_kit::CONTROL_H));
         let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(picker).layout(egui::Layout::left_to_right(egui::Align::Center)));
         self.preset_picker(&mut pui, picker.width());
-        let card = Rect::from_min_max(Pos2::new(inner.left(), picker.bottom() + 10.0), inner.max);
-        ui.painter().rect_filled(card, ui_kit::CARD_RADIUS, p.raise);
-        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(card.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
-        ui_kit::scroll(&mut cui, "sources_panel_card", |ui| {
+        let list = Rect::from_min_max(Pos2::new(inner.left(), picker.bottom() + 12.0), inner.max);
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(list).layout(egui::Layout::top_down(egui::Align::Min)));
+        cui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        cui.spacing_mut().item_spacing.y = 2.0;
+        self.scenes_head(&mut cui);
+        ui_kit::scroll_beside(&mut cui, "sources_panel_scenes", side, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            self.panel_rows(ui);
+            // Sliding to their places as one's added, deleted or moved.
+            let ids: Vec<(u64, f32)> = self.settings.scenes.iter().map(|s| (s.id, 34.0)).collect();
+            ui_kit::sliding_rows(ui, egui::Id::new("scene_rows"), &ids, 2.0, None, |ui, i| self.scene_row(ui, ids[i].0));
+            ui.add_space(12.0);
         });
     }
 
-    /// The card's rows: the scenes (+ adds one).
-    fn panel_rows(&mut self, ui: &mut egui::Ui) {
+    /// The scenes' heading: + adds one.
+    fn scenes_head(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal(ui);
         ui.horizontal(|ui| {
             ui.set_min_height(28.0);
@@ -94,9 +98,6 @@ impl App {
                 ui_kit::menu_popup(&add, false, 230.0, |ui| self.add_scene_items(ui));
             });
         });
-        // Sliding to their places as one's added, deleted or moved.
-        let ids: Vec<(u64, f32)> = self.settings.scenes.iter().map(|s| (s.id, 34.0)).collect();
-        ui_kit::sliding_rows(ui, egui::Id::new("scene_rows"), &ids, 2.0, None, |ui, i| self.scene_row(ui, ids[i].0));
     }
 
     /// New scene, and a copy of the one shown: under + and in menus.
@@ -137,10 +138,10 @@ impl App {
         let hv = theme::toggle(ui.ctx(), resp.id.with("hv"), over, theme::FAST);
         let on = theme::toggle(ui.ctx(), resp.id.with("on"), shown, theme::NORMAL);
         if hv > 0.0 && !shown {
-            ui.painter().rect_filled(rect, ui_kit::RADIUS, theme::fade(p.sb_hover, hv));
+            ui.painter().rect_filled(rect, ui_kit::RADIUS, crate::sources_ui::row_fill(p, false, hv));
         }
         if on > 0.0 {
-            ui.painter().rect_filled(rect, ui_kit::RADIUS, theme::fade(p.sb_sel, on));
+            ui.painter().rect_filled(rect, ui_kit::RADIUS, theme::fade(crate::sources_ui::row_fill(p, true, 0.0), on));
         }
         if shown && !self.rec_state.idle() {
             let color = if self.rec_state.streaming {

@@ -271,19 +271,19 @@ impl App {
         true
     }
 
-    /// The video's dialog: its size and frame rate (Settings' own rows,
+    /// The video's dialog: its size, motion and quality (Settings' own rows,
     /// every preset's), making it the size of the screen's crop, and the
     /// way to the rest of its settings.
     fn video_settings(&mut self, ui: &mut egui::Ui) {
         ui_kit::dialog_title(ui, "Video");
-        ui_kit::dialog_text(ui, "Its size and frame rate, for every preset.");
+        ui_kit::dialog_text(ui, "How your clips and recordings look, the same in every preset.");
         ui.add_space(4.0);
-        self.video_size_rows(ui);
+        self.video_look_rows(ui);
         self.crop_match(ui);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(-9.0);
-            let more = Btn::ghost("Quality and more in Settings").trail(icon::CARET_RIGHT).small().tip("The bitrate, the encoder, frame blending");
+            let more = Btn::ghost("More in Settings").trail(icon::CARET_RIGHT).small().tip("The codec, the encoder and the file format");
             if more.show(ui).clicked() {
                 self.sources_view.editing = None;
                 self.open_settings(crate::settings_ui::Pane::Video);

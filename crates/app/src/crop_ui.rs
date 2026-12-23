@@ -159,7 +159,8 @@ impl CropTool {
         use crate::ui_kit::Btn;
         let pal = theme::pal(ui);
         let c = crop.unwrap_or(Crop::whole(fw, fh));
-        let field_w = crate::ui_kit::ratio_field_width(ui.ctx(), "crop_shape", self.shape);
+        const MENU_W: f32 = 150.0;
+        let field_w = crate::ui_kit::ratio_field_width(ui.ctx(), "crop_shape", MENU_W, self.shape);
         let middle = Rect::from_center_size(rect.center(), vec2(field_w, rect.height()));
         if middle.left() - rect.left() - PAD >= 90.0 {
             let size = format!("{} × {}", c.w, c.h);
@@ -167,7 +168,7 @@ impl CropTool {
         }
         let mut mid = ui.new_child(egui::UiBuilder::new().max_rect(middle).layout(egui::Layout::left_to_right(egui::Align::Center)));
         let from = crate::ui_kit::ratio_of(c.w as f64 / c.h.max(1) as f64);
-        if let Some(pick) = crate::ui_kit::ratio_field(&mut mid, "crop_shape", ("Any", "its sides drag too"), self.shape, from) {
+        if let Some(pick) = crate::ui_kit::ratio_field(&mut mid, "crop_shape", MENU_W, ("Any", "its sides drag too"), self.shape, from) {
             self.shape = pick;
             // The biggest of the shape there's room for, where the crop is.
             if let Some([w, h]) = self.shape {

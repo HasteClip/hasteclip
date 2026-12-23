@@ -1,4 +1,5 @@
-//! Mouse-wheel input that glides: each notch eases out over a few frames and
+//! The mouse wheel: how far a notch scrolls a page (`match_system`), and
+//! input that glides, for what isn't a page: each notch eases out over a few frames and
 //! slows down, the same however long the app sat idle before it.
 //!
 //! egui's own smoothing (`smooth_scroll_delta`, and the zoom it makes of
@@ -12,6 +13,55 @@ use egui::{Vec2, vec2};
 /// Time constant of the glide: ~95% of a notch is applied within three.
 const EASE: f32 = 0.05;
 
+/// A notch, in points, to what the wheel scrubs, zooms or steps (`read`):
+/// the same whatever it scrolls a page by.
+pub const NOTCH: f32 = 40.0;
+
+/// Lines a notch scrolls where the system hasn't been told otherwise.
+#[cfg(not(target_os = "macos"))]
+const LINES: u32 = 3;
+
+/// Call from the app's `raw_input_hook`: a notch scrolls pages as far as it
+/// does in other apps (egui's own 40 points is under half that). Windows'
+/// "lines to scroll" is read as the wheel turns, so a change to it counts at
+/// once; winit doesn't pass it on.
+pub fn match_system(ctx: &egui::Context, raw: &egui::RawInput) {
+    if !raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, .. })) {
+        return;
+    }
+    // macOS speeds its lines up itself as the wheel turns faster, and
+    // browsers take each as 40 points there.
+    #[cfg(target_os = "macos")]
+    let by = NOTCH;
+    #[cfg(not(target_os = "macos"))]
+    let by = notch_points(system_lines(), raw.screen_rect.map_or_else(|| ctx.content_rect().height(), |r| r.height()));
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = by);
+}
+
+/// How far a notch of `lines` scrolls a page, in points: a line as browsers
+/// have it, so the usual three are 100. Windows' "one screen at a time"
+/// (`u32::MAX`) is most of the window's `height`, to keep your place.
+#[cfg(not(target_os = "macos"))]
+fn notch_points(lines: u32, height: f32) -> f32 {
+    let screen = height * 0.875;
+    if lines == u32::MAX { screen } else { (lines as f32 * 100.0 / 3.0).min(screen) }
+}
+
+/// Lines a notch scrolls, as the system has it.
+#[cfg(not(target_os = "macos"))]
+fn system_lines() -> u32 {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+        let mut lines = 0u32;
+        // SAFETY: the call writes one u32 where it's pointed.
+        if unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some((&raw mut lines).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok() {
+            return lines;
+        }
+    }
+    LINES
+}
+
 /// This frame's wheel and trackpad movement, unsmoothed.
 #[derive(Default, Clone, Copy)]
 pub struct Input {
@@ -24,7 +74,6 @@ pub struct Input {
 }
 
 pub fn read(ctx: &egui::Context) -> Input {
-    let line = ctx.options(|o| o.input_options.line_scroll_speed);
     let page = ctx.content_rect().height();
     ctx.input(|i| {
         let mut out = Input { pinch: 1.0, ..Default::default() };
@@ -33,7 +82,7 @@ pub fn read(ctx: &egui::Context) -> Input {
                 egui::Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let d = match unit {
                         egui::MouseWheelUnit::Point => *delta,
-                        egui::MouseWheelUnit::Line => *delta * line,
+                        egui::MouseWheelUnit::Line => *delta * NOTCH,
                         egui::MouseWheelUnit::Page => *delta * page,
                     };
                     if modifiers.command {
@@ -99,5 +148,51 @@ impl Glide {
     /// One number (e.g. a zoom amount), glided the same way.
     pub fn step1(&mut self, ctx: &egui::Context, input: f32) -> f32 {
         self.step(ctx, vec2(input, 0.0)).x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How far a page scrolls for a notch down, and what `read` gives for it.
+    fn notch(lines_to_points: f32) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.input_options.line_scroll_speed = lines_to_points);
+        let (mut at, mut wheel) = (0.0, 0.0);
+        for frame in 0..60 {
+            let mut events = vec![egui::Event::PointerMoved(egui::pos2(100.0, 100.0))];
+            if frame == 5 {
+                events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -1.0), modifiers: Default::default(), phase: egui::TouchPhase::Move });
+            }
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), time: Some(f64::from(frame) / 60.0), events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                wheel += read(ui.ctx()).scroll.y;
+                at = egui::ScrollArea::vertical().show(ui, |ui| ui.allocate_space(vec2(100.0, 5000.0))).state.offset.y;
+            });
+            out.textures_delta.clear();
+        }
+        (at, wheel)
+    }
+
+    /// A notch scrolls a page as far as asked, and still scrubs, zooms and
+    /// steps by the same.
+    #[test]
+    fn a_notch_scrolls_the_page_not_the_scrub_further() {
+        for by in [40.0, 100.0] {
+            let (page, wheel) = notch(by);
+            assert!((page - by).abs() < 0.5, "{page} points for {by}");
+            assert_eq!(wheel, -NOTCH);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_notch_is_as_far_as_in_browsers() {
+        assert_eq!(notch_points(LINES, 900.0), 100.0);
+        assert_eq!(notch_points(0, 900.0), 0.0);
+        // A screen at a time, and never past it.
+        assert_eq!(notch_points(u32::MAX, 800.0), 700.0);
+        assert_eq!(notch_points(100, 800.0), 700.0);
     }
 }

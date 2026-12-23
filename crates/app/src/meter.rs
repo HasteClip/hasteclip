@@ -240,24 +240,19 @@ fn clip_tip(state: &MeterState) -> &'static str {
     if state.clipped() { "Too loud: a sample hit full scale and distorted (left, right)." } else { "Light up if the sound gets too loud and distorts, left and right." }
 }
 
-/// A stereo meter standing up in `rect`: the readout of the recent peak on
-/// top, the clip light under it, then two bars (left, right) with the dB
-/// scale beside them; peak, average and held peak as on [`stereo`].
+/// A stereo meter standing up in the middle of `rect`, as tall as it is: a
+/// clip light over each of its bars (left, right), the dB scale on their
+/// left; peak, average and held peak as on [`stereo`].
 pub fn stereo_vertical(ui: &mut egui::Ui, rect: Rect, id: egui::Id, state: &MeterState) {
     let v = ui.visuals().clone();
     let pal = crate::theme::of(&v);
     let p = ui.painter_at(rect.expand(2.0));
-    // The readout, then the clip light.
-    let readout = Rect::from_min_size(rect.min, vec2(rect.width(), 16.0));
-    p.text(readout.center(), Align2::CENTER_CENTER, state.readout().replace('-', "−"), crate::theme::font(11.0, crate::theme::W::Medium), state.readout_color(&v));
-    // The bars, on the right, each with its clip light on top; the scale's
-    // labels on their left.
-    let (bar_w, gap) = (7.0, 3.0);
-    let lights_y = readout.bottom() + 4.0;
-    let bars = Rect::from_min_max(pos2(rect.right() - 5.0 - bar_w * 2.0 - gap, lights_y + bar_w + 4.0), pos2(rect.right() - 5.0, rect.bottom() - 2.0));
-    let lights = Rect::from_min_max(pos2(bars.left(), lights_y), pos2(bars.right(), lights_y + bar_w));
+    let (bar_w, gap, light_h) = (7.0, 3.0, 6.0);
+    let across = egui::Rangef::point(rect.center().x).expand(bar_w + gap / 2.0);
+    let lights = Rect::from_x_y_ranges(across, rect.top()..=rect.top() + light_h);
+    let bars = Rect::from_x_y_ranges(across, lights.bottom() + 3.0..=rect.bottom());
     for c in 0..2 {
-        let light = Rect::from_min_size(pos2(bars.left() + c as f32 * (bar_w + gap), lights_y), vec2(bar_w, bar_w));
+        let light = Rect::from_min_size(pos2(bars.left() + c as f32 * (bar_w + gap), lights.top()), vec2(bar_w, light_h));
         clip_light(&p, light, state.clip_light(c), pal.meter_bg);
     }
     ui.interact(lights.expand(3.0), id.with("clip"), Sense::hover()).on_hover_text(clip_tip(state));
@@ -382,6 +377,38 @@ pub fn fader_meter(p: &egui::Painter, track: Rect, state: &MeterState, dimmed: b
         let x = x_of(hold);
         let color = zones.iter().find(|(f, t, _)| hold >= *f && hold < *t).map_or(pal.meter_r, |z| z.2);
         painter.rect_filled(Rect::from_x_y_ranges(x..=x + 2.0, track.y_range()), 0, color.gamma_multiply(alpha.max(0.6)));
+    }
+}
+
+/// [`fader_meter`] standing up: the level rising from the bottom of a
+/// fader's track (`y_of`: where a dB value sits on it).
+pub fn fader_meter_vertical(p: &egui::Painter, track: Rect, state: &MeterState, dimmed: bool, y_of: impl Fn(f32) -> f32, pal: &crate::theme::Pal) {
+    p.rect_filled(track, 3, pal.meter_bg);
+    let painter = p.with_clip_rect(track);
+    let alpha = if dimmed { 0.35 } else { 1.0 };
+    let zones = [(FLOOR_DB, YELLOW_FROM, pal.meter_g), (YELLOW_FROM, RED_FROM, pal.meter_y), (RED_FROM, 12.0, pal.meter_r)];
+    let level = state.ch[0].level_db.max(state.ch[1].level_db);
+    let rms = state.ch[0].rms_db.max(state.ch[1].rms_db);
+    let hold = state.ch[0].hold_db.max(state.ch[1].hold_db);
+    for (from, to, color) in zones {
+        painter.rect_filled(Rect::from_x_y_ranges(track.x_range(), y_of(to)..=y_of(from)), 0, color.gamma_multiply(0.14));
+    }
+    for (db, a) in [(level, 0.5 * alpha), (rms, alpha)] {
+        if db <= FLOOR_DB {
+            continue;
+        }
+        let top = y_of(db);
+        for (from, to, color) in zones {
+            let (y0, y1) = (y_of(to).max(top), y_of(from).min(track.bottom()));
+            if y1 > y0 {
+                painter.rect_filled(Rect::from_x_y_ranges(track.x_range(), y0..=y1), 0, color.gamma_multiply(a));
+            }
+        }
+    }
+    if hold > FLOOR_DB {
+        let y = y_of(hold);
+        let color = zones.iter().find(|(f, t, _)| hold >= *f && hold < *t).map_or(pal.meter_r, |z| z.2);
+        painter.rect_filled(Rect::from_x_y_ranges(track.x_range(), y - 2.0..=y), 0, color.gamma_multiply(alpha.max(0.6)));
     }
 }
 

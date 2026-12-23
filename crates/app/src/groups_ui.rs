@@ -78,7 +78,7 @@ impl App {
         let held = self.sources_view.row_drag.as_ref().is_some_and(|d| d.rows.contains(&Selected::Group(id)));
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click_and_drag());
         let hv = theme::toggle(ui.ctx(), resp.id.with("hv"), resp.hovered() || held, theme::FAST);
-        ui.painter().rect_filled(rect, 6, if selected { pal.sel } else { theme::fade(pal.control, hv) });
+        ui.painter().rect_filled(rect, 6, crate::sources_ui::row_fill(pal, selected, hv));
         let painter = ui.painter().clone();
         let cy = rect.center().y;
         let over_row = ui.rect_contains_pointer(rect);

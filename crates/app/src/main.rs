@@ -17,7 +17,9 @@ mod account;
 mod account_ui;
 mod app_icons;
 mod archive;
+mod autoscroll;
 mod autostart;
+mod clock;
 mod away;
 mod canvas_ui;
 mod clipboard_ui;
@@ -38,6 +40,7 @@ mod visuals_ui;
 mod webcam_ui;
 mod discord;
 mod editor;
+mod elevate;
 mod export_ui;
 mod feedback;
 mod filmstrip;
@@ -47,6 +50,7 @@ mod game_events;
 mod games;
 mod osu_plays;
 mod library;
+mod library_limit;
 mod library_view;
 mod library_grid;
 mod links;
@@ -92,6 +96,7 @@ mod sources_ui;
 mod star;
 mod store;
 mod thumbs;
+mod track_mix;
 mod tray;
 mod tray_badge;
 mod theme;
@@ -109,10 +114,12 @@ mod gpu_frames;
 mod scrub;
 #[cfg(hw_decode)]
 mod video;
+mod video_form;
 mod voice;
 mod voice_review;
 mod voice_samples;
 mod web_images;
+mod whats_new;
 mod viewer;
 mod waveform;
 mod wheel;
@@ -188,6 +195,25 @@ fn main() -> eframe::Result<()> {
         capture::logging::flush();
         return Ok(());
     }
+    // Run as administrator (Windows): started any other way, it starts the
+    // task that runs it so, and leaves it to that one (if it can't, it
+    // runs as it is). Not when one's running already: that one's shown.
+    let from_task = std::env::args().any(|a| a == elevate::FROM_TASK);
+    if elevate::OFFERED && !test_instance && !from_task && !elevate::is_elevated() && !tray::another_running() && RecordSettings::load().run_as_admin {
+        let background = std::env::args().any(|a| a == autostart::BACKGROUND);
+        if elevate::start_elevated(background) {
+            capture::logging::flush();
+            return Ok(());
+        }
+    }
+    // Started by that task: the copy that started it (or the one restarted
+    // for it) may not have quite gone yet.
+    if from_task {
+        let until = Instant::now() + Duration::from_secs(5);
+        while tray::another_running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     // One HasteClip at a time: another launch shows the running one and
     // exits, and a build of your own takes over from it. (Not for
     // development test instances, which run beside it.)
@@ -215,7 +241,7 @@ fn main() -> eframe::Result<()> {
     // open its window then (Settings' Start in the tray), so the settings
     // are read before the window opens.
     let settings = RecordSettings::load();
-    let background = std::env::args().any(|a| a == autostart::BACKGROUND) && settings.start_in_tray && tray::available();
+    let background = (std::env::args().any(|a| a == autostart::BACKGROUND) || from_task && elevate::take_background()) && settings.start_in_tray && tray::available();
     logfile::header(background, &settings.output_dir);
     // Before anything talks to the desktop portal (screen capture, shortcuts),
     // which wants to know who we are, and needs our `.desktop` file for that.
@@ -562,6 +588,7 @@ fn reveal_label() -> &'static str {
 
 const TOAST_FOR: Duration = Duration::from_millis(3200);
 
+
 struct App {
     pub(crate) page: Page,
     rec_state: RecState,
@@ -598,6 +625,10 @@ struct App {
     pub(crate) recording_shortcut: Option<(settings::ShortcutAction, Option<&'static str>)>,
     /// The "Reset all settings?" confirmation is open.
     pub(crate) confirm_reset: bool,
+    /// What's new: a version's release notes (Settings, Update ready).
+    whats_new: whats_new::WhatsNew,
+    /// Keeping the library under its size (Settings).
+    pub(crate) limit: library_limit::Limit,
     /// The camera panel (Linux), in place of the Sound column while it's open.
     pub(crate) camera_panel: Option<crate::webcam_ui::CameraPanel>,
     /// Preview on monitor: the video fullscreen on a display, while it's open.
@@ -697,6 +728,11 @@ struct App {
     /// Screenshots being put on the clipboard (Copy image), when done.
     pub(crate) copy_tx: std::sync::mpsc::Sender<Result<(), String>>,
     pub(crate) copy_rx: std::sync::mpsc::Receiver<Result<(), String>>,
+    /// Middle-click scrolling, while it's on.
+    autoscroll: autoscroll::AutoScroll,
+    /// Run as administrator being turned on or off (which), and when it's
+    /// done: Windows asks first, for as long as it takes to answer.
+    admin_turning: Option<(bool, std::sync::mpsc::Receiver<Result<(), String>>)>,
     /// An export or import of clips running (see `transfer.rs`).
     transfer: Option<transfer::Transfer>,
     /// The Import clips dialog, while it's open.
@@ -849,6 +885,7 @@ impl App {
         let screen_placement = std::sync::Arc::new(std::sync::Mutex::new(settings.screen_placement()));
         // egui keeps the window's frame in step (on Wayland, drawn by winit).
         ctx.set_theme(settings.theme.preference());
+        clock::set(settings.clock);
         // Dev aid: `HASTECLIP_THEME=light|dark` for this launch only.
         match std::env::var("HASTECLIP_THEME").as_deref() {
             Ok("light") => ctx.set_theme(egui::ThemePreference::Light),
@@ -928,6 +965,8 @@ impl App {
             hotkeys,
             recording_shortcut: None,
             confirm_reset: false,
+            whats_new: Default::default(),
+            limit: Default::default(),
             camera_panel: None,
             projector: None,
             reveal_clip: None,
@@ -993,6 +1032,8 @@ impl App {
             mp3_rx,
             copy_tx,
             copy_rx,
+            autoscroll: Default::default(),
+            admin_turning: None,
             transfer: None,
             import: None,
             links,
@@ -1711,6 +1752,10 @@ impl eframe::App for App {
                 || (settings.map(|s| s.0) != view.2.map(|s| s.0) && view.0 == Page::Settings)
         });
         ui_kit::set_scroll_reset(&ctx, reset);
+        if self.last_view.as_ref() != Some(&view) {
+            self.autoscroll.stop(&ctx);
+        }
+        self.autoscroll.begin(&ctx);
         // Another page's content fades in and rises, and so does another
         // Settings pane or Clip names. (Another game or collection doesn't:
         // the grid rearranges itself.)
@@ -1750,6 +1795,8 @@ impl eframe::App for App {
         self.free_up_dialog(&ctx);
         self.import_dialog(&ctx);
         self.link_dialog(&ctx);
+        self.whats_new_dialog(&ctx);
+        self.limit_dialog(&ctx);
         self.plans_dialog(&ctx);
         self.close_dialog(&ctx);
         self.keys_dialog(&ctx);
@@ -1761,6 +1808,7 @@ impl eframe::App for App {
         #[cfg(target_os = "macos")]
         self.setup_dialog(&ctx);
         ui_kit::pointer_cursor(&ctx);
+        self.autoscroll.end(&ctx);
         ui_kit::lenient_clicks(&ctx);
         laps.lap("dialogs");
         laps.report();
@@ -1783,6 +1831,8 @@ impl eframe::App for App {
             demo.input(ctx, raw_input);
         }
         ui_kit::replay_click(ctx, raw_input);
+        self.autoscroll.input(ctx, raw_input);
+        wheel::match_system(ctx, raw_input);
     }
 
     /// What runs every frame whether the window shows or not (it's hidden
@@ -1984,6 +2034,7 @@ impl App {
         }
         laps.lap("library scan");
         self.track_game();
+        self.tell_keys_kept();
         self.update_presence();
         laps.lap("game, discord");
         // Persist settings as they change; no Save button to forget.
@@ -2097,6 +2148,7 @@ impl App {
         self.pump_capture_events();
         self.follow_sessions();
         self.follow_steam();
+        self.keep_under_limit();
         let capturing = games::Capturing { buffer: self.rec_state.clipping.then_some(self.settings.replay_seconds), record: self.rec_state.recording };
         self.games.set(capturing, &self.listed_apps());
         self.games.events.set_options(self.settings.game_details.then(|| self.settings.game_titles.clone()));
@@ -2114,6 +2166,7 @@ impl App {
         self.updater.set_auto(self.settings.auto_update);
         self.pump_renders();
         self.pump_mp3s();
+        self.pump_admin();
         self.import_dropped(ctx);
         self.pump_transfer();
         self.pump_links();
@@ -2493,10 +2546,30 @@ impl App {
         }
     }
 
-    /// The microphone "HasteClip that" is heard through: the first
-    /// one on the Sources page that's being captured.
+    /// A game that runs as administrator kept every shortcut from HasteClip
+    /// while it was in front: said once HasteClip's window is looked at,
+    /// with the way round (Settings' Run as administrator).
+    fn tell_keys_kept(&mut self) {
+        if self.in_tray || !self.ctx().input(|i| i.viewport().focused == Some(true)) {
+            return;
+        }
+        let Some(game) = self.games.take_keeping_keys() else { return };
+        let words = format!("{game} runs as administrator, so your shortcuts couldn't reach HasteClip while it was in front");
+        self.toast_action(egui_phosphor::regular::KEYBOARD, words, "Settings", shell::ToastAction::Settings(settings_ui::Pane::App));
+    }
+
+    /// The microphone "HasteClip that" is heard through: the one chosen in
+    /// Settings, else the first on the Sources page that's turned on.
     fn voice_mic(&self) -> Option<String> {
-        self.settings.audio_sources.iter().find(|s| s.enabled && matches!(s.kind, settings::SourceKind::Microphone { .. })).map(|s| s.id.clone())
+        let mics = self.voice_mics();
+        let chosen = self.settings.voice_source.as_ref().and_then(|id| mics.iter().find(|s| &s.id == id));
+        chosen.or(mics.first()).map(|s| s.id.clone())
+    }
+
+    /// The microphones "HasteClip that" can be heard through: those on the
+    /// Sources page that are turned on.
+    fn voice_mics(&self) -> Vec<&settings::AudioSourceCfg> {
+        self.settings.audio_sources.iter().filter(|s| s.enabled && matches!(s.kind, settings::SourceKind::Microphone { .. })).collect()
     }
 
     /// The games and apps list, as (id, name).
@@ -2537,29 +2610,21 @@ impl App {
         self.presence.set(Some(discord::Status { recording: self.rec_state.recording, streaming: self.rec_state.streaming, game, since }));
     }
 
-    /// "Update ready", once a new version is downloaded: restarts into it. It
-    /// installs on quit anyway, so this is only for the impatient — and never
-    /// cuts a recording short. Laid out right to left, before the recorder.
-    pub(crate) fn update_button(&mut self, ui: &mut egui::Ui) {
+    /// "Update ready", once a new version is downloaded: what it brings
+    /// (What's new), and a way to restart into it. It installs on quit
+    /// anyway, so restarting is only for the impatient, and never cuts a
+    /// recording short. Laid out right to left, before the recorder.
+    /// `compact`: a narrow window, just its arrow.
+    pub(crate) fn update_button(&mut self, ui: &mut egui::Ui, compact: bool) {
         let update::Status::Ready(version) = self.updater.status() else {
             return;
         };
         ui.add_space(4.0);
-        let recording = self.rec_state.recording || self.rec_state.streaming;
-        let tip = if self.rec_state.streaming {
-            format!("HasteClip {version} is ready. It installs when you quit, or restart once your stream is over.")
-        } else if recording {
-            format!("HasteClip {version} is ready. It installs when you quit, or restart once your recording is done.")
-        } else if self.rec_state.clipping {
-            let after = if self.settings.auto_start_buffer { "starts again, empty" } else { "stops" };
-            format!("HasteClip {version} is ready. Click to restart into it now (clipping {after}), or it installs when you quit.")
-        } else {
-            format!("HasteClip {version} is ready. Click to restart into it now, or it installs when you quit.")
-        };
-        let b = ui_kit::Btn::ghost("Update ready").with_icon(egui_phosphor::regular::ARROW_CIRCLE_UP).tip(tip.clone()).locked(recording.then_some(tip));
-        if b.show(ui).clicked() && self.updater.install_on_exit(true) {
-            // Really quit (not to the tray): the update goes in, then it starts again.
-            self.quit(ui.ctx());
+        let tip = format!("HasteClip {version} is ready: see what's new, and restart into it now, or it installs when you quit.");
+        let arrow = egui_phosphor::regular::ARROW_CIRCLE_UP;
+        let button = if compact { ui_kit::Btn::icon(ui_kit::Kind::Ghost, arrow) } else { ui_kit::Btn::ghost("Update ready").with_icon(arrow) };
+        if button.tip(tip).show(ui).clicked() {
+            self.open_whats_new(ui.ctx());
         }
     }
 
@@ -2612,9 +2677,9 @@ impl App {
         if let Some(id) = self.clips.iter().find(|c| c.path == clip && c.cloud_only()).and_then(|c| c.cloud.clone()) {
             drop(handoff);
             self.download_to_edit(&clip, &id);
-            self.editor = Some(editor::Editor::downloading(&clip, &id, self.settings.editor_picture_share, self.settings.editor_snap, from));
+            self.editor = Some(editor::Editor::downloading(&clip, &id, self.settings.editor_picture_share, self.settings.editor_snap, from, self.settings.export));
         } else {
-            self.editor = Some(editor::Editor::open(&self.ctx(), &clip, self.settings.editor_picture_share, self.settings.editor_snap, from, handoff));
+            self.editor = Some(editor::Editor::open(&self.ctx(), &clip, self.settings.editor_picture_share, self.settings.editor_snap, from, handoff, self.settings.export));
         }
         self.page = Page::Edit;
     }
@@ -2624,6 +2689,9 @@ impl App {
     fn listen_as_set(&self) {
         if viewer::volume(&self.ctx()).is_none() {
             viewer::set_volume(&self.ctx(), (self.settings.player_volume.clamp(0.0, 1.0), self.settings.player_muted));
+        }
+        if viewer::keep_pitch(&self.ctx()).is_none() {
+            viewer::set_keep_pitch(&self.ctx(), self.settings.player_keep_pitch);
         }
     }
 
@@ -2708,6 +2776,9 @@ impl App {
         if let Some((volume, muted)) = viewer::volume(ui.ctx()) {
             (self.settings.player_volume, self.settings.player_muted) = (volume, muted);
         }
+        if let Some(keep) = viewer::keep_pitch(ui.ctx()) {
+            self.settings.player_keep_pitch = keep;
+        }
         match outcome {
             viewer::ViewerOutcome::Stay => {}
             viewer::ViewerOutcome::Close => {
@@ -2717,6 +2788,10 @@ impl App {
                 self.page = Page::Clips;
                 // When the clips watched were opened: now, not as each opened.
                 self.cloud.index.save_used();
+            }
+            viewer::ViewerOutcome::SaveSound(sound) => {
+                let clip = v.clip().to_path_buf();
+                self.save_clip_sound(clip, sound, from);
             }
             viewer::ViewerOutcome::Edit => {
                 let clip = v.clip().to_path_buf();
@@ -2844,6 +2919,8 @@ impl App {
                 // As new: the editor stays open, on this clip, for the next
                 // one (cutting several out of one recording).
                 let as_new = new_name.as_ref().map(|n| n.trim().to_owned());
+                // How it's exported, for the next clip edited.
+                self.settings.export = export_ui::remember(&info, &edit.output);
                 self.start_render(target, info, edit, new_name, then);
                 match as_new {
                     Some(name) => self.toast(format!("Saving “{name}” as a new clip")),
@@ -2887,6 +2964,41 @@ impl App {
         if self.edit_return.take().is_some() {
             self.open_viewer_at(clip, resume, handoff);
         }
+    }
+
+    /// The player's Tracks saved: each source track's volume and mute, put
+    /// in the clip as the editor's Save would (its edit, if it has one,
+    /// kept otherwise). The player waits while it's saved, then plays it
+    /// from `at`.
+    fn save_clip_sound(&mut self, clip: PathBuf, sound: Vec<(f32, bool)>, at: Option<viewer::Resume>) {
+        if self.rec_state.recording {
+            self.toast_error("Stop recording before saving a clip's sound.");
+            return;
+        }
+        let target = store::EditTarget::of(&clip);
+        let info = match media::probe(&target.source) {
+            Ok(info) => info,
+            Err(e) => {
+                log::error!("player: can't save the clip's sound tracks, its recording didn't read: {e:#}");
+                self.toast_error(format!("Couldn't save the sound: {e}"));
+                return;
+            }
+        };
+        let mut edit = store::load_edit(&target).unwrap_or_else(|| media::Edit::new(&info));
+        if edit.tracks.len() != sound.len() {
+            log::error!("player: can't save the clip's sound tracks: {} set, its edit has {}", sound.len(), edit.tracks.len());
+            self.toast_error("Couldn't save the sound here: change it in the editor.");
+            return;
+        }
+        for (t, (gain, muted)) in edit.tracks.iter_mut().zip(sound) {
+            t.gain = gain;
+            t.muted = muted;
+        }
+        log::info!("player: saving the clip's sound tracks as set in Tracks ({} tracks, {} muted)", edit.tracks.len(), edit.tracks.iter().filter(|t| t.muted).count());
+        // Let go of its file: it's about to be replaced.
+        self.viewer = None;
+        self.start_render(target, info, edit, None, None);
+        self.open_viewer_at(clip, at, Handoff::default());
     }
 
     /// Render an edit in the background. `new_name`: save as a separate clip with
@@ -3657,5 +3769,60 @@ mod state_tests {
         let recorded = s.recorded_visual("D1");
         assert_eq!(capture_layer(0, recorded), LayerKey::Screen);
         assert_eq!(s.layer_title(capture_layer(0, recorded)), "Screen");
+    }
+}
+
+#[cfg(test)]
+mod edit_place_tests {
+    use super::*;
+
+    /// A 6 s clip with sound, made by ffmpeg.
+    fn video(path: &std::path::Path) {
+        let ok = media::ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=6"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
+            .args(["-map", "0", "-map", "1", "-c:v", "libx264", "-g", "30", "-c:a", "aac", "-metadata:s:a:0", "title=Mix"])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+
+    fn dated(path: &std::path::Path, days_ago: u64) {
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(days_ago * 86_400);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    }
+
+    fn order(lib: &std::path::Path) -> Vec<String> {
+        clips::scan(lib).iter().map(|c| c.name.clone()).collect()
+    }
+
+    /// Saving an edit over a clip, the first time and again, keeps its place
+    /// in the library's newest-first order: our own names and renamed clips.
+    #[test]
+    fn an_edit_saved_keeps_its_place() {
+        let _turn = store::LIBRARY_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let lib = std::env::temp_dir().join(format!("hc-edit-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(&lib).unwrap();
+        store::set_library(&lib);
+        let names = ["clip_2026-12-05_10-00-00.mp4", "Clutch ace.mp4", "clip_2026-11-01_10-00-00.mp4"];
+        for (n, days) in names.iter().zip([2, 10, 36]) {
+            video(&lib.join(n));
+            dated(&lib.join(n), days);
+        }
+        let before = order(&lib);
+        for round in 0..2 {
+            for n in &names[..2] {
+                let clip = lib.join(n);
+                let target = store::EditTarget::of(&clip);
+                let info = media::probe(&target.source).unwrap();
+                let mut edit = store::load_edit(&target).unwrap_or_else(|| media::Edit::new(&info));
+                edit.start = 1.0 + round as f64 * 0.5;
+                render_in_place(&target, &info, &edit, |_| {}).unwrap();
+                assert_eq!(order(&lib), before, "after saving {n}, round {round}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&lib);
     }
 }

@@ -346,6 +346,8 @@ pub enum ToastAction {
     Download(Vec<std::path::PathBuf>),
     /// Bring these cloud clips back out of Recently deleted (by id).
     Restore(Vec<String>),
+    /// Open Settings at this pane.
+    Settings(crate::settings_ui::Pane),
 }
 
 #[derive(Clone)]
@@ -832,9 +834,7 @@ impl App {
             let right = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let start = ui.cursor().max.x;
                 self.recorder(ui, compact);
-                if !compact {
-                    self.update_button(ui);
-                }
+                self.update_button(ui, compact);
                 // How the recording keeps up: warnings, and frame blending's rate.
                 self.skipped_warning(ui, compact);
                 self.blend_status(ui, compact);
@@ -927,6 +927,7 @@ impl App {
                         self.restore(&ctx, id);
                     }
                 }
+                ToastAction::Settings(pane) => self.open_settings(pane),
             }
         }
     }

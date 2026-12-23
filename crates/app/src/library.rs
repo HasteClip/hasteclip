@@ -398,7 +398,7 @@ impl App {
     /// Delete clips: everywhere, or (`Deleting::Download`) only the files
     /// here, for good, the clips staying in the library from the cloud.
     pub(crate) fn delete_as(&mut self, paths: &[PathBuf], how: Deleting) {
-        let permanently = how == Deleting::Download || self.settings.delete_permanently;
+        let permanently = how != Deleting::Everywhere || self.settings.delete_permanently;
         // Where the player goes if its clip goes: the next clip it steps to
         // (in what's shown, in its order), else the one before.
         let after = self.viewer.as_ref().map(|v| v.clip().to_path_buf()).filter(|c| paths.contains(c)).map(|current| {
@@ -520,6 +520,8 @@ impl App {
         let here_too = binned.cloud.len() < moved.len();
         if let Some(e) = error {
             self.toast_error(format!("Couldn't delete: {e}"));
+        } else if how == Deleting::ForRoom {
+            // Said by the caller.
         } else if busy > 0 {
             self.toast_error("Clips that are still saving an edit were kept.");
         } else if !moved.is_empty() && in_cloud > 0 {
@@ -1205,6 +1207,9 @@ pub(crate) enum Deleting {
     /// Only its file here, for good: it's in the cloud, and stays in the
     /// library, playing from there.
     Download,
+    /// For good, to keep the library under its size (`library_limit`),
+    /// which says so itself.
+    ForRoom,
 }
 
 fn file_name_of(path: &Path) -> String {
@@ -1382,7 +1387,7 @@ mod scale_tests {
         let mut version = 0;
         let update = |shown: &mut crate::library_grid::Shown, f: &Filter, q: &str, v: u64| {
             shown.update(
-                crate::library_grid::Inputs { clips: &clips, library_version: v, collections: &cols, filter: f, kind: ShowKind::All, links: &crate::links::Links::default(), query: q, sort: crate::settings::LibrarySort::Newest, lengths_version: 0, placeholders: 0, new_renders: Vec::new(), renders: &[] },
+                crate::library_grid::Inputs { clips: &clips, library_version: v, collections: &cols, filter: f, kind: ShowKind::All, links: &crate::links::Links::default(), query: q, sort: crate::settings::LibrarySort::Newest, lengths_version: 0, placeholders: 0, new_renders: Vec::new(), renders: &[], render_sources: &[] },
                 false,
                 |_| None,
             )
