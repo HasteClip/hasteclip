@@ -127,6 +127,8 @@ pub struct Inputs<'a> {
     pub placeholders: usize,
     pub new_renders: Vec<usize>,
     pub renders: &'a [PathBuf],
+    /// The clip each render is made from.
+    pub render_sources: &'a [PathBuf],
 }
 
 impl Shown {
@@ -173,7 +175,15 @@ impl Shown {
         order(&mut shown, clips, inp.sort, length);
         let old = std::mem::take(&mut self.groups);
         self.before = old.iter().map(|g| g.items.iter().map(|it| (key_for(it, clips, inp.renders), it.clone())).collect()).collect();
-        self.groups = group(clips, &shown, inp.sort, &query, inp.placeholders, &inp.new_renders, today);
+        // A clip being saved as new goes beside the one it's cut from,
+        // where it lands once it's saved (dated as that one: see
+        // `keep_date`), when that one's shown.
+        let new_renders: Vec<(usize, Option<usize>)> = inp
+            .new_renders
+            .iter()
+            .map(|&r| (r, inp.render_sources.get(r).and_then(|src| shown.iter().copied().find(|&i| clips[i].path == *src))))
+            .collect();
+        self.groups = group(clips, &shown, inp.sort, &query, inp.placeholders, &new_renders, today);
         self.days = self.groups.iter().filter_map(|g| g.day).collect();
         self.in_filter = filtered.len();
         self.shots_in_filter = filtered.iter().filter(|&&i| clips[i].is_image()).count();
@@ -234,24 +244,40 @@ fn views(clips: &[Clip], cols: &Collections, sets: &HashMap<String, HashSet<Path
 }
 
 /// Into days (or one group when sorted by length or size). New cards (a
-/// recording, a clip being saved) belong to today.
-fn group(clips: &[Clip], shown: &[usize], sort: LibrarySort, query: &str, placeholders: usize, new_renders: &[usize], today: chrono::NaiveDate) -> Vec<Group> {
+/// recording, a clip being saved) belong to today; but a clip being saved
+/// as new, by days, beside the one it's cut from (`new_renders`: each
+/// render, and that clip's index when it's shown), where it will be: had
+/// it gone at the top, every card moved along a place while it was saved,
+/// and it jumped down to its place after (#133).
+fn group(clips: &[Clip], shown: &[usize], sort: LibrarySort, query: &str, placeholders: usize, new_renders: &[(usize, Option<usize>)], today: chrono::NaiveDate) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
-    let mut live: Vec<GridItem> = (0..placeholders).map(GridItem::Placeholder).chain(new_renders.iter().map(|&i| GridItem::NewRender(i))).collect();
     let by_day = sort.by_day();
+    let beside = |r: &(usize, Option<usize>)| by_day && r.1.is_some();
+    let mut live: Vec<GridItem> = (0..placeholders).map(GridItem::Placeholder).chain(new_renders.iter().filter(|r| !beside(r)).map(|&(i, _)| GridItem::NewRender(i))).collect();
+    // Newest first, a new clip comes before the one it's from (it's dated
+    // a moment after it); oldest first, after.
+    let cut_from = |i: usize| new_renders.iter().filter(move |r| beside(r) && r.1 == Some(i)).map(|&(r, _)| GridItem::NewRender(r));
     if !live.is_empty() && query.is_empty() && by_day && sort == LibrarySort::Newest {
         groups.push(Group { day: Some(today), items: std::mem::take(&mut live), clips: 0, shots: 0 });
     }
     for &i in shown {
         let day = by_day.then(|| clips[i].day());
         let shot = usize::from(clips[i].is_image());
+        let mut items: Vec<GridItem> = Vec::new();
+        if sort == LibrarySort::Newest {
+            items.extend(cut_from(i));
+        }
+        items.push(GridItem::Clip(i));
+        if sort == LibrarySort::Oldest {
+            items.extend(cut_from(i));
+        }
         match groups.last_mut() {
             Some(g) if g.day == day => {
-                g.items.push(GridItem::Clip(i));
+                g.items.extend(items);
                 g.clips += 1;
                 g.shots += shot;
             }
-            _ => groups.push(Group { day, items: vec![GridItem::Clip(i)], clips: 1, shots: shot }),
+            _ => groups.push(Group { day, items, clips: 1, shots: shot }),
         }
     }
     if !live.is_empty() {
@@ -633,9 +659,39 @@ mod tests {
     fn layout_of(clips: &[Clip], filter: &Filter, width: f32) -> (Shown, Layout) {
         let cols = Collections::default();
         let mut shown = Shown::default();
-        shown.update(Inputs { clips, library_version: 1, collections: &cols, filter, kind: ShowKind::All, links: &crate::links::Links::default(), query: "", sort: LibrarySort::Newest, lengths_version: 0, placeholders: 0, new_renders: Vec::new(), renders: &[] }, false, |_| None);
+        shown.update(Inputs { clips, library_version: 1, collections: &cols, filter, kind: ShowKind::All, links: &crate::links::Links::default(), query: "", sort: LibrarySort::Newest, lengths_version: 0, placeholders: 0, new_renders: Vec::new(), renders: &[], render_sources: &[] }, false, |_| None);
         let l = Layout::new(&shown.groups, Metrics::for_width(width), |_| 1.0, |it| key_for(it, clips, &[]));
         (shown, l)
+    }
+
+    /// A clip being saved as new sits beside the one it's cut from, in
+    /// that one's day, where it will be once it's saved (not at the top,
+    /// moving every card along, #133); with the one it's from not shown, or
+    /// by size, at the top as before.
+    #[test]
+    fn a_clip_saved_as_new_sits_beside_its_source() {
+        let clips: Vec<Clip> = (0..25).map(|i| clip(i, "osu!")).collect();
+        let cols = Collections::default();
+        let (renders, sources) = ([PathBuf::from("/lib/osu!/new.mp4")], [clips[12].path.clone()]);
+        let items = |sort, sources: &[PathBuf]| {
+            let mut shown = Shown::default();
+            let inp = Inputs { clips: &clips, library_version: 1, collections: &cols, filter: &Filter::All, kind: ShowKind::All, links: &crate::links::Links::default(), query: "", sort, lengths_version: 0, placeholders: 0, new_renders: vec![0], renders: &renders, render_sources: sources };
+            shown.update(inp, false, |_| None);
+            shown.groups.iter().map(|g| g.items.clone()).collect::<Vec<_>>()
+        };
+        let pos = |groups: &[Vec<GridItem>], it: &GridItem| groups.iter().enumerate().find_map(|(g, items)| items.iter().position(|x| x == it).map(|p| (g, p)));
+        let newest = items(LibrarySort::Newest, &sources);
+        let (g, p) = pos(&newest, &GridItem::NewRender(0)).unwrap();
+        assert_eq!(newest[g].get(p + 1), Some(&GridItem::Clip(12)), "newest first: just before its source");
+        let oldest = items(LibrarySort::Oldest, &sources);
+        let (g, p) = pos(&oldest, &GridItem::NewRender(0)).unwrap();
+        assert_eq!(oldest[g][p - 1], GridItem::Clip(12), "oldest first: just after it");
+        // Its source isn't shown (gone, say): at the top, in today.
+        let elsewhere = items(LibrarySort::Newest, &[PathBuf::from("/lib/other.mp4")]);
+        assert_eq!(elsewhere[0], vec![GridItem::NewRender(0)]);
+        // Not by day: at the start.
+        let largest = items(LibrarySort::Largest, &sources);
+        assert_eq!(largest[0][0], GridItem::NewRender(0));
     }
 
     /// The rows on screen are found by arithmetic; every card in them, and
@@ -803,7 +859,7 @@ mod tests {
         let cols = Collections::default();
         let links = crate::links::Links::default();
         let osu = Filter::Folder("osu!".into());
-        let inp = |kind, q: &'static str| Inputs { clips: &clips, library_version: 1, collections: &cols, filter: &osu, kind, links: &links, query: q, sort: LibrarySort::Newest, lengths_version: 0, placeholders: 0, new_renders: Vec::new(), renders: &[] };
+        let inp = |kind, q: &'static str| Inputs { clips: &clips, library_version: 1, collections: &cols, filter: &osu, kind, links: &links, query: q, sort: LibrarySort::Newest, lengths_version: 0, placeholders: 0, new_renders: Vec::new(), renders: &[], render_sources: &[] };
         let mut shown = Shown::default();
         for kind in [ShowKind::All, ShowKind::Clips, ShowKind::Screenshots] {
             shown.update(inp(kind, ""), false, |_| None);
@@ -821,7 +877,7 @@ mod tests {
         let cols = Collections::default();
         let mut shown = Shown::default();
         let links = crate::links::Links::default();
-        let inp = |q: &'static str| Inputs { clips: &clips, library_version: 1, collections: &cols, filter: &Filter::All, kind: ShowKind::All, links: &links, query: q, sort: LibrarySort::Newest, lengths_version: 0, placeholders: 0, new_renders: Vec::new(), renders: &[] };
+        let inp = |q: &'static str| Inputs { clips: &clips, library_version: 1, collections: &cols, filter: &Filter::All, kind: ShowKind::All, links: &links, query: q, sort: LibrarySort::Newest, lengths_version: 0, placeholders: 0, new_renders: Vec::new(), renders: &[], render_sources: &[] };
         assert!(shown.update(inp(""), false, |_| None));
         assert!(!shown.update(inp(""), false, |_| None));
         assert!(shown.update(inp("12"), false, |_| None));
@@ -843,7 +899,7 @@ mod tests {
         let links = crate::links::Links::default();
         let steps = |sort, filter: &Filter, query: &str, playing: usize| {
             let mut shown = Shown::default();
-            shown.update(Inputs { clips: &clips, library_version: 1, collections: &cols, filter, kind: ShowKind::All, links: &links, query, sort, lengths_version: 0, placeholders: 0, new_renders: Vec::new(), renders: &[] }, false, length);
+            shown.update(Inputs { clips: &clips, library_version: 1, collections: &cols, filter, kind: ShowKind::All, links: &links, query, sort, lengths_version: 0, placeholders: 0, new_renders: Vec::new(), renders: &[], render_sources: &[] }, false, length);
             shown.steps(&clips, &clips[playing].path, length)
         };
         let (all, cs2) = (Filter::All, Filter::Folder("CS2".into()));

@@ -55,6 +55,19 @@ pub(crate) use camera::{controls as camera_controls, picture as camera_picture, 
 pub use system::{app_window_size, cursor_state, display_bounds, foreground_app_path, foreground_exe, list_apps, list_screens, list_windowed_apps};
 pub(crate) use system::display_pixels;
 
+/// Whether HasteClip runs as administrator (the app's Run as administrator).
+pub fn elevated() -> bool {
+    system::elevated()
+}
+
+/// Whether the window in front runs as administrator and HasteClip doesn't.
+/// Windows then keeps every key from HasteClip: the registered shortcuts
+/// and the key hook alike (tried: real presses in an elevated window reach
+/// neither).
+pub fn front_above_us() -> bool {
+    !system::elevated() && system::foreground_window().is_some_and(|w| system::runs_elevated(system::window_pid(w)) == Some(true))
+}
+
 pub fn av1_support() -> crate::Av1Support {
     encode::av1_support()
 }

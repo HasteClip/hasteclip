@@ -30,7 +30,7 @@
 //! with sound in it ([`clip_tracks`]). A track that starts partway through
 //! starts with silence ([`SILENT_AAC`]), so it stays in time with the
 //! others, and one that's silent all through (an app that doesn't run, a
-//! source added after) isn't there at all.
+//! source muted all that time or added after) isn't there at all.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

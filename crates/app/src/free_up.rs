@@ -5,25 +5,26 @@
 //!   was cut from, so the edit can be changed. Keep it, trim it to what the
 //!   edit uses, or delete it (see [`store::free_up`]).
 //! - **Make them smaller**: encode the clips again at a lower resolution,
-//!   frame rate or quality. An edited clip is made again from its original
-//!   (the best it can look); one never edited is replaced by its smaller
+//!   frame rate or quality, with the video settings every export has
+//!   (`video_form.rs`). An edited clip is made again from its original (the
+//!   best it can look); one never edited is replaced by its smaller
 //!   version.
 //!
-//! The dialog says what each way frees, and what it all comes to, worked
-//! out for each clip as the choices change. The editor has the originals'
-//! ways as the last step of an edit instead, under Save ▾, and its own
-//! export settings for the quality.
+//! The dialog says what the clips take now and what they would after,
+//! worked out for each clip as the choices change. The editor has the
+//! originals' ways as the last step of an edit instead, under Save ▾, and
+//! its own export settings for the quality.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use egui::{Pos2, Sense, Stroke, StrokeKind};
 use media::{ClipInfo, Edit};
 
-use crate::export_ui::{self, LEVELS};
+use crate::export_ui;
 use crate::store::{self, FreeUp};
-use crate::theme::{self, W};
-use crate::ui_kit::{self, Choice, ChoiceField, Chosen, Custom};
+use crate::theme::icon;
+use crate::ui_kit::{self, Btn, FIELD_W, List, Row, Seg};
+use crate::video_form::{self, Bitrates, Blending, Codecs, Of, Quality};
 use crate::{App, RenderDone, RenderJob};
 
 /// A clip re-encoded smaller has to come out at most this share of what it
@@ -33,27 +34,23 @@ const WORTH: f64 = 0.85;
 
 /// How "Make them smaller" makes them: at most this height and frame rate
 /// (`None`: each clip's own), at this quality.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Smaller {
     codec: Option<media::OutputCodec>,
     height: Option<u32>,
     fps: Option<u32>,
+    /// With a lower frame rate, the frames left out are blended in: from
+    /// this rate at most ([`u32::MAX`]: from every frame a clip has).
+    blend: Option<u32>,
+    soft: bool,
     quality: Quality,
 }
 
 impl Default for Smaller {
-    /// 1080p at Smaller: worth it for clips recorded at Settings' defaults.
+    /// 1080p at Low: worth it for clips recorded at Settings' defaults.
     fn default() -> Self {
-        Self { codec: None, height: Some(1080), fps: None, quality: Quality::Level(2) }
+        Self { codec: None, height: Some(1080), fps: None, blend: None, soft: false, quality: Quality::Level(2) }
     }
-}
-
-/// A quality for clips of all sizes: a level (of [`LEVELS`]), worked out
-/// for each clip's picture, or a bitrate typed (kbps).
-#[derive(Clone, Copy, PartialEq)]
-enum Quality {
-    Level(usize),
-    Kbps(u32),
 }
 
 /// What's known of a clip asked about, read in the background.
@@ -73,6 +70,7 @@ struct Item {
 }
 
 /// What's done to one clip, and about what it frees.
+#[derive(Clone)]
 struct Plan {
     /// Made again with this edit (its output smaller).
     render: Option<Edit>,
@@ -82,11 +80,29 @@ struct Plan {
 }
 
 impl Item {
+    /// The picture and frame rate the clip has now: the recording's, or
+    /// what its edit made of them.
+    fn now(&self) -> (u32, u32) {
+        let o = self.edit.as_ref().map(|e| e.output).unwrap_or_default();
+        (o.size(&self.info).1, o.frame_rate(&self.info).round() as u32)
+    }
+
+    /// The codec the clip's in now.
+    fn codec_now(&self) -> media::VideoCodec {
+        match &self.edit {
+            Some(e) if self.edited => e.output.resolved_codec(&self.info),
+            _ => self.info.codec,
+        }
+    }
+
     /// The clip's edit, its picture made no bigger than `s` allows (never
-    /// bigger than it's set to already; a size to fit under gives way to the
+    /// bigger than it's set to already; a size limit gives way to the
     /// quality chosen here).
     fn capped(&self, s: &Smaller) -> Option<Edit> {
         let mut e = self.edit.clone()?;
+        // The picture a size limit left it, and never bigger.
+        e.output = e.output.fitted(&self.info, &e);
+        let (_, fps) = self.now();
         let o = &mut e.output;
         o.max_mb = None;
         if s.codec.is_some() {
@@ -95,19 +111,14 @@ impl Item {
         if let Some(h) = s.height {
             o.height = Some(o.height.map_or(h, |x| x.min(h)));
         }
-        if let Some(f) = s.fps {
-            o.fps = Some(o.fps.map_or(f, |x| x.min(f)));
+        // Frames left out here are blended in as chosen here; else as its
+        // edit has it.
+        if let Some(f) = s.fps.filter(|&f| f < fps) {
+            o.fps = Some(f);
+            o.blend_fps = s.blend.and_then(|most| video_form::nearest_blend(&media::blend_rates(f, self.info.fps), most));
+            o.blend_shape = video_form::shape(s.soft);
         }
         Some(e)
-    }
-
-    /// What each quality level comes to for this clip made `s`, in kbps.
-    fn level_bitrates(&self, s: &Smaller) -> Option<[u32; 3]> {
-        let o = self.capped(s)?.output;
-        let (w, h) = o.size(&self.info);
-        let fps = o.frame_rate(&self.info);
-        let codec = o.resolved_codec(&self.info);
-        Some(LEVELS.map(|(_, share, _)| export_ui::level_kbps(w, h, fps, codec, share)))
     }
 
     /// The clip's edit, made to come out `s`, if that's worth it: and about
@@ -115,13 +126,31 @@ impl Item {
     fn smaller(&self, s: &Smaller) -> Option<(Edit, u64)> {
         let mut e = self.capped(s)?;
         let kbps = match s.quality {
-            Quality::Level(i) => self.level_bitrates(s)?[i],
-            Quality::Kbps(k) => k,
+            Quality::Original => None,
+            Quality::Level(i) => Some(export_ui::levels(&self.info, &e.output)[i]),
+            Quality::Kbps(k) => Some(k),
         };
         let o = &mut e.output;
-        o.video_kbps = Some(o.video_kbps.map_or(kbps, |x| x.min(kbps)));
+        // (Never more than its edit gave it.)
+        o.video_kbps = o.video_kbps.into_iter().chain(kbps).min();
         let bytes = e.output.estimate_bytes(&self.info, &e)?;
         ((bytes as f64) < self.clip_bytes as f64 * WORTH).then_some((e, bytes))
+    }
+
+    /// What this clip's quality can be, made `s`.
+    fn bitrates(&self, s: &Smaller) -> Option<Bitrates> {
+        let e = self.capped(s)?;
+        Some(Bitrates { own: e.output.video_kbps_for(&self.info, &e), auto: false, levels: export_ui::levels(&self.info, &e.output) })
+    }
+
+    /// About how big it comes out made `s`, at `kbps` (`None`: as much as
+    /// its picture has now).
+    fn sized(&self, s: &Smaller, kbps: Option<u32>) -> Option<u64> {
+        let mut e = self.capped(s)?;
+        if kbps.is_some() {
+            e.output.video_kbps = kbps;
+        }
+        e.output.estimate_bytes(&self.info, &e)
     }
 
     fn plan(&self, originals: Option<FreeUp>, smaller: Option<&Smaller>) -> Plan {
@@ -158,6 +187,205 @@ pub(crate) struct Ask {
     /// Make them smaller, and how.
     smaller_on: bool,
     smaller: Smaller,
+    /// What the choices come to, worked out when they change.
+    outcome: Option<Outcome>,
+}
+
+/// What's chosen: for the originals, and how the clips are made smaller.
+type Choices = (Option<FreeUp>, Option<Smaller>);
+
+/// What `choices` come to for the clips asked about.
+struct Outcome {
+    choices: Choices,
+    /// Each clip's, in their order.
+    plans: Vec<Plan>,
+    /// What they take now, originals and all, and what's freed of it.
+    now: u64,
+    frees: u64,
+    /// How many are made smaller, would be but are about that small
+    /// already, and can't be (their edit's missing).
+    smaller: usize,
+    small_already: usize,
+    lost: usize,
+    /// How many of those made smaller were never edited: replaced.
+    replaced: usize,
+}
+
+impl Outcome {
+    fn of(items: &[Item], choices: Choices) -> Self {
+        let (originals, smaller) = choices;
+        let plans: Vec<Plan> = items.iter().map(|i| i.plan(originals, smaller.as_ref())).collect();
+        let count = |f: &dyn Fn(&Item, &Plan) -> bool| items.iter().zip(&plans).filter(|(i, p)| f(i, p)).count();
+        Self {
+            choices,
+            now: items.iter().map(|i| i.clip_bytes + i.kept_bytes).sum(),
+            frees: plans.iter().map(|p| p.frees).sum(),
+            smaller: count(&|_, p| p.render.is_some()),
+            small_already: if smaller.is_some() { count(&|i, p| p.render.is_none() && i.edit.is_some()) } else { 0 },
+            lost: if smaller.is_some() { count(&|i, _| i.edit.is_none()) } else { 0 },
+            replaced: count(&|i, p| !i.edited && p.render.is_some()),
+            plans,
+        }
+    }
+
+    /// What becomes of the clips themselves, in words. `picture`: what the
+    /// only one asked about comes out as.
+    fn words(&self, picture: Option<String>) -> String {
+        let clips = |n: usize| if n == 1 { "1 clip".to_owned() } else { format!("{n} clips") };
+        let left = self.small_already + self.lost;
+        match (self.choices.1.is_some(), self.plans.len()) {
+            (false, 1) => "The clip itself stays as it is".to_owned(),
+            (false, _) => "The clips themselves stay as they are".to_owned(),
+            (true, 1) if self.lost == 1 => "It can't be made again: its edit is missing".to_owned(),
+            (true, 1) if self.smaller == 0 => "Already about this small, so it stays as it is".to_owned(),
+            (true, 1) => picture.unwrap_or_default(),
+            (true, _) if self.smaller == 0 => "All already about this small, so they stay as they are".to_owned(),
+            (true, _) if left == 0 => format!("{} made smaller", clips(self.smaller)),
+            (true, _) => format!("{} made smaller, {left} already small enough", clips(self.smaller)),
+        }
+    }
+}
+
+/// What was clicked in the dialog.
+#[derive(Clone, Copy, PartialEq)]
+enum Pressed {
+    Go,
+    Cancel,
+}
+
+impl Ask {
+    fn many(&self) -> bool {
+        self.paths.len() > 1
+    }
+
+    fn choices(&self) -> Choices {
+        (self.originals.filter(|_| self.with_original > 0), self.smaller_on.then_some(self.smaller))
+    }
+
+    /// Work out what's chosen, once the clips are read and when it changes.
+    fn work_out(&mut self) {
+        let items = self.items.clone();
+        let Some(items) = items.get() else { return };
+        // Trimming that frees nothing isn't offered.
+        if trim_frees(items) == 0 && self.originals == Some(FreeUp::Trim) {
+            self.originals = None;
+        }
+        let choices = self.choices();
+        if self.outcome.as_ref().is_none_or(|o| o.choices != choices) {
+            self.outcome = Some(Outcome::of(items, choices));
+        }
+    }
+
+    fn frees(&self) -> u64 {
+        self.outcome.as_ref().map_or(0, |o| o.frees)
+    }
+
+    /// What's to be done to each clip that anything is.
+    fn work(&self) -> Vec<(store::EditTarget, ClipInfo, Plan)> {
+        let items = self.items.get().into_iter().flatten();
+        let plans = self.outcome.iter().flat_map(|o| &o.plans);
+        items.zip(plans).filter(|(_, p)| p.render.is_some() || p.then.is_some()).map(|(i, p)| (i.target.clone(), i.info.clone(), p.clone())).collect()
+    }
+
+    /// What's in the dialog: `one`, the clip when it's only one, with its
+    /// picture.
+    fn ui(&mut self, ui: &mut egui::Ui, one: Option<(&crate::clips::Clip, Option<&egui::TextureHandle>)>, permanently: bool) -> Option<Pressed> {
+        let many = self.many();
+        let items = self.items.clone();
+        let items = items.get().map(Vec::as_slice);
+        ui_kit::dialog_title(ui, "Free up space");
+        match one {
+            Some((c, tex)) => {
+                let under = if c.kept_bytes > 0 { format!("{}, and {} for its original recording", c.human_size(), crate::clips::human_bytes(c.kept_bytes)) } else { c.human_size() };
+                crate::library::clip_row(ui, c, tex, Some(&under));
+            }
+            None => {
+                let left_out = match self.skipped {
+                    0 => String::new(),
+                    n => format!(" {n} more selected {} left out: screenshots, and clips still saving.", if n == 1 { "is" } else { "are" }),
+                };
+                ui_kit::dialog_text(ui, &format!("{} clips.{left_out}", self.paths.len()));
+            }
+        }
+        ui.add_space(12.0);
+
+        // What it comes to.
+        let o = self.outcome.as_ref();
+        let picture = items.filter(|i| i.len() == 1).zip(o).and_then(|(i, o)| {
+            let edit = o.plans[0].render.as_ref()?;
+            Some(video_form::Making { info: &i[0].info, edit, cap: None }.comes_to().1)
+        });
+        let words = o.map_or("Working it out…".to_owned(), |o| o.words(picture));
+        let sizes = video_form::Sizes {
+            names: ["Now", "After"],
+            now: o.map(|o| o.now),
+            after: o.map(|o| o.now.saturating_sub(o.frees)),
+            // (Deleting, and leaving them as they are, is known.)
+            about: o.is_some_and(|o| o.smaller > 0 || (o.frees > 0 && o.choices.0 == Some(FreeUp::Trim))),
+            words: &words,
+            trouble: false,
+            why: None,
+            pad: ui_kit::ROW_PAD,
+        };
+        video_form::size_card(ui, "free_up", &sizes);
+        ui.add_space(10.0);
+
+        // How.
+        let costs = costs_words(self.paths.len(), o.map_or(0, |o| o.replaced), permanently);
+        const SLOW: &str = "Encoding takes a while. It goes on in the background, and clips show as saving until they're done. An edited clip is made again from its original recording, the best it can look.";
+        ui_kit::list(ui, "free_up", |l| {
+            if self.with_original == 0 {
+                // Making them smaller is all there is to do.
+                let label = if many { "Make the clips smaller" } else { "Make the clip smaller" };
+                l.row(Row::new(label).note(costs).tip("Making clips smaller", SLOW), |_| ());
+                l.well("free_up_smaller", true, |l| smaller_rows(l, items, &mut self.smaller));
+                return;
+            }
+            self.originals_row(l, items.map(trim_frees), permanently);
+            let label = if many { "Make the clips smaller too" } else { "Make the clip smaller too" };
+            l.row(Row::new(label).note(costs).tip("Making clips smaller", SLOW), |ui| ui_kit::switch(ui, &mut self.smaller_on));
+            l.well("free_up_smaller", self.smaller_on, |l| smaller_rows(l, items, &mut self.smaller));
+        });
+
+        let mut pressed = None;
+        ui_kit::dialog_buttons(ui, |ui| {
+            let frees = Some(self.frees()).filter(|&f| f > 0);
+            let label = frees.map_or("Free up space".to_owned(), |f| format!("Free up {}", export_ui::human_bytes(f)));
+            let go = if self.choices().0 == Some(FreeUp::Delete) { Btn::new(ui_kit::Kind::Stop, label).with_icon(icon::TRASH) } else { Btn::primary(label) };
+            if go.enabled(frees.is_some()).show(ui).clicked() {
+                pressed = Some(Pressed::Go);
+            }
+            if ui.add(ui_kit::button("Cancel", false).ghost()).clicked() {
+                pressed = Some(Pressed::Cancel);
+            }
+        });
+        pressed
+    }
+
+    /// Their original recordings: kept, trimmed (about `trim` bytes less;
+    /// `None`: not worked out yet) or deleted.
+    fn originals_row(&mut self, l: &mut List, trim: Option<u64>, permanently: bool) {
+        let many = self.many();
+        let label = if many { "Original recordings" } else { "Original recording" };
+        let about = "An edited clip keeps the recording it was cut from, so its edit can be changed later, or undone. It often takes more space than the clip itself.";
+        let row = Row::new(label).note(original_words(self.originals, many, trim, permanently)).warn(self.originals == Some(FreeUp::Delete)).tip("Original recordings", about);
+        l.row(row, |ui| {
+            let nothing = trim == Some(0);
+            let trim_tip = if nothing { "Nothing to trim: already about as short as the edit".to_owned() } else { trim.map_or("Working it out…".to_owned(), |b| format!("Frees about {}", export_ui::human_bytes(b))) };
+            let delete_tip = format!("Frees {}", export_ui::human_bytes(self.kept));
+            let opts = [Seg::from("Keep"), Seg { icon: None, label: "Trim", tip: Some(&trim_tip) }, Seg { icon: None, label: "Delete", tip: Some(&delete_tip) }];
+            let ways = [None, Some(FreeUp::Trim), Some(FreeUp::Delete)];
+            let now = ways.iter().position(|&w| w == self.originals).unwrap_or(0);
+            if let Some(i) = ui_kit::segmented_each(ui, "free_up_originals", &opts, now, Some(FIELD_W), |i| i != 1 || !nothing) {
+                self.originals = ways[i];
+            }
+        });
+    }
+}
+
+/// About what trimming all the originals to their edits frees.
+fn trim_frees(items: &[Item]) -> u64 {
+    items.iter().filter(|i| i.edited).map(|i| i.trim_bytes).sum()
 }
 
 /// Clips being freed up together: one toast for all of them once they're done.
@@ -202,7 +430,7 @@ impl App {
         // smaller.
         let (originals, smaller_on) = if with_original > 0 { (Some(FreeUp::Trim), false) } else { (None, true) };
         let smaller = ctx_smaller(&self.ctx());
-        self.free_up = Some(Ask { skipped: paths.len() - paths_with.len(), paths: paths_with, with_original, kept, items, originals, smaller_on, smaller });
+        self.free_up = Some(Ask { skipped: paths.len() - paths_with.len(), paths: paths_with, with_original, kept, items, originals, smaller_on, smaller, outcome: None });
     }
 
     /// The Free up space dialog, while it's asked.
@@ -214,189 +442,34 @@ impl App {
             _ => None,
         };
         let tex = one.as_ref().and_then(|c| self.thumbs.get(ctx, c).and_then(|t| t.texture.clone()));
-        let many = ask.paths.len() > 1;
-        let items = ask.items.get();
-        let all = |f: &dyn Fn(&Item) -> u64| items.map(|i| i.iter().map(f).sum::<u64>());
-        let trim = all(&|i| if i.edited { i.trim_bytes } else { 0 });
-        let total = all(&|i| i.clip_bytes + i.kept_bytes);
-        // Trimming that frees nothing isn't offered.
-        if trim == Some(0) && ask.originals == Some(FreeUp::Trim) {
-            ask.originals = None;
-        }
-        let smaller = ask.smaller_on.then_some(ask.smaller);
-        let plans: Option<Vec<Plan>> = items.map(|i| i.iter().map(|i| i.plan(ask.originals, smaller.as_ref())).collect());
-        let frees = plans.as_ref().map(|p| p.iter().map(|p| p.frees).sum::<u64>());
-        let made_smaller = plans.as_ref().map_or(0, |p| p.iter().filter(|p| p.render.is_some()).count());
-        let not_worth = items.zip(smaller.as_ref()).map_or(0, |(i, _)| i.iter().filter(|i| i.edit.is_some()).count() - made_smaller);
-        let replaced = items.zip(plans.as_ref()).map_or(0, |(i, p)| i.iter().zip(p).filter(|(i, p)| !i.edited && p.render.is_some()).count());
-        // The tallest picture and fastest rate among them: what's offered below.
-        let top_h = items.and_then(|i| i.iter().map(|i| i.info.height).max()).unwrap_or(4320);
-        let top_fps = items.and_then(|i| i.iter().map(|i| i.info.fps.round() as u32).max()).unwrap_or(240);
-        let (them, they) = if many { ("them", "they") } else { ("it", "it") };
-
-        let mut go = false;
-        let mut cancel = false;
+        ask.work_out();
+        let choices = ask.choices();
         // A value being typed when the frame began: Enter and Esc are its
         // (applying or putting it back), not the dialog's.
         let typing = ctx.memory(|m| m.focused().is_some());
         let modal = ui_kit::dialog(ctx, "free_up_clips", 480.0, |ui| {
-            let p = theme::pal(ui);
-            ui_kit::dialog_title(ui, "Free up space");
-            match &one {
-                Some(c) => {
-                    let under = if c.kept_bytes > 0 { format!("{}, and {} for its original recording", c.human_size(), crate::clips::human_bytes(c.kept_bytes)) } else { c.human_size() };
-                    crate::library::clip_row(ui, c, tex.as_ref(), Some(&under));
-                }
-                None => ui_kit::dialog_text(ui, &format!("{} clips, {}", ask.paths.len(), total.map_or("…".to_owned(), export_ui::human_bytes))),
-            }
-            if ask.skipped > 0 {
-                ui_kit::hint(ui, &format!("{} more selected {} left out: screenshots, and clips still saving.", ask.skipped, if ask.skipped == 1 { "is" } else { "are" }));
-            }
-
-            // --- Their original recordings ---
-            if ask.with_original > 0 {
-                section(ui, "Original recording", if many { "s" } else { "" });
-                ui_kit::hint(ui, &if many {
-                    format!("{} of them keep the recording they were cut from ({}), so their edits can be changed later.", ask.with_original, export_ui::human_bytes(ask.kept))
-                } else {
-                    "Kept so the edit can be changed later, or reverted.".to_owned()
-                });
-                ui.add_space(8.0);
-                let id = egui::Id::new("free_up_originals");
-                if choice_row(ui, id.with("keep"), ask.originals.is_none(), true, false, "Keep", if many { "Their edits can still be changed." } else { "The edit can still be changed." }, "").clicked() {
-                    ask.originals = None;
-                }
-                ui.add_space(6.0);
-                let (trim_text, trim_amount) = match trim {
-                    Some(0) => (if many { "Each one is already about as short as its edit." } else { "It's already about as short as the edit." }, "Nothing".to_owned()),
-                    t => (
-                        if many { "Keeps only the part each edit uses: they can still be changed within it." } else { "Keeps only the part the edit uses: it can still be changed within it." },
-                        t.map_or("…".to_owned(), |b| format!("about {}", export_ui::human_bytes(b))),
-                    ),
-                };
-                if choice_row(ui, id.with("trim"), ask.originals == Some(FreeUp::Trim), trim != Some(0), false, "Trim", trim_text, &trim_amount).clicked() {
-                    ask.originals = Some(FreeUp::Trim);
-                }
-                ui.add_space(6.0);
-                let mut delete_text = if many { "The clips stay as they are, but their edits can't be changed or reverted any more." } else { "The clip stays as it is, but its edit can't be changed or reverted any more." }.to_owned();
-                if !permanently {
-                    delete_text.push_str(&format!(" {} go to the {}.", if many { "They" } else { "It" }, store::bin_name()));
-                }
-                if choice_row(ui, id.with("delete"), ask.originals == Some(FreeUp::Delete), true, true, "Delete", &delete_text, &export_ui::human_bytes(ask.kept)).clicked() {
-                    ask.originals = Some(FreeUp::Delete);
-                }
-            }
-
-            // --- Make them smaller ---
-            ui.add_space(if ask.with_original > 0 { 14.0 } else { 10.0 });
-            ui.horizontal(|ui| {
-                ui.label(theme::text(format!("Make {them} smaller"), 13.5, W::Semibold).color(p.text));
-                // Clips with no original: this is all there is to do.
-                if ask.with_original > 0 {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui_kit::switch(ui, &mut ask.smaller_on));
-                }
-            });
-            ui_kit::hint(ui, &format!("Encodes {them} again at a lower resolution, frame rate or quality. Lost detail can't be brought back."));
-            if ask.smaller_on {
-                ui.add_space(6.0);
-                // For one clip, what each quality level comes to for it.
-                let bitrates = items.filter(|i| !many && i.len() == 1).and_then(|i| i[0].level_bitrates(&ask.smaller));
-                let s = &mut ask.smaller;
-                let row = |ui: &mut egui::Ui, label: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(36.0);
-                        ui.label(theme::text(label, 13.5, W::Regular).color(p.text));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| add(ui));
-                    });
-                };
-                // Original: each clip as it is, for several; for one, what it is.
-                let original = |what: String| if many { Choice::new("Original").note("each clip's own") } else { Choice::new("Original").shown(format!("Original ({what})")).note(what) };
-                // Where an export can make AV1 (found out at start).
-                if media::can_export_av1() == Some(true) {
-                    row(ui, "Codec", &mut |ui| {
-                        let opts = [ui_kit::Seg::from("Keep original"), ui_kit::Seg::from("AV1")];
-                        let chosen = usize::from(s.codec == Some(media::OutputCodec::Av1));
-                        if let Some(i) = ui_kit::segmented_opts(ui, "free_up_codec", &opts, chosen, None, true) {
-                            s.codec = (i == 1).then_some(media::OutputCodec::Av1);
-                        }
-                    });
-                }
-                row(ui, "Resolution, at most", &mut |ui| {
-                    if let Some(h) = export_ui::height_choice(ui, "free_up_height", s.height, top_h, s.height.unwrap_or(top_h), (None, original(format!("{top_h}p"))), "any height") {
-                        s.height = h;
-                    }
-                });
-                row(ui, "Frame rate, at most", &mut |ui| {
-                    if let Some(f) = export_ui::fps_choice(ui, "free_up_fps", s.fps, top_fps, s.fps.unwrap_or(top_fps), original(format!("{top_fps} fps")), "any frame rate") {
-                        s.fps = f;
-                    }
-                });
-                row(ui, "Quality", &mut |ui| {
-                    if let Some(q) = quality_choice(ui, "free_up_quality", s.quality, bitrates) {
-                        s.quality = q;
-                    }
-                });
-                if items.is_some() {
-                    if not_worth > 0 {
-                        ui_kit::hint(ui, &if !many {
-                            "It's already about this small, so it's left as it is.".to_owned()
-                        } else if made_smaller == 0 {
-                            "They're all already about this small, so they're left as they are.".to_owned()
-                        } else {
-                            format!("{not_worth} of them {} already about this small, and {} left as {}.", if not_worth == 1 { "is" } else { "are" }, if not_worth == 1 { "is" } else { "are" }, if not_worth == 1 { "it is" } else { "they are" })
-                        });
-                    }
-                    if replaced > 0 {
-                        let bin = if permanently { String::new() } else { format!(" (to the {})", store::bin_name()) };
-                        ui_kit::hint(ui, &if many {
-                            format!("{replaced} that were never edited are replaced by their smaller version{bin}.")
-                        } else {
-                            format!("It was never edited, so it's replaced by its smaller version{bin}.")
-                        });
-                    }
-                }
-            }
-
-            // --- What it comes to ---
-            ui.add_space(12.0);
-            let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, p.line));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let words = match frees {
-                    None => "Working out what it frees…".to_owned(),
-                    Some(0) => "Frees nothing as it's set".to_owned(),
-                    Some(b) => format!("Frees about {}", export_ui::human_bytes(b)),
-                };
-                ui.label(theme::text(words, 13.5, W::Semibold).color(if frees == Some(0) { p.text3 } else { p.text }));
-                if let (Some(t), Some(f)) = (total, frees.filter(|&f| f > 0)) {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(theme::text(format!("{} → {}", export_ui::human_bytes(t), export_ui::human_bytes(t.saturating_sub(f))), 13.0, W::Regular).color(p.text3));
-                    });
-                }
-            });
-            if made_smaller > 0 {
-                ui_kit::hint(ui, &format!("Encoding {} again takes a while: {they} show as saving meanwhile.", if many { "them" } else { "it" }));
-            }
-            ui_kit::dialog_buttons(ui, |ui| {
-                let ready = frees.is_some_and(|f| f > 0);
-                let label = frees.filter(|&f| f > 0).map_or("Free up space".to_owned(), |f| format!("Free up {}", export_ui::human_bytes(f)));
-                let b = if ask.originals == Some(FreeUp::Delete) && ask.with_original > 0 { ui_kit::Btn::new(ui_kit::Kind::Stop, label) } else { ui_kit::Btn::primary(label) };
-                go |= b.enabled(ready).show(ui).clicked();
-                cancel = ui.add(ui_kit::button("Cancel", false).ghost()).clicked();
-                // Enter goes, when nothing's being typed.
-                go |= ready && !typing && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            });
+            let pressed = ask.ui(ui, one.as_ref().map(|c| (c, tex.as_ref())), permanently);
+            // Enter goes, when nothing's being typed.
+            let enter = ask.frees() > 0 && !typing && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            pressed.or(enter.then_some(Pressed::Go))
         });
-        if go && let (Some(items), Some(plans)) = (items, plans) {
-            ctx_keep_smaller(ctx, ask.smaller);
-            let work: Vec<(store::EditTarget, ClipInfo, Plan)> = items.iter().zip(plans).filter(|(_, p)| p.render.is_some() || p.then.is_some()).map(|(i, p)| (i.target.clone(), i.info.clone(), p)).collect();
-            let how = ask.originals.filter(|_| ask.with_original > 0);
-            self.free_up = None;
-            self.selection.clear();
-            self.start_free_up(work, how);
-        } else if cancel || (ui_kit::Dismissed::dismissed(&modal) && !typing) {
-            self.free_up = None;
+        // Changed this frame: it hasn't said yet what that comes to.
+        let settled = ask.choices() == choices;
+        if !settled {
+            ctx.request_repaint();
+        }
+        let dismissed = ui_kit::Dismissed::dismissed(&modal) && !typing;
+        match modal.inner {
+            Some(Pressed::Go) if settled => {
+                ctx_keep_smaller(ctx, ask.smaller);
+                let work = ask.work();
+                self.free_up = None;
+                self.selection.clear();
+                self.start_free_up(work, choices.0);
+            }
+            Some(Pressed::Cancel) => self.free_up = None,
+            _ if dismissed => self.free_up = None,
+            _ => {}
         }
     }
 
@@ -566,83 +639,88 @@ fn ctx_keep_smaller(ctx: &egui::Context, s: Smaller) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("free_up_smaller"), s));
 }
 
-/// A section's heading: `name`, plural with `s`.
-fn section(ui: &mut egui::Ui, name: &str, s: &str) {
-    ui.add_space(12.0);
-    ui.label(theme::text(format!("{name}{s}"), 13.5, W::Semibold).color(theme::pal(ui).text));
-}
-
-/// The quality: a level, worked out for each clip's picture, or a bitrate
-/// of your own (whole Mbps, as Settings takes it) for all of them.
-/// `bitrates`: for one clip, what each level comes to for it, to show. The
-/// new one when it changes.
-fn quality_choice(ui: &mut egui::Ui, id: &str, now: Quality, bitrates: Option<[u32; 3]>) -> Option<Quality> {
-    let choices = LEVELS
-        .iter()
-        .enumerate()
-        .map(|(i, &(name, _, like))| match bitrates {
-            Some(b) => Choice::new(name).shown(format!("{name} ({})", export_ui::mbps(b[i]))).note(export_ui::mbps(b[i])),
-            None => Choice::new(name).note(like),
-        })
-        .collect();
-    let (at, number) = match now {
-        Quality::Level(i) => (Some(i), bitrates.map_or(8, |b| (b[i] / 1000).max(1))),
-        Quality::Kbps(k) => (None, (k / 1000).max(1)),
-    };
-    let note = if bitrates.is_some() { "any bitrate" } else { "the same for every clip" };
-    let field = ChoiceField { id, choices, custom: Some(Custom { unit: "Mbps", range: 1..=300, note }), width: export_ui::FIELD_W };
-    match field.show(ui, at, number)? {
-        Chosen::Choice(i) => Some(Quality::Level(i)),
-        Chosen::Number(m) => Some(Quality::Kbps(m * 1000)),
+/// What's done to the originals, in words (`trim`: about what trimming
+/// them frees).
+fn original_words(how: Option<FreeUp>, many: bool, trim: Option<u64>, permanently: bool) -> String {
+    match how {
+        None if many => "Kept, so the edits can still be changed or undone.".to_owned(),
+        None => "Kept, so the edit can still be changed or undone.".to_owned(),
+        Some(FreeUp::Trim) => {
+            let frees = trim.map_or(String::new(), |b| format!(" Frees about {}.", export_ui::human_bytes(b)));
+            format!("Only the part {} uses is kept, so {} can still be changed within that.{frees}", if many { "each edit" } else { "the edit" }, if many { "they" } else { "it" })
+        }
+        Some(FreeUp::Delete) => {
+            let bin = if permanently { String::new() } else { format!(" The {} to the {}.", if many { "recordings go" } else { "recording goes" }, store::bin_name()) };
+            format!("The edit{} can't be changed or undone any more.{bin}", if many { "s" } else { "" })
+        }
     }
 }
 
-/// One way, as a choice: a radio, its name, what it does, and on the right
-/// what it frees. `danger`: chosen, it's red.
-#[allow(clippy::too_many_arguments)]
-fn choice_row(ui: &mut egui::Ui, id: egui::Id, chosen: bool, enabled: bool, danger: bool, title: &str, text: &str, amount: &str) -> egui::Response {
-    let p = theme::pal(ui);
-    ui.scope(|ui| {
-        if !enabled {
-            ui.multiply_opacity(0.45);
+/// What making `clips` clips smaller costs, in words: `replaced` of them
+/// were never edited, and give way to their smaller version.
+fn costs_words(clips: usize, replaced: usize, permanently: bool) -> String {
+    let gone = |one: bool| match (permanently, one) {
+        (true, true) => "is deleted".to_owned(),
+        (true, false) => "are deleted".to_owned(),
+        (false, true) => format!("goes to the {}", store::bin_name()),
+        (false, false) => format!("go to the {}", store::bin_name()),
+    };
+    const LOST: &str = "Lost detail can't be brought back.";
+    match (clips, replaced) {
+        (1, 0) => format!("Encodes it again. {LOST}"),
+        (1, _) => format!("Encodes it again, and the clip as it is now {}. {LOST}", gone(true)),
+        (_, 0) => format!("Encodes them again. {LOST}"),
+        (n, r) if n == r => format!("Encodes them again, and the clips as they are now {}. {LOST}", gone(false)),
+        (_, r) => format!("Encodes them again. The {r} never edited {} as {} now. {LOST}", gone(r == 1), if r == 1 { "it is" } else { "they are" }),
+    }
+}
+
+/// The settings the clips are made smaller with: a row each, the same as an
+/// export's. For one clip they say what it is and what each choice comes
+/// to; for several, the most each one comes out at.
+fn smaller_rows(l: &mut List, items: Option<&[Item]>, s: &mut Smaller) {
+    let one = items.and_then(|i| if let [one] = i { Some(one) } else { None });
+    let of = if one.is_some() { Of::One } else { Of::Many };
+    // The tallest picture and fastest rate among them, till they're read
+    // anything there could be.
+    let top = |f: fn(&Item) -> u32, unread: u32| items.and_then(|i| i.iter().map(f).max()).unwrap_or(unread);
+    let (tallest, fastest) = (top(|i| i.now().0, 4320), top(|i| i.now().1, 240));
+    if let (Some(h), _) = l.row(Row::new("Resolution").kid(), |ui| video_form::resolution(of, tallest, s.height, None).show(ui, "free_up_height")) {
+        s.height = h;
+    }
+    if let (Some(f), _) = l.row(Row::new("Frame rate").kid(), |ui| video_form::frame_rate(of, fastest, s.fps).show(ui, "free_up_fps")) {
+        s.fps = f;
+    }
+    let blending = match one {
+        Some(i) => {
+            // From the recording's own frames, which it's made again from.
+            let out = s.fps.filter(|&f| f < fastest);
+            let rates = out.map_or(Vec::new(), |f| media::blend_rates(f, i.info.fps));
+            let from = s.blend.and_then(|most| video_form::nearest_blend(&rates, most));
+            Blending::from(&rates, out.unwrap_or(fastest), i.info.fps.round() as u32, from)
         }
-        // The card goes under what's in it, once its size is known.
-        let under = ui.painter().add(egui::Shape::Noop);
-        let accent = if danger { p.danger } else { p.text };
-        let amount_g = ui.painter().layout_no_wrap(amount.to_owned(), theme::font(13.5, W::Semibold), if chosen { accent } else { p.text2 });
-        let inner = egui::Frame::new()
-            .inner_margin(egui::Margin { left: 40, right: 14, top: 10, bottom: 11 })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let w = ui.available_width() - amount_g.size().x - 16.0;
-                ui.vertical(|ui| {
-                    ui.set_width(w);
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    let t = ui.label(theme::text(title, 13.5, W::Semibold).color(p.text));
-                    ui_kit::hint(ui, text);
-                    t.rect
-                })
-                .inner
-            });
-        let rect = inner.response.rect;
-        let title_rect = inner.inner;
-        let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
-        let hv = theme::toggle(ui.ctx(), id.with("hv"), resp.hovered() && enabled, theme::FAST);
-        let on = theme::toggle(ui.ctx(), id.with("on"), chosen, theme::FAST);
-        let fill = theme::mix(p.raise2, p.sel, hv * (1.0 - on * 0.5));
-        let stroke = Stroke::new(1.0 + 0.5 * on, theme::mix(p.line, accent, on));
-        ui.painter().set(under, egui::Shape::Vec(vec![egui::Shape::rect_filled(rect, 8, fill), egui::Shape::rect_stroke(rect, 8, stroke, StrokeKind::Inside)]));
-        // The radio, beside the name.
-        let c = Pos2::new(rect.left() + 20.0, title_rect.center().y);
-        ui.painter().circle_stroke(c, 7.0, Stroke::new(1.5, theme::mix(p.text3, accent, on)));
-        if on > 0.0 {
-            ui.painter().circle_filled(c, 3.5 * on, accent);
-        }
-        let at = Pos2::new(rect.right() - 14.0 - amount_g.size().x, title_rect.center().y - amount_g.size().y / 2.0);
-        ui.painter().galley(at, amount_g, p.text2);
-        if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
-    })
-    .inner
+        None => Blending::of_many(s.fps, fastest, s.blend.is_some()),
+    };
+    if let (Some((blend, soft)), _) = l.row(video_form::blend_row(), |ui| blending.show(ui, s.soft)) {
+        (s.blend, s.soft) = (blend, soft);
+    }
+    let quality = match one.and_then(|i| i.bitrates(s).map(|b| (i, b))) {
+        Some((i, b)) => video_form::quality(s.quality, b, |kbps| i.sized(s, kbps)),
+        None => video_form::quality_of_many(s.quality),
+    };
+    if let (Some(q), _) = l.row(Row::new("Quality").kid(), |ui| quality.show(ui, "free_up_quality")) {
+        s.quality = q;
+    }
+    // The codec they're all in, if it's one.
+    let codec = items.and_then(|i| {
+        let first = i.first()?.codec_now();
+        i.iter().all(|i| i.codec_now() == first).then_some(first)
+    });
+    if let Some(codecs) = Codecs::of_many(codec, media::can_export_av1())
+        && let (Some(c), _) = l.row(Row::new("Codec").kid(), |ui| codecs.show(ui, "free_up_codec", s.codec))
+    {
+        s.codec = c;
+    }
 }
 
 #[cfg(test)]
@@ -668,7 +746,7 @@ mod tests {
 
     #[test]
     fn smaller_only_when_worth_it() {
-        let s = Smaller { codec: None, height: None, fps: None, quality: Quality::Level(1) };
+        let s = Smaller { height: None, quality: Quality::Level(1), ..Default::default() };
         // Recorded at Balanced (15 Mbps): Balanced again frees nothing.
         let plan = item(15).plan(None, Some(&s));
         assert!(plan.render.is_none() && plan.then.is_none() && plan.frees == 0);
@@ -677,11 +755,16 @@ mod tests {
         assert_eq!(plan.then, Some(FreeUp::Delete));
         assert_eq!(plan.render.as_ref().and_then(|e| e.output.video_kbps), Some(15_000));
         assert!(plan.frees > 250_000_000, "frees {}", plan.frees);
+        // As much quality as it has: only a smaller picture makes it smaller.
+        let whole = Smaller { quality: Quality::Original, ..s };
+        assert!(item(50).plan(None, Some(&whole)).render.is_none());
+        let small = item(50).plan(None, Some(&Smaller { height: Some(720), ..whole })).render.unwrap();
+        assert_eq!((small.output.height, small.output.video_kbps), (Some(720), None));
     }
 
     #[test]
     fn a_lower_resolution_lowers_the_level() {
-        let s = Smaller { codec: None, height: Some(720), fps: Some(30), quality: Quality::Level(1) };
+        let s = Smaller { height: Some(720), fps: Some(30), quality: Quality::Level(1), ..Default::default() };
         let e = item(15).plan(None, Some(&s)).render.unwrap();
         assert_eq!((e.output.height, e.output.fps), (Some(720), Some(30)));
         // Balanced at 720p30 is about 3 Mbps.
@@ -690,11 +773,38 @@ mod tests {
 
     #[test]
     fn av1_shrink_uses_lower_bitrate() {
-        let s = Smaller { codec: Some(media::OutputCodec::Av1), height: None, fps: None, quality: Quality::Level(1) };
+        let s = Smaller { codec: Some(media::OutputCodec::Av1), height: None, quality: Quality::Level(1), ..Default::default() };
         let plan = item(15).plan(None, Some(&s));
         let e = plan.render.unwrap();
         assert_eq!(e.output.codec, Some(media::OutputCodec::Av1));
         assert_eq!(e.output.video_kbps, Some(9_000));
+    }
+
+    /// Frames left out to make a clip smaller are blended into the ones
+    /// that stay, from as many as each clip has; an edit's own blending is
+    /// its own while its frame rate is.
+    #[test]
+    fn frames_left_out_are_blended_in() {
+        let fast = |fps: f64| {
+            let mut i = item(50);
+            i.info.fps = fps;
+            i
+        };
+        let s = Smaller { fps: Some(60), blend: Some(u32::MAX), ..Default::default() };
+        let blended = |i: &Item, s: &Smaller| i.capped(s).map(|e| (e.output.fps, e.output.effective(&i.info).blend_fps)).unwrap();
+        assert_eq!(blended(&fast(240.0), &s), (Some(60), Some(240)));
+        assert_eq!(blended(&fast(144.0), &s), (Some(60), Some(120)), "144 fps: two frames in each");
+        assert_eq!(blended(&fast(60.0), &s), (None, None), "none left out");
+        assert_eq!(blended(&fast(240.0), &Smaller { blend: Some(120), ..s }), (Some(60), Some(120)), "as chosen for one clip");
+        assert_eq!(blended(&fast(240.0), &Smaller { blend: None, ..s }), (Some(60), None));
+        // Its edit made it 60 fps from 240: left so, and at 30 as chosen here.
+        let mut edited = fast(240.0);
+        edited.edited = true;
+        edited.edit.as_mut().unwrap().output = media::Output { fps: Some(60), blend_fps: Some(240), ..Default::default() };
+        assert_eq!(edited.now(), (1080, 60));
+        assert_eq!(blended(&edited, &Smaller { blend: None, ..s }), (Some(60), Some(240)));
+        assert_eq!(blended(&edited, &Smaller { fps: Some(30), blend: None, ..s }), (Some(30), None));
+        assert_eq!(blended(&edited, &Smaller { fps: Some(30), ..s }), (Some(30), Some(240)), "from the recording's own frames");
     }
 
     #[test]
@@ -705,5 +815,26 @@ mod tests {
         assert_eq!(i.plan(Some(FreeUp::Delete), None).frees, 500);
         let keep = i.plan(None, None);
         assert!(keep.render.is_none() && keep.then.is_none());
+    }
+
+    /// The dialog says what becomes of the clips: made smaller, left as
+    /// they are, or not to be made again.
+    #[test]
+    fn what_becomes_of_the_clips() {
+        let s = Smaller { height: None, quality: Quality::Level(1), ..Default::default() };
+        let words = |items: &[Item], choices: Choices| Outcome::of(items, choices).words(Some("1920×1080".to_owned()));
+        assert_eq!(words(&[item(50)], (None, None)), "The clip itself stays as it is");
+        assert_eq!(words(&[item(50)], (None, Some(s))), "1920×1080");
+        assert_eq!(words(&[item(15)], (None, Some(s))), "Already about this small, so it stays as it is");
+        assert_eq!(words(&[item(50), item(50)], (None, Some(s))), "2 clips made smaller");
+        assert_eq!(words(&[item(50), item(15), item(10)], (None, Some(s))), "1 clip made smaller, 2 already small enough");
+        let lost = Item { edit: None, edited: true, ..item(50) };
+        assert_eq!(words(&[lost], (None, Some(s))), "It can't be made again: its edit is missing");
+        let o = Outcome::of(&[item(50), item(15)], (None, Some(s)));
+        assert_eq!((o.smaller, o.small_already, o.replaced, o.now), (1, 1, 1, 65 * 60 * 1_000_000 / 8));
+        assert!(o.frees > 0 && o.frees < o.now);
+        assert_eq!(costs_words(1, 0, true), "Encodes it again. Lost detail can't be brought back.");
+        assert_eq!(costs_words(1, 1, true), "Encodes it again, and the clip as it is now is deleted. Lost detail can't be brought back.");
+        assert_eq!(costs_words(5, 2, true), "Encodes them again. The 2 never edited are deleted as they are now. Lost detail can't be brought back.");
     }
 }

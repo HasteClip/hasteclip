@@ -16,10 +16,12 @@
 //!     over.
 //!   - *Picked, or a number of your own*: a [`ChoiceField`] with its
 //!     [`Custom`]: Custom… at the end of the menu puts a box for the number
-//!     beside it, its unit after it (Settings' Resolution and Aspect ratio).
-//!   - *Always a number* (a frame rate, a bitrate, a size in MB): a
-//!     [`ValueField`]: typed straight in, its unit after it, the common
-//!     values under its ∨; a length is [`ValueField::show_time`], a clock.
+//!     beside it, its unit after it (Settings' Resolution, Aspect ratio and
+//!     Quality).
+//!   - *Always a number* (the frame rate recorded, a stream's bitrate, a
+//!     size in MB): a [`ValueField`]: typed straight in, its unit after it,
+//!     the common values under its ∨; a length is
+//!     [`ValueField::show_time`], a clock.
 //!     Two numbers that go together (a size, a ratio) are a [`number_box`]
 //!     each ([`size_field`], [`ratio_field`]).
 //!   - *Free text* (a name, a search): [`text_field`]. The only box where
@@ -28,6 +30,10 @@
 //!     one beyond its range is kept to it, so typing can't go wrong: no
 //!     error to read afterwards. Never egui's own `DragValue` or `Slider`,
 //!     or a bare `TextEdit` for a value: `clippy.toml` turns them away.
+//!   - *How a video is made again* (its size, frame rate, blending, quality)
+//!     is the same rows, in the same order, wherever it's asked:
+//!     `video_form`. Their fields, and Settings' own, are [`FIELD_W`] wide,
+//!     so their edges line up.
 //! - **Buttons**: main (one per screen, the brightest), normal, quiet
 //!   (ghost), destructive. 30 px tall, corners of 6.
 //! - **Can't be used now**: a control with nothing to do (an empty undo, a
@@ -71,6 +77,10 @@ pub const PAGE_MARGIN: i8 = 24;
 pub const SEARCH_W: f32 = 160.0;
 /// Between cards stacked in a column, on every page.
 pub const STACK_GAP: f32 = 16.0;
+/// How wide the controls of settings that go together are (Settings' Video,
+/// the video settings of a clip): the same, so their edges line up. Room for
+/// "Original (240 fps)" and "Balanced (15 Mbps)".
+pub const FIELD_W: f32 = 176.0;
 /// Above a heading that starts another part of a page.
 pub const SECTION_GAP: f32 = 32.0;
 
@@ -314,12 +324,28 @@ pub fn card<R>(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, ad
 
 /// Scrolling content with a slim scrollbar in the page's right margin.
 pub fn scroll<R>(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    scroll_beside(ui, id, PAGE_MARGIN as f32, add)
+}
+
+/// The slim scrollbar's look, in a margin `gutter` wide.
+fn scroll_style(gutter: f32) -> egui::style::ScrollStyle {
+    let outer = ((gutter - 6.0) / 2.0).min(8.0);
+    egui::style::ScrollStyle { bar_outer_margin: outer, bar_inner_margin: 0.0, bar_width: 6.0, floating_allocated_width: 0.0, ..egui::style::ScrollStyle::floating() }
+}
+
+/// The same bar under things side by side (the sound's strips), scrolled
+/// across.
+pub fn strip_scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle { bar_outer_margin: 2.0, ..scroll_style(PAGE_MARGIN as f32) }
+}
+
+/// [`scroll`] in a section whose margin on the right is `gutter`.
+pub fn scroll_beside<R>(ui: &mut egui::Ui, id: &str, gutter: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let reset = ui.ctx().data(|d| d.get_temp::<bool>(scroll_reset_id())).unwrap_or(false);
-    let gutter = PAGE_MARGIN as f32;
     let mut rect = ui.available_rect_before_wrap();
     rect.max.x += gutter;
     let mut area = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    area.spacing_mut().scroll = egui::style::ScrollStyle { bar_outer_margin: 8.0, bar_inner_margin: 0.0, bar_width: 6.0, floating_allocated_width: 0.0, ..egui::style::ScrollStyle::floating() };
+    area.spacing_mut().scroll = scroll_style(gutter);
     let mut scroll = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
     if reset {
         scroll = scroll.vertical_scroll_offset(0.0);
@@ -332,6 +358,68 @@ pub fn scroll<R>(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui) ->
             add(ui)
         })
         .inner
+}
+
+/// What's being done to the line between two sections of a page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Split {
+    Nothing,
+    /// Dragged: where the line goes (its x, standing up; else its y).
+    To(f32),
+    /// Double-clicked: back to as it was before it was ever dragged.
+    Fit,
+}
+
+/// What's done to the line `id` ([`split_line`]) this frame, asked before
+/// the page is laid out: the sections go with the pointer, not a frame
+/// behind it.
+pub fn split_moved(ctx: &egui::Context, id: egui::Id) -> Split {
+    let Some(resp) = ctx.read_response(id) else { return Split::Nothing };
+    if double_clicked(&resp) {
+        return Split::Fit;
+    }
+    let Some((upright, at)) = ctx.data(|d| d.get_temp::<(bool, f32)>(id)) else { return Split::Nothing };
+    let along = |p: Pos2| if upright { p.x } else { p.y };
+    // How far from the line it was taken hold of: it stays that far from
+    // the pointer, and waits at either end of its range till the pointer's
+    // back.
+    let held = id.with("held");
+    if resp.drag_started()
+        && let Some(origin) = ctx.input(|i| i.pointer.press_origin())
+    {
+        ctx.data_mut(|d| d.insert_temp(held, along(origin) - at));
+    }
+    match resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+        Some(p) => Split::To(along(p) - ctx.data(|d| d.get_temp::<f32>(held)).unwrap_or(0.0)),
+        None => Split::Nothing,
+    }
+}
+
+/// The line between two sections of a page, straight from `from` to `to`:
+/// drag it to give either more room, double-click it to have them fitted
+/// again ([`split_moved`]). A hairline with the editor's grip on it, both
+/// brighter under the pointer. Drawn after the sections, so it's taken hold
+/// of where they meet.
+pub fn split_line(ui: &mut egui::Ui, id: egui::Id, from: Pos2, to: Pos2, tip: &str) {
+    let p = theme::pal(ui);
+    let upright = from.x == to.x;
+    ui.data_mut(|d| d.insert_temp(id, (upright, if upright { from.x } else { from.y })));
+    let (reach, cursor) = if upright { (vec2(4.0, 0.0), egui::CursorIcon::ResizeHorizontal) } else { (vec2(0.0, 4.0), egui::CursorIcon::ResizeVertical) };
+    let resp = ui.interact(Rect::from_two_pos(from, to).expand2(reach), id, Sense::click_and_drag());
+    let active = theme::toggle(ui.ctx(), id.with("active"), resp.hovered() || resp.dragged(), theme::FAST);
+    let line = Stroke::new(1.0, theme::mix(p.line, p.text3, active * 0.6));
+    if upright {
+        ui.painter().vline(from.x, from.y..=to.y, line);
+    } else {
+        ui.painter().hline(from.x..=to.x, from.y, line);
+    }
+    let long = 28.0 + 8.0 * active;
+    let grip = Rect::from_center_size(from + (to - from) / 2.0, if upright { vec2(3.0, long) } else { vec2(long, 3.0) });
+    ui.painter().rect_filled(grip, 2, theme::mix(p.seg_on, p.text3, active));
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(cursor);
+    }
+    resp.on_hover_cursor(cursor).on_hover_text(tip);
 }
 
 /// Dev aid: `HASTECLIP_DEV_SCROLL=<area>:<from s>:<secs>:<points>` scrolls
@@ -962,6 +1050,12 @@ pub const SEGMENT_PAD: f32 = 2.0;
 /// that slides between them. `full`: the options share the width given.
 /// Returns the option clicked.
 pub fn segmented_opts(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, opts: &[Seg], chosen: usize, full: Option<f32>, enabled: bool) -> Option<usize> {
+    segmented_each(ui, id, opts, chosen, full, |_| enabled)
+}
+
+/// [`segmented_opts`], some of whose options may have nothing to do now
+/// (`enabled` by option): those are dimmed, their tips saying why.
+pub fn segmented_each(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, opts: &[Seg], chosen: usize, full: Option<f32>, enabled: impl Fn(usize) -> bool) -> Option<usize> {
     let p = theme::pal(ui);
     let font = theme::font(13.0, W::Medium);
     let h = SMALL_H + 2.0 * SEGMENT_PAD;
@@ -1007,6 +1101,7 @@ pub fn segmented_opts(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::De
     }
     let mut clicked = None;
     for (i, o) in opts.iter().enumerate() {
+        let enabled = enabled(i);
         let r = Rect::from_min_size(Pos2::new(xs[i], inner.top()), vec2(ws[i], inner.height()));
         let resp = ui.interact(r, base_id.with(i), if enabled { Sense::click() } else { Sense::hover() });
         crate::demo::mark(ui.ctx(), || format!("button:{}", if o.label.is_empty() { o.tip.unwrap_or("") } else { o.label }), r);
@@ -1780,10 +1875,46 @@ pub struct List<'u> {
 impl List<'_> {
     pub fn row<R>(&mut self, row: Row, control: impl FnOnce(&mut egui::Ui) -> R) -> (R, bool) {
         if self.rows > 0 {
-            divider(self.ui, ROW_LINE_INSET);
+            divider(self.ui, if row.kid { WELL_ROW_PAD } else { ROW_LINE_INSET });
         }
         self.rows += 1;
         row.show(self.ui, control)
+    }
+
+    /// A row that opens and closes the settings under it ([`List::well`],
+    /// next): its note says what they come to, so its height is the same
+    /// whatever that is. A click anywhere on it turns `open` round.
+    /// `beside` goes next to the ∨ at its end.
+    pub fn fold<R>(&mut self, id: impl std::hash::Hash + std::fmt::Debug, row: Row, open: &mut bool, beside: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        // The ∨'s middle, from the row's edge: over those of the menus in
+        // the well.
+        const CARET: f32 = WELL_GAP + WELL_ROW_PAD + 15.0;
+        if self.rows > 0 {
+            divider(self.ui, ROW_LINE_INSET);
+        }
+        self.rows += 1;
+        let id = egui::Id::new(id);
+        let turn = theme::toggle(self.ui.ctx(), id.with("turn"), *open, theme::NORMAL);
+        // Its click is under what's on it: `beside` has its own, and its
+        // words are no text to select.
+        let whole = self.ui.scope_builder(egui::UiBuilder::new().id_salt(id).sense(Sense::click()), |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            let p = theme::pal(ui);
+            let hv = theme::toggle(ui.ctx(), id.with("hv"), ui.response().hovered(), theme::FAST);
+            let under = ui.painter().add(egui::Shape::Noop);
+            let (r, _) = row.show(ui, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(CARET - ROW_PAD + 8.0, CONTROL_H), Sense::hover());
+                chevron(ui.painter(), Pos2::new(rect.right() + ROW_PAD - CARET, rect.center().y), 4.0, turn, theme::mix(p.text3, p.text, hv));
+                beside(ui)
+            });
+            let fill = if p.dark { theme::fade(p.sel, hv * 0.6) } else { theme::fade(p.control, hv * 0.5) };
+            ui.painter().set(under, egui::Shape::rect_filled(ui.min_rect(), CARD_RADIUS, fill));
+            r
+        });
+        if whole.response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            *open = !*open;
+        }
+        whole.inner
     }
 
     /// Settings that only matter while the row above's switch is on: in a
@@ -1985,6 +2116,8 @@ const DIALOG_MIN_ROOM: f32 = 120.0;
 /// How far a dialog that scrolls reaches into the box's right margin, for
 /// its bar to sit there rather than over what's in it.
 const DIALOG_GUTTER: f32 = 18.0;
+/// Between a dialog's box and what's in it.
+const DIALOG_MARGIN: Margin = Margin { left: 18, right: 18, top: 18, bottom: 14 };
 
 /// A dialog: a scrim over the window, the box coming into focus. As tall as
 /// what's in it, up to the window's height less a margin above and below.
@@ -1992,7 +2125,8 @@ const DIALOG_GUTTER: f32 = 18.0;
 /// passed on the way to them: a list that scrolled under buttons that
 /// stayed put hid some of its choices (Import clips' OBS Studio, under
 /// NVIDIA and Discord), and the buttons acted on them unseen. While there's
-/// more, its bar shows and its edge fades.
+/// more, its bar shows and its edge fades. (One that's only read keeps its
+/// buttons in sight: [`dialog_reading`].)
 pub fn dialog<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::ModalResponse<R> {
     let p = theme::ctx_pal(ctx);
     let id = egui::Id::new(id);
@@ -2017,12 +2151,8 @@ pub fn dialog<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mu
         .corner_radius(10)
         .stroke(Stroke::new(1.0, if p.dark { Color32::from_white_alpha(18) } else { Color32::from_black_alpha(20) }))
         .shadow(ctx.global_style().visuals.popup_shadow)
-        .inner_margin(Margin { left: 18, right: 18, top: 18, bottom: 14 });
-    // The room it has: the window's height, less a margin above and below
-    // and the box's own.
-    let room = (ctx.content_rect().height() - 2.0 * DIALOG_EDGE - frame.inner_margin.sum().y - 2.0 * frame.stroke.width).max(DIALOG_MIN_ROOM);
-    let over_id = id.with("over");
-    let over = ctx.data(|d| d.get_temp::<bool>(over_id)).unwrap_or(false);
+        .inner_margin(DIALOG_MARGIN);
+    let room = dialog_room(ctx);
     let fill = theme::fade(frame.fill, theme::ease_out(x));
     // The scrim comes in by itself; the box (drawn on it, in the same layer)
     // comes into focus.
@@ -2030,20 +2160,80 @@ pub fn dialog<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mu
     let shown = modal.show(ctx, |ui| {
         focus_in(ui, x, frame, |ui| {
             ui.set_width(width);
-            // Taller than the room last frame: it scrolls.
-            let (r, tall) = if over { dialog_scroll(ui, id.with("scroll"), room, opened, fill, add) } else { dialog_fitted(ui, id.with("fitted"), room, add) };
-            // Grown past the room, or back within it: laid out again, unseen.
-            if (tall > room + 0.5) != over {
-                ctx.data_mut(|d| d.insert_temp(over_id, !over));
-                ctx.request_discard("a dialog outgrew the window, or fits it again");
-            }
-            r
+            in_the_room(ui, id, room, opened, fill, add)
         })
     });
     // Placed by the size it had last frame: a new size is laid out again
     // before it's seen, so a box that grew never reaches off the window.
     keep_centred(ctx, id, shown.response.rect.size());
     shown
+}
+
+/// The room for what's in a dialog: the window's height, less a margin above
+/// and below and the box's own.
+fn dialog_room(ctx: &egui::Context) -> f32 {
+    (ctx.content_rect().height() - 2.0 * DIALOG_EDGE - DIALOG_MARGIN.sum().y - 2.0).max(DIALOG_MIN_ROOM)
+}
+
+/// The middle of a dialog that's something to read (release notes): it
+/// scrolls between what's above it and the [`dialog_buttons`] under it,
+/// which stay in sight. Always as tall as there's room for, `most` at most,
+/// so the dialog keeps its size as the text comes. Only for reading:
+/// choices scrolled under buttons that act on them go unseen (see
+/// [`dialog`]). `top`: go back to the top.
+pub fn dialog_reading<R>(ui: &mut egui::Ui, id: &str, most: f32, top: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let above = ui.min_rect().height();
+    // The buttons, and the gaps round them.
+    let under = 14.0 + CONTROL_H + 2.0 * ui.spacing().item_spacing.y + 4.0;
+    let height = (dialog_room(ui.ctx()) - above - under).clamp(DIALOG_MIN_ROOM, most);
+    let width = ui.available_width();
+    let at = ui.available_rect_before_wrap().min;
+    let fill = theme::pal(ui).pop;
+    let stack = egui::UiStackInfo::new(egui::UiKind::Frame).with_frame(egui::Frame::new().fill(fill));
+    let mut part = ui.new_child(egui::UiBuilder::new().id_salt(id).ui_stack_info(stack).max_rect(Rect::from_min_size(at, vec2(width + DIALOG_GUTTER, height))));
+    part.spacing_mut().scroll = dialog_scroll_style();
+    let mut scroll = egui::ScrollArea::vertical().id_salt(id).max_height(height).auto_shrink([false, false]);
+    if top {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    let r = scroll
+        .show(&mut part, |ui| {
+            ui.set_max_width(width);
+            add(ui)
+        })
+        .inner;
+    ui.advance_cursor_after_rect(Rect::from_min_size(at, vec2(width, height)));
+    r
+}
+
+/// A dialog's bar: the pages' slim one, shown while there's more (theirs
+/// shows when they're pointed at).
+fn dialog_scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle { bar_outer_margin: 6.0, bar_inner_margin: 0.0, bar_width: 6.0, floating_allocated_width: 0.0, dormant_handle_opacity: 0.5, ..egui::style::ScrollStyle::floating() }
+}
+
+/// What's in a popover `width` wide, in the `room` there is under what
+/// opened it: scrolling, as a dialog does, once it's taller than that.
+pub fn popover_body<R>(ui: &mut egui::Ui, id: &str, width: f32, room: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.set_width(width);
+    let fill = theme::pal(ui).pop;
+    in_the_room(ui, egui::Id::new(("popover", id)), room.max(DIALOG_MIN_ROOM), false, fill, add)
+}
+
+/// What's in a dialog (or a popover), as tall as it is up to `room`: past
+/// that, all of it scrolls.
+fn in_the_room<R>(ui: &mut egui::Ui, id: egui::Id, room: f32, opened: bool, fill: Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let ctx = ui.ctx().clone();
+    let over_id = id.with("over");
+    // Taller than the room last frame: it scrolls.
+    let over = ctx.data(|d| d.get_temp::<bool>(over_id)).unwrap_or(false);
+    let (r, tall) = if over { dialog_scroll(ui, id.with("scroll"), room, opened, fill, add) } else { dialog_fitted(ui, id.with("fitted"), room, add) };
+    // Grown past the room, or back within it: laid out again, unseen.
+    if (tall > room + 0.5) != over {
+        ctx.data_mut(|d| d.insert_temp(over_id, !over));
+        ctx.request_discard("a dialog outgrew the window, or fits it again");
+    }
+    r
 }
 
 /// What's in a dialog that fit the room last frame, laid out as egui lays
@@ -2071,9 +2261,7 @@ fn dialog_scroll<R>(ui: &mut egui::Ui, id: egui::Id, room: f32, opened: bool, fi
     // isn't one, focus_in draws it.)
     let stack = egui::UiStackInfo::new(egui::UiKind::Frame).with_frame(egui::Frame::new().fill(fill));
     let mut part = ui.new_child(egui::UiBuilder::new().id_salt(id).ui_stack_info(stack).max_rect(Rect::from_min_size(at, vec2(width + DIALOG_GUTTER, room))));
-    // The pages' slim bar, shown while there's more (theirs shows when
-    // they're pointed at).
-    part.spacing_mut().scroll = egui::style::ScrollStyle { bar_outer_margin: 6.0, bar_inner_margin: 0.0, bar_width: 6.0, floating_allocated_width: 0.0, dormant_handle_opacity: 0.5, ..egui::style::ScrollStyle::floating() };
+    part.spacing_mut().scroll = dialog_scroll_style();
     let mut scroll = egui::ScrollArea::vertical().id_salt(id).max_height(room).auto_shrink([false, true]);
     if opened {
         scroll = scroll.vertical_scroll_offset(0.0);
@@ -2291,7 +2479,7 @@ impl ValueField<'_> {
         } else {
             let measure = |t: &str| ui.painter().layout_no_wrap(t.to_owned(), theme::font(13.0, W::Medium), p.text).size().x;
             let unit_w = if self.unit.is_empty() { 0.0 } else { measure(self.unit) + 4.0 };
-            self.width.max(10.0 + measure(&longest) + 2.0 + unit_w + 26.0 + 4.0)
+            self.width.max(11.0 + measure(&longest) + 2.0 + unit_w + 26.0 + 3.0)
         };
         let (rect, _) = ui.allocate_exact_size(vec2(width, CONTROL_H), Sense::hover());
         let focused = ui.memory(|m| m.has_focus(edit_id));
@@ -2304,7 +2492,8 @@ impl ValueField<'_> {
             ui.painter().rect_stroke(rect, RADIUS, Stroke::new(1.5, theme::fade(p.text2, fc)), StrokeKind::Inside);
         }
         let dd = Rect::from_min_max(Pos2::new(rect.right() - 26.0, rect.top()), rect.max);
-        let field = Rect::from_min_max(Pos2::new(rect.left() + 10.0, rect.top()), Pos2::new(dd.left(), rect.bottom()));
+        // (In line with a menu's, above or under it: see [`select`].)
+        let field = Rect::from_min_max(Pos2::new(rect.left() + 11.0, rect.top()), Pos2::new(dd.left(), rect.bottom()));
         if time {
             let font = theme::font(13.0, W::Medium);
             let tf = crate::time_field::TimeField { id: edit_id, secs: self.value, min: *self.range.start(), max: *self.range.end(), decimals: 0, font, align: egui::Align::Min, hint: self.hint };
@@ -2390,7 +2579,7 @@ impl ValueField<'_> {
             ui.painter().rect_filled(dd, CornerRadius { nw: 0, sw: 0, ne: RADIUS, se: RADIUS }, theme::fade(p.control_h, dhv));
         }
         let turn = theme::toggle(ui.ctx(), ddr.id.with("turn"), menu_open, theme::NORMAL);
-        chevron(ui.painter(), dd.center(), 3.5, turn, theme::mix(p.text3, p.text, dhv));
+        chevron(ui.painter(), Pos2::new(rect.right() - 15.0, rect.center().y), 4.0, turn, theme::mix(p.text3, p.text, dhv));
         let ddr = ddr.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Common values");
         let mut focus = false;
         let (lo, hi) = (*self.range.start(), *self.range.end());
@@ -2596,7 +2785,9 @@ impl ChoiceField<'_> {
                     }
                 }
                 if let Some(c) = &self.custom {
-                    menu_sep(ui);
+                    if !self.choices.is_empty() {
+                        menu_sep(ui);
+                    }
                     if Item::new("Custom…").check(custom.is_some()).value(c.note).show(ui).clicked() {
                         to_custom = true;
                     }
@@ -2836,7 +3027,7 @@ pub fn ratio_of(shape: f64) -> [u32; 2] {
 /// from `now`, or `custom_from` while it's none. The one chosen or typed,
 /// when it changes (`Some(None)`: `first`). Settings' Aspect ratio and every
 /// crop's are this.
-pub fn ratio_field(ui: &mut egui::Ui, id: &str, (first, first_value): (&str, &str), now: Option<[u32; 2]>, custom_from: [u32; 2]) -> Option<Option<[u32; 2]>> {
+pub fn ratio_field(ui: &mut egui::Ui, id: &str, menu_w: f32, (first, first_value): (&str, &str), now: Option<[u32; 2]>, custom_from: [u32; 2]) -> Option<Option<[u32; 2]>> {
     let p = theme::pal(ui);
     let custom_id = egui::Id::new((id, "custom"));
     let w_id = egui::Id::new((id, "w"));
@@ -2852,7 +3043,7 @@ pub fn ratio_field(ui: &mut egui::Ui, id: &str, (first, first_value): (&str, &st
         None => first.to_owned(),
         Some([w, h]) => format!("{w}:{h}"),
     };
-    let (select_w, width) = (if custom { 110.0 } else { 150.0 }, ratio_field_width(ui.ctx(), id, now));
+    let (select_w, width) = (if custom { CHOICE_CUSTOM_W } else { menu_w }, ratio_field_width(ui.ctx(), id, menu_w, now));
     let mut out = None;
     let mut from_menu = false;
     let mut to_custom = false;
@@ -2919,8 +3110,8 @@ fn ratio_custom(ctx: &egui::Context, id: &str, now: Option<[u32; 2]>) -> bool {
 
 /// How wide a [`ratio_field`] is drawn, showing `now`: its menu, and its
 /// boxes when it's custom.
-pub fn ratio_field_width(ctx: &egui::Context, id: &str, now: Option<[u32; 2]>) -> f32 {
-    if ratio_custom(ctx, id, now) { 110.0 + RATIO_BOX * 2.0 + 8.0 + 6.0 * 3.0 } else { 150.0 }
+pub fn ratio_field_width(ctx: &egui::Context, id: &str, menu_w: f32, now: Option<[u32; 2]>) -> f32 {
+    if ratio_custom(ctx, id, now) { CHOICE_CUSTOM_W + RATIO_BOX * 2.0 + 8.0 + 6.0 * 3.0 } else { menu_w }
 }
 
 /// A whole number in a box of its own, typed or stepped: clicking it
@@ -2967,13 +3158,13 @@ pub fn signed_box(ui: &mut egui::Ui, id: egui::Id, value: i64, range: std::ops::
             by
         });
         if ui.rect_contains_pointer(rect) {
-            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+            let dy = crate::wheel::read(ui.ctx()).scroll.y;
             if dy != 0.0 {
-                ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
                 let wheel = ui.data(|d| d.get_temp::<f32>(id.with("wheel"))).unwrap_or(0.0) + dy;
-                let steps = (wheel / 40.0).trunc();
+                let steps = (wheel / crate::wheel::NOTCH).trunc();
                 by += steps as i64;
-                ui.data_mut(|d| d.insert_temp(id.with("wheel"), wheel - steps * 40.0));
+                ui.data_mut(|d| d.insert_temp(id.with("wheel"), wheel - steps * crate::wheel::NOTCH));
             }
         }
         if by != 0 {
@@ -3482,6 +3673,29 @@ mod tests {
         assert!(choose(Some(1), click_type_enter("900")).is_empty(), "nor 1080p");
         assert_eq!(choose(None, click_type_enter("720")), [Chosen::Number(720)]);
         assert!(choose(None, click_type_enter("abc")).is_empty(), "letters don't go in its box");
+    }
+
+    /// A row that opens the settings under it: a click anywhere on it opens
+    /// them, and the button beside its ∨ keeps its own clicks.
+    #[test]
+    fn a_fold_opens_from_anywhere_on_it() {
+        let click = |x: f32| {
+            let at = Pos2::new(x, 36.0);
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let (mut open, mut beside) = (false, 0);
+            run_frames(vec![vec![], vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![]], |ui| {
+                ui.vertical(|ui| {
+                    let mut l = List { ui, rows: 0 };
+                    let row = Row::new("Video settings").note("1080p");
+                    beside += i32::from(l.fold("fold", row, &mut open, |ui| Btn::ghost("Reset").small().show(ui).clicked()));
+                });
+            });
+            (open, beside)
+        };
+        assert_eq!(click(40.0), (true, 0), "its name");
+        assert_eq!(click(180.0), (true, 0), "nothing there");
+        assert_eq!(click(275.0), (true, 0), "its ∨");
+        assert_eq!(click(235.0), (false, 1), "the button beside it");
     }
 
     /// Two number boxes, clicked and typed into as a person would: each

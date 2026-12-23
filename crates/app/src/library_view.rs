@@ -388,6 +388,7 @@ impl App {
         let placeholders = usize::from(self.rec_state.recording) + self.saving;
         let new_renders: Vec<usize> = (0..self.renders.len()).filter(|&i| self.renders[i].as_new).collect();
         let render_dests: Vec<PathBuf> = self.renders.iter().map(|r| r.dest.clone()).collect();
+        let render_sources: Vec<PathBuf> = self.renders.iter().map(|r| r.source.clone()).collect();
         let thumbs = &mut self.thumbs;
         let lengths_version = thumbs.lengths_version();
         self.shown.update(
@@ -404,6 +405,7 @@ impl App {
                 placeholders,
                 new_renders,
                 renders: &render_dests,
+                render_sources: &render_sources,
             },
             false,
             |c| thumbs.duration(c),
@@ -1222,7 +1224,7 @@ impl App {
         mx += 7.0;
         let size_rect = Rect::from_min_size(Pos2::new(mx, gy), size_g.size());
         painter.galley(size_rect.min, size_g, p.text3);
-        let when = clip.captured_at().format("Saved %-d %B at %H:%M").to_string();
+        let when = format!("Saved {} at {}", clip.captured_at().format("%-d %B"), crate::clock::hm(&clip.captured_at()));
         let size_tip = if clip.kept_bytes > 0 {
             format!(
                 "{when}\n{} in all: {} for the clip, and {} for its original recording, kept so the edit can be changed or undone. Right-click → Free up space to trim or delete it.",

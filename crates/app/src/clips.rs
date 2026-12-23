@@ -379,7 +379,8 @@ pub fn day_label(day: NaiveDate) -> String {
     }
 }
 
-/// Friendly title for a file stem: "clip_2026-10-01_14-51-01" → "14:51:01",
+/// Friendly title for a file stem: "clip_2026-10-01_14-51-01" → "14:51:01"
+/// (or "2:51:01 PM", see `clock`),
 /// "recording_…" → "Recording 14:51:01", "screenshot_…" → "Screenshot
 /// 14:51:01", and with what happened in the game ("clip_… - 3 kills on
 /// Mirage") → "3 kills on Mirage · 14:51:01"; anything else (a renamed clip)
@@ -397,7 +398,7 @@ pub fn title_for_stem(stem: &str) -> String {
     match rest.get(..19).and_then(|ts| NaiveDateTime::parse_from_str(ts, "%Y-%m-%d_%H-%M-%S").ok()) {
         Some(ts) => {
             let suffix = rest.get(19..).unwrap_or("").trim();
-            let time = ts.format("%H:%M:%S");
+            let time = crate::clock::time(&ts);
             if let Some(details) = suffix.strip_prefix("- ") {
                 return format!("{details} · {kind}{time}");
             }

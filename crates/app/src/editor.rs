@@ -16,6 +16,8 @@ use std::sync::mpsc::{self, Receiver};
 use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use media::{ClipInfo, Edit};
 
+use crate::settings::ExportKept;
+
 use crate::filmstrip::Filmstrip;
 use crate::handoff::{Handoff, Kept};
 use crate::player::Player;
@@ -152,6 +154,9 @@ struct Ready {
     /// The recording the edit is of (the original, once it's been edited),
     /// in bytes: what Save ▾'s ways to free up space free.
     original_bytes: u64,
+    /// The clip's own file's size, which the export settings say what
+    /// saving comes to next to (the original's, never edited).
+    clip_bytes: Option<u64>,
     /// "Save and delete the original?" is asked.
     confirm_delete_original: bool,
     /// "Save as new clip" dialog: the name being typed, and any problem with it.
@@ -276,17 +281,20 @@ pub struct Editor {
     /// What the player handed over, until the clip has loaded; then what's
     /// kept, to hand back.
     handoff: Handoff,
+    /// How a clip never edited is exported: as the last edit saved was.
+    output: ExportKept,
 }
 
 impl Editor {
     /// Edit the clip at `clip`. An edited clip is decoded from its original, so
     /// every earlier decision can still be changed. Opened from the player:
-    /// `from` where it was, with what it handed over.
-    pub fn open(ctx: &egui::Context, clip: &Path, preview_share: Option<f32>, snap: bool, from: Option<Resume>, mut handoff: Handoff) -> Self {
+    /// `from` where it was, with what it handed over. A clip never edited
+    /// starts with `output`'s export settings (the last edit saved's).
+    pub fn open(ctx: &egui::Context, clip: &Path, preview_share: Option<f32>, snap: bool, from: Option<Resume>, mut handoff: Handoff, output: ExportKept) -> Self {
         let target = EditTarget::of(clip);
         let state = if handoff.kept.info(&target.source).is_some() {
             match load(&target.source, &mut handoff.kept) {
-                Ok(l) => State::Ready(Box::new(Ready::new(ctx, &target, l, snap, from, &mut handoff))),
+                Ok(l) => State::Ready(Box::new(Ready::new(ctx, &target, l, snap, from, &mut handoff, output))),
                 Err(e) => {
                     handoff.let_go();
                     State::Failed(e)
@@ -304,7 +312,7 @@ impl Editor {
             });
             State::Loading(rx)
         };
-        Self { target, state, preview_share, snap, from, handoff }
+        Self { target, state, preview_share, snap, from, handoff, output }
     }
 
     /// Going back to the player: what it takes over (see `handoff.rs`).
@@ -341,7 +349,7 @@ impl Editor {
                 r.player.renamed(ctx, to);
                 r.strip.renamed(to);
             }
-            _ => *self = Self::open(ctx, to, self.preview_share, self.snap(), self.from, Handoff::default()),
+            _ => *self = Self::open(ctx, to, self.preview_share, self.snap(), self.from, Handoff::default(), self.output),
         }
     }
 
@@ -391,7 +399,7 @@ impl Editor {
             if let Ok((result, kept)) = rx.try_recv() {
                 self.handoff.kept = kept;
                 self.state = match result {
-                    Ok(l) => State::Ready(Box::new(Ready::new(ui.ctx(), &self.target, l, self.snap, self.from, &mut self.handoff))),
+                    Ok(l) => State::Ready(Box::new(Ready::new(ui.ctx(), &self.target, l, self.snap, self.from, &mut self.handoff, self.output))),
                     Err(e) => {
                         self.handoff.let_go();
                         State::Failed(e)
@@ -433,9 +441,12 @@ impl Editor {
 }
 
 impl Ready {
-    fn new(ctx: &egui::Context, target: &EditTarget, l: Loaded, snap: bool, from: Option<Resume>, handoff: &mut Handoff) -> Self {
+    fn new(ctx: &egui::Context, target: &EditTarget, l: Loaded, snap: bool, from: Option<Resume>, handoff: &mut Handoff, output: ExportKept) -> Self {
         let source = &target.source;
-        let mut edit = store::load_edit(target).unwrap_or_else(|| Edit::new(&l.info));
+        // Never edited: exported as the last edit was (its size, frame rate,
+        // sound), what it'd be set to again. Nothing that's only this
+        // clip's (its crop).
+        let mut edit = store::load_edit(target).unwrap_or_else(|| Edit { output: crate::export_ui::recall(&l.info, &output), ..Edit::new(&l.info) });
         // Sidecar from an older layout or a hand-edited file: make it fit.
         if edit.tracks.len() != l.pcm.len() {
             edit.tracks = Edit::new(&l.info).tracks;
@@ -489,6 +500,7 @@ impl Ready {
             view: (0.0, full),
             confirm_discard: false,
             original_bytes: std::fs::metadata(source).map(|m| m.len()).unwrap_or(0),
+            clip_bytes: std::fs::metadata(&target.clip).map(|m| m.len()).ok(),
             confirm_delete_original: false,
             save_as: None,
             rename_requested: false,
@@ -668,7 +680,7 @@ impl Ready {
             let export = if narrow {
                 Btn::icon(Kind::Ghost, icon::SLIDERS_HORIZONTAL).id("export_btn").tip(format!("Export settings: {summary}")).show(ui)
             } else {
-                Btn::ghost(summary).with_icon(icon::SLIDERS_HORIZONTAL).trail(icon::CARET_DOWN).id("export_btn").tip("Export settings: a crop, resolution, frame rate, quality, a size to fit under, sound tracks").show(ui)
+                Btn::ghost(summary).with_icon(icon::SLIDERS_HORIZONTAL).trail(icon::CARET_DOWN).id("export_btn").tip("Export settings: a crop, resolution, frame rate, quality, a size limit, sound tracks").show(ui)
             };
             if export.clicked() {
                 self.export_open = !self.export_open;
@@ -685,13 +697,17 @@ impl Ready {
             let dropdown_open = egui::Popup::is_any_open(ui.ctx());
             let before = self.edit.output;
             let mut crop_on_picture = false;
+            // The room under the button, less the popover's gap and margins
+            // and a little above the window's edge.
+            let room = ui.ctx().content_rect().bottom() - export.rect.bottom() - 6.0 - 2.0 * 14.0 - 12.0;
+            let sizes = (self.clip_bytes, original_bytes);
             let shown = egui::Popup::from_response(&export)
                 .open_bool(&mut self.export_open)
                 .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
                 .align(egui::RectAlign::BOTTOM_END)
                 .gap(6.0)
                 .frame(crate::ui_kit::pop_frame(ui).inner_margin(egui::Margin::same(14)))
-                .show(|ui| crate::export_ui::ui(ui, &self.info, &mut self.edit, &mut crop_on_picture));
+                .show(|ui| crate::export_ui::ui(ui, &self.info, &mut self.edit, sizes, room, &mut crop_on_picture));
             if shown.is_some_and(|r| r.response.clicked_elsewhere()) && !dropdown_open && !export.clicked() {
                 self.export_open = false;
             }
@@ -2864,12 +2880,11 @@ fn silent_tracks(pcm: &media::pcm::Pcm) -> Vec<bool> {
 }
 
 /// How far each sound lane should show (1, or 0: folded away), from which
-/// tracks are silent all through. A clip with no sound on any track keeps
-/// every lane (there'd be nothing left to show it has sound tracks at all),
-/// and so does the lane `held` (its volume being dragged).
+/// tracks are silent all through: also when all of them are, as in a clip
+/// saved with every sound muted (kept, they were lanes whose volume did
+/// nothing). The lane `held` stays (its volume being dragged).
 fn fold_targets(silent: &[bool], held: Option<usize>) -> Vec<f32> {
-    let any_sound = silent.iter().any(|s| !s);
-    silent.iter().enumerate().map(|(i, &s)| if s && any_sound && held != Some(i) { 0.0 } else { 1.0 }).collect()
+    silent.iter().enumerate().map(|(i, &s)| if s && held != Some(i) { 0.0 } else { 1.0 }).collect()
 }
 
 /// How the editor's height splits between the picture and, under the
@@ -3327,7 +3342,7 @@ mod split_tests {
     #[test]
     fn silent_lanes_fold_away() {
         assert_eq!(fold_targets(&[false, true, true, false], None), [1.0, 0.0, 0.0, 1.0]);
-        assert_eq!(fold_targets(&[true, true], None), [1.0, 1.0], "no sound anywhere");
+        assert_eq!(fold_targets(&[true, true], None), [0.0, 0.0], "no sound anywhere");
         assert_eq!(fold_targets(&[false, true], Some(1)), [1.0, 1.0], "held");
         assert_eq!(fold_targets(&[], None), Vec::<f32>::new());
     }

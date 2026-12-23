@@ -9,9 +9,9 @@ use egui::{Align, Event, EventFilter, FontId, Id, Key, Pos2, Rect, Sense, Stroke
 
 use crate::theme;
 
-/// Wheel movement (points) per step: about one notch of a mouse wheel.
-/// A guess; trackpads add up to it gradually.
-const WHEEL_STEP: f32 = 40.0;
+/// Wheel movement (points) per step: one notch of a mouse wheel. Trackpads
+/// add up to it gradually.
+const WHEEL_STEP: f32 = crate::wheel::NOTCH;
 
 /// Digits that fill the clock: up to h:mm:ss.
 const MAX_DIGITS: usize = 6;
@@ -155,9 +155,9 @@ impl TimeField<'_> {
             // The wheel steps while the pointer's on it (and isn't scrolling
             // the page then).
             if resp.hovered() {
-                let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+                let dy = crate::wheel::read(ui.ctx()).scroll.y;
                 if dy != 0.0 {
-                    ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
                     e.wheel += dy;
                     while e.wheel.abs() >= WHEEL_STEP {
                         let by = e.wheel.signum();

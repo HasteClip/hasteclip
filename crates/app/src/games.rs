@@ -54,6 +54,13 @@ struct State {
     watching: bool,
     /// A game on the list was open at the last look.
     listed_open: bool,
+    /// The game in front keeps its keys from HasteClip (it runs as
+    /// administrator and HasteClip doesn't), as the last look found.
+    keeps_keys: Option<String>,
+    /// Such games, to be told about once HasteClip's window is looked at.
+    keeping_keys: Vec<String>,
+    /// The games already told about, once each a session.
+    told_keeps_keys: Vec<String>,
 }
 
 /// What happened in the game in a clip, as it's saved.
@@ -176,6 +183,16 @@ impl Tracker {
         self.state.lock().unwrap().listed_open
     }
 
+    /// A game that kept HasteClip's shortcuts from it while in front (it runs
+    /// as administrator and HasteClip doesn't), not told about before: once
+    /// each a session.
+    pub fn take_keeping_keys(&self) -> Option<String> {
+        let mut s = self.state.lock().unwrap();
+        let game = s.keeping_keys.pop()?;
+        s.keeping_keys.clear();
+        Some(game)
+    }
+
     /// The app in focus now and the game it is, if it's one.
     pub fn focused(&self) -> Option<(String, Game)> {
         let (id, path) = capture::foreground_app_path()?;
@@ -214,6 +231,7 @@ fn longest(counts: impl Iterator<Item = (Option<String>, u32)>) -> Option<String
 
 /// Note what's in focus now.
 fn sample(tracker: &Tracker) {
+    keys_kept(tracker);
     let state = &tracker.state;
     let capturing = state.lock().unwrap().capturing;
     if capturing.buffer.is_none() && !capturing.record {
@@ -230,6 +248,35 @@ fn sample(tracker: &Tracker) {
     if s.capturing.record {
         *s.totals.entry(game).or_default() += 1;
     }
+}
+
+/// Note a game in front that keeps keys from HasteClip: no shortcut can be
+/// heard while it's there (Windows keeps a program that runs as
+/// administrator from the ones that don't), so it's said in the log and,
+/// once, to the person.
+fn keys_kept(tracker: &Tracker) {
+    let game = if capture::front_keeps_keys() {
+        // Another program run as administrator (a terminal, Task Manager)
+        // isn't where shortcuts are pressed: only games are told about.
+        tracker.focused().map(|(_, g)| g.name)
+    } else {
+        None
+    };
+    let mut s = tracker.state.lock().unwrap();
+    if s.keeps_keys == game {
+        return;
+    }
+    match &game {
+        Some(g) => {
+            log::warn!("shortcuts: {g} runs as administrator and is in front: Windows keeps every key from HasteClip until it isn't (Run as administrator in Settings)");
+            if !s.told_keeps_keys.contains(g) {
+                s.told_keeps_keys.push(g.clone());
+                s.keeping_keys.push(g.clone());
+            }
+        }
+        None => log::info!("shortcuts: the game that runs as administrator isn't in front any more: shortcuts reach HasteClip again"),
+    }
+    s.keeps_keys = game;
 }
 
 /// Look whether a game on the list is open (has a window), while watching.

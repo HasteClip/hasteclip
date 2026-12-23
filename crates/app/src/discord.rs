@@ -9,7 +9,10 @@
 //! from us over its local pipe. The activity belongs to the "HasteClip"
 //! application in Discord's developer portal ([`CLIENT_ID`]), whose `logo` art
 //! asset is the small badge. The game's own picture and name come from
-//! Discord's public list of games it detects, matched by executable.
+//! Discord's public list of games it detects, matched by executable. The
+//! list leaves some games' pictures out (a quarter of them since late 2026,
+//! Fortnite and Roblox among them): Discord still has those, and is asked
+//! for each when it's to be shown ([`icon_address`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,7 +50,8 @@ pub struct Status {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Game {
     pub name: String,
-    /// Its picture, when Discord knows the game.
+    /// Where its picture is, when Discord knows the game: the picture's
+    /// address, or where to ask for it (see [`icon_address`]).
     pub icon: Option<String>,
 }
 
@@ -88,6 +92,8 @@ impl Presence {
 fn run(rx: mpsc::Receiver<Option<Status>>, connected: Arc<AtomicBool>) {
     let mut client: Option<DiscordIpcClient> = None;
     let mut wanted: Option<Status> = None;
+    // The last game's picture, by where it's asked for.
+    let mut picture: Option<(String, String)> = None;
     loop {
         match rx.recv_timeout(RETRY_EVERY) {
             Ok(status) => wanted = status,
@@ -111,7 +117,15 @@ fn run(rx: mpsc::Receiver<Option<Status>>, connected: Arc<AtomicBool>) {
                 client = Some(c);
             }
         }
-        let ok = client.as_mut().is_some_and(|c| c.set_activity(activity(status)).is_ok());
+        // Discord shows a picture by its own address: looked up once a game.
+        if client.is_some()
+            && let Some(at) = &status.game.icon
+            && picture.as_ref().is_none_or(|(of, _)| of != at)
+        {
+            picture = icon_address(at).map(|p| (at.clone(), p));
+        }
+        let icon = picture.as_ref().filter(|(of, _)| Some(of) == status.game.icon.as_ref()).map(|(_, p)| p.as_str());
+        let ok = client.as_mut().is_some_and(|c| c.set_activity(activity(status, icon)).is_ok());
         if !ok {
             // Discord quit (or never ran): start over on the next try.
             client = None;
@@ -123,13 +137,14 @@ fn run(rx: mpsc::Receiver<Option<Status>>, connected: Arc<AtomicBool>) {
     }
 }
 
-fn activity(status: &Status) -> Activity<'_> {
+/// `icon`: the game's picture's address, if it has one.
+fn activity<'a>(status: &'a Status, icon: Option<&'a str>) -> Activity<'a> {
     let doing = if status.streaming { "Streaming" } else if status.recording { "Recording" } else { "Clipping" };
     // As Medal does it: the activity is named after the game ("osu! with
     // HasteClip") instead of the app, so it reads like the game itself.
     let g = &status.game;
     let (name, details) = (format!("{} with HasteClip", g.name), format!("{doing} {} with HasteClip", g.name));
-    let assets = match g.icon.as_deref() {
+    let assets = match icon {
         // The game's picture, with HasteClip as the badge in its corner.
         Some(icon) => Assets::new().large_image(icon).large_text(g.name.as_str()).small_image(LOGO).small_text("HasteClip"),
         None => Assets::new().large_image(LOGO).large_text("HasteClip"),
@@ -227,17 +242,43 @@ struct Games {
 struct KnownGame {
     name: String,
     id: String,
-    icon: String,
+    /// Its picture, when the list has it.
+    icon: Option<String>,
 }
 
 impl KnownGame {
     fn game(&self) -> Game {
-        Game { name: self.name.clone(), icon: Some(format!("https://cdn.discordapp.com/app-icons/{}/{}.png?size=512", self.id, self.icon)) }
+        let icon = match &self.icon {
+            Some(hash) => icon_url(&self.id, hash),
+            None => format!("{APPLICATIONS}{}{ASK}", self.id),
+        };
+        Game { name: self.name.clone(), icon: Some(icon) }
     }
 }
 
+/// What Discord says of an application, its picture among it, to anyone.
+const APPLICATIONS: &str = "https://discord.com/api/v9/applications/";
+const ASK: &str = "/rpc";
+
+fn icon_url(id: &str, hash: &str) -> String {
+    format!("https://cdn.discordapp.com/app-icons/{id}/{hash}.png?size=512")
+}
+
+/// Where the picture at a [`Game`]'s `icon` is: that, or, for a game listed
+/// without its picture, what Discord says of it now (which takes a moment:
+/// not on the UI's thread). `None` if it has none, or Discord can't be asked.
+pub fn icon_address(icon: &str) -> Option<String> {
+    let Some(id) = icon.strip_prefix(APPLICATIONS).and_then(|i| i.strip_suffix(ASK)) else { return Some(icon.to_owned()) };
+    #[derive(Deserialize)]
+    struct Asked {
+        icon: Option<String>,
+    }
+    let asked: Asked = ureq::get(icon).config().timeout_global(Some(Duration::from_secs(15))).build().call().ok()?.body_mut().read_json().ok()?;
+    asked.icon.map(|hash| icon_url(id, &hash))
+}
+
 fn games_cache() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("hasteclip").join("discord-games-4.json"))
+    dirs::cache_dir().map(|d| d.join("hasteclip").join("discord-games-5.json"))
 }
 
 /// Discord's games, from our cache while it's fresh, else downloaded (and cached).
@@ -261,23 +302,26 @@ fn load_games() -> Option<Games> {
     }
 }
 
+/// A game in Discord's list.
+#[derive(Deserialize)]
+struct App {
+    id: String,
+    name: String,
+    icon_hash: Option<String>,
+    #[serde(default)]
+    executables: Vec<Exe>,
+}
+
+#[derive(Deserialize)]
+struct Exe {
+    name: String,
+    os: String,
+    #[serde(default)]
+    is_launcher: bool,
+    arguments: Option<String>,
+}
+
 fn download_games() -> Option<Games> {
-    #[derive(Deserialize)]
-    struct App {
-        id: String,
-        name: String,
-        icon_hash: Option<String>,
-        #[serde(default)]
-        executables: Vec<Exe>,
-    }
-    #[derive(Deserialize)]
-    struct Exe {
-        name: String,
-        os: String,
-        #[serde(default)]
-        is_launcher: bool,
-        arguments: Option<String>,
-    }
     let apps: Vec<App> = ureq::get("https://discord.com/api/v9/applications/detectable")
         .call()
         .ok()?
@@ -286,6 +330,28 @@ fn download_games() -> Option<Games> {
         .limit(64 << 20)
         .read_json()
         .ok()?;
+    Some(sort_games(apps))
+}
+
+/// Discord's list by executable and by folder. Games listed without their
+/// picture count too, but where one shares its executable or its name with
+/// one that has it (mostly an old entry of the same game), that one's it.
+fn sort_games(apps: Vec<App>) -> Games {
+    let (pictured, bare): (Vec<App>, Vec<App>) = apps.into_iter().partition(|a| a.icon_hash.is_some());
+    let (mut by_exe, mut by_name) = by_exe_and_name(pictured);
+    let (exes, names) = by_exe_and_name(bare);
+    for (exe, game) in exes {
+        by_exe.entry(exe).or_insert(game);
+    }
+    for (name, game) in names {
+        by_name.entry(name).or_insert(game);
+    }
+    Games { by_exe: by_exe.into_iter().filter_map(|(exe, g)| Some((exe, g?))).collect(), by_name }
+}
+
+/// `apps` by executable (`None`: one several of them share), and by the
+/// folder their clips go in.
+fn by_exe_and_name(apps: Vec<App>) -> (HashMap<String, Option<KnownGame>>, HashMap<String, KnownGame>) {
     // Executable names are paths (`win64/cs2.exe`, `osx64/dota2.app`); match
     // on the file name.
     // Some are only told apart by their arguments (`>javaw.exe`), and a few
@@ -293,8 +359,8 @@ fn download_games() -> Option<Games> {
     let mut by_exe: HashMap<String, Option<KnownGame>> = HashMap::new();
     let mut by_name: HashMap<String, KnownGame> = HashMap::new();
     for app in apps {
-        let Some(icon) = app.icon_hash else { continue };
-        by_name.entry(crate::clips::folder_name(&app.name).to_lowercase()).or_insert_with(|| KnownGame { name: app.name.clone(), id: app.id.clone(), icon: icon.clone() });
+        let known = KnownGame { name: app.name, id: app.id, icon: app.icon_hash };
+        by_name.entry(crate::clips::folder_name(&known.name).to_lowercase()).or_insert_with(|| known.clone());
         // Discord's names for the OSes.
         let ours = match std::env::consts::OS {
             "windows" => "win32",
@@ -307,18 +373,17 @@ fn download_games() -> Option<Games> {
                 continue;
             }
             let file = exe.name.rsplit('/').next().unwrap_or(&exe.name).to_lowercase();
-            let game = KnownGame { name: app.name.clone(), id: app.id.clone(), icon: icon.clone() };
             by_exe
                 .entry(file)
                 .and_modify(|g| {
-                    if g.as_ref().is_some_and(|g| g.id != app.id) {
+                    if g.as_ref().is_some_and(|g| g.id != known.id) {
                         *g = None;
                     }
                 })
-                .or_insert(Some(game));
+                .or_insert_with(|| Some(known.clone()));
         }
     }
-    Some(Games { by_exe: by_exe.into_iter().filter_map(|(exe, g)| Some((exe, g?))).collect(), by_name })
+    (by_exe, by_name)
 }
 
 #[cfg(test)]
@@ -341,6 +406,35 @@ mod tests {
         assert_eq!(name("game.exe", "/home/me/Games/wine/game.exe"), None, "already a Windows name");
     }
 
+    /// A game listed without its picture is known all the same (Fortnite
+    /// was "F" in the library), its picture asked for; but never at the
+    /// cost of one that has its picture.
+    #[test]
+    fn games_listed_without_a_picture() {
+        use super::*;
+        let app = |id: &str, name: &str, icon: Option<&str>, exe: &str| {
+            let executables = ["win32", "darwin", "linux"].map(|os| Exe { name: format!("bin/{exe}"), os: os.into(), is_launcher: false, arguments: None }).into();
+            App { id: id.into(), name: name.into(), icon_hash: icon.map(str::to_owned), executables }
+        };
+        let games = sort_games(vec![
+            app("1", "Fortnite", None, "FortniteClient-Win64-Shipping.exe"),
+            app("2", "Warcraft: Forever", None, "Wow.exe"),
+            app("3", "Warcraft", Some("abc"), "Wow.exe"),
+            app("4", "Minecraft", None, "one.exe"),
+            app("5", "Minecraft", Some("def"), "two.exe"),
+            app("6", "This", None, "game.exe"),
+            app("7", "That", None, "game.exe"),
+        ]);
+        let icon = |g: &KnownGame| g.game().icon.unwrap();
+        assert_eq!(icon(&games.by_exe["fortniteclient-win64-shipping.exe"]), "https://discord.com/api/v9/applications/1/rpc");
+        assert_eq!(games.by_name["fortnite"].name, "Fortnite");
+        assert_eq!(icon(&games.by_exe["wow.exe"]), "https://cdn.discordapp.com/app-icons/3/abc.png?size=512", "the one with its picture");
+        assert_eq!(games.by_name["minecraft"].id, "5");
+        assert!(!games.by_exe.contains_key("game.exe"), "shared");
+        // One with its address already isn't asked about.
+        assert_eq!(icon_address("https://cdn.discordapp.com/app-icons/3/abc.png?size=512").as_deref(), Some("https://cdn.discordapp.com/app-icons/3/abc.png?size=512"));
+    }
+
     /// Downloads Discord's real list: `cargo test -p hasteclip discord -- --ignored`.
     #[test]
     #[ignore = "network"]
@@ -350,6 +444,9 @@ mod tests {
         assert_eq!(games.by_exe["cs2.exe"].name, "Counter-Strike 2");
         assert!(!games.by_exe.contains_key("game.exe"), "names shared by several games are dropped");
         assert_eq!(games.by_name["counter-strike 2"].name, "Counter-Strike 2");
+        // Its picture, whether the list has it or it's asked for.
+        let fortnite = games.by_name["fortnite"].game().icon.unwrap();
+        assert!(super::icon_address(&fortnite).expect("Fortnite's picture").contains("/app-icons/"));
         // osu!lazer on Linux, from its AppImage: known by its Windows name.
         #[cfg(target_os = "linux")]
         {

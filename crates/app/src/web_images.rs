@@ -20,8 +20,8 @@ pub struct WebImages {
 }
 
 impl WebImages {
-    /// A game's icon at `url`, once it's loaded (from the cache folder after the
-    /// first time); asks for it the first time.
+    /// A game's icon at `url` (`discord::Game::icon`), once it's loaded (from
+    /// the cache folder after the first time); asks for it the first time.
     pub fn icon(&mut self, ctx: &egui::Context, url: &str) -> Option<egui::TextureHandle> {
         let slot = self.by_url.entry(url.to_owned()).or_insert_with(|| {
             let cell = Arc::new(OnceLock::new());
@@ -51,7 +51,7 @@ fn load(url: &str) -> Option<egui::ColorImage> {
     let bytes = match cached.as_ref().and_then(|p| std::fs::read(p).ok()) {
         Some(bytes) => bytes,
         None => {
-            let bytes = ureq::get(url).call().ok()?.body_mut().with_config().limit(4 << 20).read_to_vec().ok()?;
+            let bytes = ureq::get(&crate::discord::icon_address(url)?).call().ok()?.body_mut().with_config().limit(4 << 20).read_to_vec().ok()?;
             if let Some(p) = &cached {
                 if let Some(dir) = p.parent() {
                     let _ = std::fs::create_dir_all(dir);
@@ -65,7 +65,8 @@ fn load(url: &str) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()))
 }
 
-/// `…/app-icons/<app id>/<icon hash>.png?size=512` → `<cache>/game-icons/<app id>-<icon hash>.png`.
+/// `…/app-icons/<app id>/<icon hash>.png?size=512` → `<cache>/game-icons/<app id>-<icon hash>.png`
+/// (`…/<app id>/rpc`, one asked for → `<app id>-rpc`).
 fn cache_path(url: &str) -> Option<PathBuf> {
     let path = url.split('?').next()?;
     let mut parts = path.rsplit('/');

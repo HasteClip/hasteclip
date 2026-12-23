@@ -813,11 +813,10 @@ impl Output {
 
     /// The settings that actually change something for `info` (a height or
     /// rate at or above the source's is the source's, a crop of the whole
-    /// picture none).
+    /// picture none, and a bitrate at or above what keeps the source's
+    /// quality in this picture is that: [`Self::kept_kbps`]).
     pub fn effective(&self, info: &ClipInfo) -> Self {
         let (_, ph) = self.picture(info);
-        let out_codec = self.resolved_codec(info);
-        let src_kbps = info.video_kbps.map(|src| equivalent_kbps(src, info.codec, out_codec));
         // At or above the source's: the source's, which a size to fit
         // under then doesn't lower either.
         let keep_height = self.height.is_some_and(|h| h >= ph);
@@ -825,7 +824,7 @@ impl Output {
             codec: self.codec,
             height: self.height.filter(|&h| h < ph),
             fps: self.fps.filter(|&f| (f as f64) < info.fps - 0.5),
-            video_kbps: self.video_kbps.filter(|&k| src_kbps.is_none_or(|src| k < src)),
+            video_kbps: None,
             max_mb: self.max_mb,
             mix_only: self.mix_only,
             blend_fps: None,
@@ -833,6 +832,7 @@ impl Output {
             crop: self.crop.and_then(|c| c.within(info.width, info.height)),
         };
         e.fit_picture(info, keep_height);
+        e.video_kbps = self.video_kbps.filter(|&k| e.kept_kbps(info).is_none_or(|kept| k < kept));
         let out = e.fps.map_or(info.fps, f64::from).round() as u32;
         e.blend_fps = self.blend_fps.filter(|b| e.fps.is_some() && blend_rates(out, info.fps).contains(b));
         if e.blend_fps.is_some() {
@@ -868,6 +868,20 @@ impl Output {
         self.height = Some(h).filter(|&h| h < ph);
     }
 
+    /// This output as `edit` is made with it: the picture a size to fit
+    /// under leaves it, settled for how long the edit is. Without this it's
+    /// the picture all of the clip would get, which is starved more: 15
+    /// seconds cut out of a 5 minute clip to fit in 10 MB came out at 360p
+    /// with the bitrate of a 720p picture.
+    pub fn fitted(&self, info: &ClipInfo, edit: &Edit) -> Self {
+        if self.max_mb.is_none() || self.height.is_some() {
+            return *self;
+        }
+        let kept = ClipInfo { duration: edit.duration(), ..info.clone() };
+        let (_, ph) = self.picture(info);
+        Self { height: Some(self.effective(&kept).height.unwrap_or(ph)), ..*self }
+    }
+
     /// Whether the video must be re-encoded whole (else it can be copied).
     pub fn changes_video(&self, info: &ClipInfo) -> bool {
         let e = self.effective(info);
@@ -885,14 +899,35 @@ impl Output {
 
     /// Output frame size for `info`: even, the picture's shape.
     pub fn size(&self, info: &ClipInfo) -> (u32, u32) {
+        self.effective(info).scaled(info)
+    }
+
+    /// The size this output (an [`Self::effective`] one) scales its picture
+    /// to.
+    fn scaled(&self, info: &ClipInfo) -> (u32, u32) {
         let (pw, ph) = self.picture(info);
-        match self.effective(info).height {
+        match self.height {
             None => (pw, ph),
             Some(h) => {
                 let w = (pw as f64 * h as f64 / ph.max(1) as f64 / 2.0).round() as u32 * 2;
                 (w.max(2), h / 2 * 2)
             }
         }
+    }
+
+    /// The bitrate this output (an [`Self::effective`] one) keeps the
+    /// source's quality at: the source's, adjusted when changing codec, and
+    /// less for fewer pixels (to the ¾ power: smaller pictures need a bit
+    /// more per pixel to look as good) and fewer frames ([`rate_cost`]).
+    /// `None` when the source's isn't known. More than this only makes the
+    /// file bigger. (By the ¾ power for frames too, a clip recorded at 240
+    /// fps's Balanced would come out at 60 with three fifths of 60 fps's.)
+    fn kept_kbps(&self, info: &ClipInfo) -> Option<u32> {
+        let src = equivalent_kbps(info.video_kbps?, info.codec, self.resolved_codec(info));
+        let (w, h) = self.scaled(info);
+        let pixels = (w as f64 * h as f64) / (info.width as f64 * info.height as f64).max(1.0);
+        let frames = rate_cost(self.fps.map_or(info.fps, f64::from)) / rate_cost(info.fps);
+        Some((src as f64 * pixels.min(1.0).powf(0.75) * frames.min(1.0)).round() as u32)
     }
 
     /// Output frame rate for `info`.
@@ -913,17 +948,9 @@ impl Output {
     /// target's, else the one chosen, else the source's (`None` if unknown).
     pub fn video_kbps_for(&self, info: &ClipInfo, edit: &Edit) -> Option<u32> {
         let e = self.effective(info);
-        let out_codec = self.resolved_codec(info);
-        // What the picture needs: the bitrate chosen, else (smaller or fewer
-        // frames) the source's, scaled down with the pixels a second (to the
-        // ¾ power: smaller pictures need a bit more per pixel to look as
-        // good) and adjusted when changing codec.
-        let needs = e.video_kbps.or_else(|| {
-            let src = equivalent_kbps(info.video_kbps?, info.codec, out_codec);
-            let (w, h) = self.size(info);
-            let ratio = (w as f64 * h as f64 * self.frame_rate(info)) / (info.width as f64 * info.height as f64 * info.fps).max(1.0);
-            Some(((src as f64 * ratio.min(1.0).powf(0.75)) as u32).max(500))
-        });
+        // What the picture needs: the bitrate chosen, else what keeps the
+        // source's quality in it.
+        let needs = e.video_kbps.or_else(|| Some(e.kept_kbps(info)?.max(500)));
         // A size to fit under is the most it takes: a copy is never made
         // bigger than its picture needs to fill it.
         match e.max_mb {
@@ -1421,13 +1448,36 @@ pub fn render_with_progress(
     progress: impl Fn(f32),
 ) -> Result<()> {
     let ext = dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or("mp4".into());
+    // Only the sound changed (the whole clip kept, its picture as it is):
+    // the picture's copied as it is, whatever its codec, and only the sound
+    // is made again. (It was encoded again, all of it for an AV1 clip: 23 s
+    // and a softer picture for a volume change.)
+    let kept = edit.kept();
+    let whole = kept.len() == 1 && kept[0].0 <= 1e-3 && kept[0].1 >= info.duration - 1e-3;
+    let same_container = source.extension().is_some_and(|e| e.eq_ignore_ascii_case(&ext));
+    if whole && same_container && !edit.output.changes_video(info) {
+        log::info!("export: only the sound changes: the picture is copied as it is");
+        progress(0.0);
+        let partial = writing_path(dest)?;
+        let muxed = mux_audio(source, info, edit, id, source, &partial, &progress).and_then(|()| Ok(std::fs::rename(&partial, dest)?));
+        if muxed.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        muxed?;
+        progress(1.0);
+        return Ok(());
+    }
+    // The picture its size limit leaves it, for the part kept.
+    let fitted = edit.output.fitted(info, edit);
     // AV1 asked for, or kept from an AV1 clip, where it can't be made: H.264.
-    let output = edit.output.made_here(info, ext.eq_ignore_ascii_case("mov"));
+    let output = fitted.made_here(info, ext.eq_ignore_ascii_case("mov"));
+    if output != fitted {
+        log::warn!("export: {}, so H.264", if ext.eq_ignore_ascii_case("mov") { "a MOV file can't hold AV1" } else { "no AV1 encoder works here" });
+    }
     let instead;
     let edit = if output == edit.output {
         edit
     } else {
-        log::warn!("export: {}, so H.264", if ext.eq_ignore_ascii_case("mov") { "a MOV file can't hold AV1" } else { "no AV1 encoder works here" });
         instead = Edit { output, ..edit.clone() };
         &instead
     };
@@ -2505,6 +2555,23 @@ mod tests {
         assert!((rate_cost(60.0) / rate_cost(30.0) - 1.32).abs() < 0.01, "{}", rate_cost(30.0));
     }
 
+    /// A size to fit under goes by the part that's kept: a short cut out of
+    /// a long clip isn't made as small as all of it would be.
+    #[test]
+    fn a_short_cut_keeps_a_bigger_picture() {
+        let info = recording(300.0, 60.0);
+        let fit = Output { max_mb: Some(10), ..Default::default() };
+        let whole = Edit { output: fit, ..Edit::new(&info) };
+        assert_eq!(fit.fitted(&info, &whole).size(&info).1, 360, "five minutes in 10 MB");
+        let short = Edit { end: 15.0, ..whole };
+        assert_eq!(fit.fitted(&info, &short).size(&info).1, 720, "fifteen seconds of it");
+        // One that fits as it is keeps its picture, and so does one chosen.
+        let big = Output { max_mb: Some(500), ..fit };
+        assert_eq!(big.fitted(&info, &short).size(&info).1, 1080);
+        assert_eq!(Output { height: Some(480), ..fit }.fitted(&info, &short).height, Some(480));
+        assert_eq!(Output::default().fitted(&info, &short), Output::default(), "no size: nothing to settle");
+    }
+
     /// A lower rate chosen is kept, and the picture is picked for it: fewer
     /// frames leave more of the bitrate to each, so a bigger picture.
     #[test]
@@ -2535,6 +2602,28 @@ mod tests {
         // Tight, the size is what decides.
         let tight = Output { max_mb: Some(5), ..o };
         assert!(tight.video_kbps_for(&info, &edit(tight)).unwrap() < k);
+    }
+
+    /// With no bitrate chosen, the source's quality is kept in the picture
+    /// it comes out with: a frame costs less at a faster rate, so going from
+    /// 240 fps to 60 takes off less than half. A bitrate chosen over that
+    /// is that: it would only make the file bigger.
+    #[test]
+    fn a_smaller_picture_keeps_the_quality() {
+        let info = recording(60.0, 240.0);
+        let kbps = |output: Output| output.video_kbps_for(&info, &Edit { output, ..Edit::new(&info) }).unwrap();
+        assert_eq!(kbps(Output::default()), 40_000);
+        let sixty = Output { fps: Some(60), ..Default::default() };
+        assert_eq!(kbps(sixty), (40_000.0 / rate_cost(240.0)).round() as u32);
+        let small = Output { height: Some(720), ..sixty };
+        assert!(kbps(small) < kbps(sixty) * 3 / 5 && kbps(small) > kbps(sixty) / 2, "{}", kbps(small));
+        let over = Output { video_kbps: Some(30_000), ..small };
+        assert_eq!((kbps(over), over.effective(&info).video_kbps), (kbps(small), None));
+        let under = Output { video_kbps: Some(5_000), ..small };
+        assert_eq!((kbps(under), under.effective(&info).video_kbps), (5_000, Some(5_000)));
+        // Nothing smaller: it takes less than the recording's to change it.
+        assert!(!Output { video_kbps: Some(40_000), ..Default::default() }.changes_video(&info));
+        assert!(Output { video_kbps: Some(39_000), ..Default::default() }.changes_video(&info));
     }
 
     /// ffmpeg writes no AV1 into MOV: AV1 made into a MOV file (a MOV clip

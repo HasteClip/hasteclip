@@ -128,6 +128,10 @@ mod detector {
     /// After a clip is saved, the phrase isn't heard again for this long: one
     /// take, one clip (the next take can come 1.6 s later).
     const QUIET_AFTER: f64 = 1.2;
+    /// The phrase heard within this long of HasteClip playing sound isn't
+    /// taken: it may be HasteClip's own playback (the phrase lasts about a
+    /// second, and the speakers are heard a little after they're fed).
+    const PLAYED_LATELY: f64 = 1.5;
     /// A snippet is kept for review when the classifier gets this sure without
     /// firing (a guess: low enough to catch the phrase said oddly, high enough
     /// that ordinary talk doesn't fill the review queue), and a burst of it
@@ -173,8 +177,17 @@ mod detector {
                     }
                     Err(TryRecvError::Empty) => {
                         if l.step(m) {
-                            let _ = heard.send(quick.save());
-                            ctx.request_repaint();
+                            // HasteClip's own playback, heard back through
+                            // the microphone (a clip where it was said, or
+                            // a "microphone" that's what the computer
+                            // plays): saving would clip the clip, again
+                            // and again.
+                            if crate::player::heard_lately(PLAYED_LATELY) {
+                                log::info!("voice: heard “HasteClip that” while HasteClip was playing sound: not saved, it may be the clip");
+                            } else {
+                                let _ = heard.send(quick.save());
+                                ctx.request_repaint();
+                            }
                         }
                         None
                     }

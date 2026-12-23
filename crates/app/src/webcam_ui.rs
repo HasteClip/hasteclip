@@ -1268,7 +1268,7 @@ fn crop_numbers(ui: &mut egui::Ui, orient: Orientation, crop: [f32; 4], size: Op
             l.row(Row::new("Aspect ratio"), |ui| {
                 let now = crate::ui_kit::size_field_keeps(ui.ctx(), "webcam_crop").map(crate::ui_kit::ratio_of);
                 let from = crate::ui_kit::ratio_of(w as f64 / h.max(1) as f64);
-                match crate::ui_kit::ratio_field(ui, "webcam_crop_ratio", ("Any", ""), now, from) {
+                match crate::ui_kit::ratio_field(ui, "webcam_crop_ratio", 150.0, ("Any", ""), now, from) {
                     Some(None) => crate::ui_kit::set_size_field_keeps(ui.ctx(), "webcam_crop", None),
                     Some(Some([aw, ah])) => {
                         crate::ui_kit::set_size_field_keeps(ui.ctx(), "webcam_crop", Some(aw as f64 / ah as f64));

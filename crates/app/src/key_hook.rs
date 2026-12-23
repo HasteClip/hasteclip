@@ -7,8 +7,11 @@
 //!
 //! The hook takes a shortcut's key (the game doesn't get it), and with it
 //! Windows doesn't fire the regular shortcut: one press, one clip. Where the
-//! hook can't see keys (an elevated window in front, or the hook not made),
-//! the regular shortcut still fires as before.
+//! hook isn't made, the regular shortcut still fires as before. With a
+//! window in front that runs as administrator (and HasteClip not), neither
+//! hears a thing: Windows keeps every key from programs below it (tried with
+//! real presses). Run as administrator (`elevate.rs`) is the way round, and
+//! `games.rs` says when a game does it.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
