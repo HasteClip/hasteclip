@@ -180,10 +180,13 @@ HasteClip is in beta (versions 0.x). It works day to day, but not every feature 
 | Automatic updates | ✅ | ✅ | ✅ |
 | Screenshots | ✅ | ✅ | ✅ |
 | Game capture for fullscreen games | — | ✅ | — |
+| In-game overlay | — | ✅ | — |
 
 **Games and apps on Linux:** every window on KDE Plasma, on X11 desktops, and on Sway and other desktops with the ext window capture protocols (Sway 1.11 and later). On GNOME, the windows of X11 apps, which includes games run through Proton or Wine; GNOME doesn't let apps follow its native Wayland windows, so record the whole screen for those.
 
 **Web pages on Linux** are drawn by Chromium's engine ([CEF](https://bitbucket.org/chromiumembedded/cef), the one OBS uses), on your graphics card where it can. It isn't part of the download: the first time you add a web page, HasteClip downloads it once from its releases (about 107 MB) and keeps it in `~/.local/share/hasteclip`. A build of your own can use an engine unpacked elsewhere with `HASTECLIP_WEB_ENGINE_DIR=<folder>`.
+
+**In-game overlay** (off by default: *Settings → App*). <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Tab</kbd> opens it over the game with what just happened, on a timeline, to look through and cut a clip out of. It needs a borderless or windowed game, and isn't in your clips.
 
 **Encoders:** VideoToolbox on macOS. NVENC, AMF or Quick Sync through Media Foundation on Windows. NVENC or VA-API through ffmpeg on Linux, with x264 when there's no GPU encoder. A stream gets an encoder of its own (on Linux, always ffmpeg's).
 
@@ -218,6 +221,7 @@ On macOS, a build run from a terminal asks for permissions on the terminal app's
 | `crates/app` | The desktop app (egui): library, player, editor, sources, settings |
 | `crates/capture` | Screen and audio capture, mixing, encoding and writing files |
 | `crates/media` | Probing, preview decoding and rendering edits |
+| `crates/overlay` | The in-game overlay (Windows): part of the app, in a process of its own |
 
 ### Releasing
 

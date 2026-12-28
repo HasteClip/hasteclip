@@ -30,6 +30,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 # blurs coloured text).
 jpeg-encoder = "0.6"
 media = { path = "../media" }
+overlay = { path = "../overlay" }
 raw-window-handle = "0.6"
 rfd = "0.17.2"
 serde = { version = "1.0.229", features = ["derive"] }

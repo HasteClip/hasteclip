@@ -1,0 +1,32 @@
+[package]
+name = "overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "An in-game overlay for HasteClip: look back at what just happened, over the game"
+
+[dependencies]
+capture = { path = "../capture" }
+
+# Windows only so far: elsewhere there's nothing more to it.
+[target.'cfg(windows)'.dependencies]
+anyhow = "1"
+media = { path = "../media" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clipboard-win = "5"
+cpal = "0.18"
+# OpenGL, which gives it a see-through window.
+eframe = { version = "0.36.1", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.36.1"
+egui-phosphor = { version = "0.14", default-features = false, features = ["fill", "regular"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+log = "0.4"
+notify = "8"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+trash = "5"
+windows = { version = "0.62", features = [
+    "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Com", "Win32_System_JobObjects",
+    "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }

@@ -121,6 +121,9 @@ impl Filter {
     }
 }
 
+/// What finds the overlay's switch.
+const OVERLAY_WORDS: &[&str] = &["in-game overlay", "overlay", "look back", "rewind", "instant replay", "what just happened"];
+
 /// Whether a group has rows the search finds (with nothing typed, whether
 /// it's on this system at all).
 fn group_matches(name: &str, f: &Filter) -> bool {
@@ -138,7 +141,7 @@ fn group_matches(name: &str, f: &Filter) -> bool {
         #[cfg(target_os = "macos")]
         "Permissions" => crate::setup::Need::ALL.iter().any(|n| f.shows(n.words()) || f.shows(&[n.label()])) || f.shows(&["permissions", "privacy", "allow"]),
         "Voice" => f.shows(&["save by voice", "hasteclip that", "speech", "command", "voice samples", "review", "keep", "improve", "listen to", "microphone"]),
-        "App" => (crate::elevate::OFFERED && f.shows(&["run as administrator", "administrator", "admin", "elevated", "shortcuts in games"])) || f.shows(&["appearance", "theme", "dark", "light", "system", "clock", "time", "12-hour", "24-hour", "am", "pm", "open at login", "autostart", "startup", "start with", "start in the tray", "start in the menu bar", "start minimized", "start minimised", "closing the window", "tray", "menu bar", "quit", "discord", "activity", "rich presence"]),
+        "App" => (overlay::OFFERED && f.shows(OVERLAY_WORDS)) || (crate::elevate::OFFERED && f.shows(&["run as administrator", "administrator", "admin", "elevated", "shortcuts in games"])) || f.shows(&["appearance", "theme", "dark", "light", "system", "clock", "time", "12-hour", "24-hour", "am", "pm", "open at login", "autostart", "startup", "start with", "start in the tray", "start in the menu bar", "start minimized", "start minimised", "closing the window", "tray", "menu bar", "quit", "discord", "activity", "rich presence"]),
         "About" => f.shows(&["update", "version", "what's new", "license", "licence", "about", "source code", "copyright", "open source", "reset", "defaults"]),
         "Account" => f.shows(crate::account_ui::ACCOUNT_WORDS),
         "Cloud storage" => f.shows(crate::cloud_ui::CLOUD_WORDS),
@@ -1175,6 +1178,10 @@ impl App {
                 l.well("autostart_well", on && self.tray.is_some(), |l| {
                     l.row(Row::new(&label).kid().tip(&label, &tip), |ui| ui_kit::switch(ui, &mut self.settings.start_in_tray));
                 });
+            }
+            if overlay::OFFERED && f.shows(OVERLAY_WORDS) {
+                let tip = format!("{} opens it over the game (another shortcut can be picked in it): what just happened, on a timeline, to look through and cut a clip out of, while the game and the recording go on. It isn't in your clips. A game that's exclusively fullscreen covers it: use borderless.", overlay::SHORTCUT);
+                l.row(Row::new("In-game overlay").tip("In-game overlay", &tip), |ui| ui_kit::switch(ui, &mut self.settings.overlay));
             }
             if crate::elevate::OFFERED && f.shows(&["run as administrator", "administrator", "admin", "elevated", "shortcuts in games"]) {
                 let elevated = crate::elevate::is_elevated();

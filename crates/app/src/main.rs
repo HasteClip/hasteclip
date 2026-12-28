@@ -146,6 +146,11 @@ fn main() -> eframe::Result<()> {
     if capture::linux::kde_stream_helper() {
         return Ok(());
     }
+    // Started again by itself as the overlay (or to cut a clip for it): does
+    // only that, and exits.
+    if overlay::ran() {
+        return Ok(());
+    }
     // Everything logged from here on is timed and kept (see
     // `capture::logging`): to the terminal, and once it's started, the log
     // file. `HASTECLIP_LOG` can ask for more.
@@ -733,6 +738,8 @@ struct App {
     /// Run as administrator being turned on or off (which), and when it's
     /// done: Windows asks first, for as long as it takes to answer.
     admin_turning: Option<(bool, std::sync::mpsc::Receiver<Result<(), String>>)>,
+    /// The overlay over the game, while it's on (`RecordSettings::overlay`).
+    overlay: overlay::Overlay,
     /// An export or import of clips running (see `transfer.rs`).
     transfer: Option<transfer::Transfer>,
     /// The Import clips dialog, while it's open.
@@ -1034,6 +1041,7 @@ impl App {
             copy_rx,
             autoscroll: Default::default(),
             admin_turning: None,
+            overlay: Default::default(),
             transfer: None,
             import: None,
             links,
@@ -1964,7 +1972,8 @@ impl eframe::App for App {
         ctx.request_repaint_after(if !self.rec_state.idle() { Duration::from_millis(100) } else { Duration::from_millis(300) });
     }
 
-    fn on_exit(&mut self) {
+    // (The overlay draws with OpenGL, which gives eframe's this argument.)
+    fn on_exit(&mut self, #[cfg(windows)] _: Option<&eframe::glow::Context>) {
         log::info!("quitting");
         self.cloud.index.save_used();
         // A downloaded update goes in once we're gone: the next launch is the new version.
@@ -2037,6 +2046,8 @@ impl App {
         self.tell_keys_kept();
         self.update_presence();
         laps.lap("game, discord");
+        // (A development test instance isn't the one the overlay talks to.)
+        self.overlay.keep(overlay::OFFERED && self.settings.overlay && !test_instance());
         // Persist settings as they change; no Save button to forget.
         let json = self.settings.to_json();
         if json != self.saved_settings && self.persist_settings {
