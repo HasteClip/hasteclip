@@ -235,6 +235,16 @@ pub(crate) fn request_clip(tx: &Sender<Command>, dir: &Path, ext: &str, seconds:
     }))
 }
 
+/// As [`request_clip`], held in memory (`crate::held`) instead of written to
+/// a file.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn request_look(tx: &Sender<Command>, seconds: f64) -> Result<crate::PendingClip> {
+    let (done_tx, done_rx) = mpsc::channel();
+    tx.send(Command::SaveClip { out: crate::held::new_path(), seconds, done: done_tx })
+        .map_err(|_| anyhow!("the capture stopped unexpectedly"))?;
+    Ok(crate::PendingClip::new(move || done_rx.recv_timeout(Duration::from_secs(60)).map_err(|_| anyhow!("looking back timed out"))?))
+}
+
 /// The writer thread. Dropping the sender ends it; `join` finishes the file.
 pub(crate) struct Writer {
     pub tx: Sender<Command>,
@@ -764,7 +774,7 @@ fn write_clip(out: &Path, items: &[(f64, Media)], layout: &Layout, roles: &[Role
     }
     w.finish()?;
     let end = items.iter().rev().find_map(|(t, m)| matches!(m, Media::Video { .. }).then_some(*t)).unwrap_or(*start);
-    let size = std::fs::metadata(out).map_or(0, |m| m.len());
+    let size = crate::held::Source::open(out).and_then(|f| f.size()).unwrap_or(0);
     log::info!(
         "clip written: {:.1} s of video from its first keyframe, {} of the capture's {} sound tracks (those with sound in it), {}, in {}",
         end - start + 1.0 / f64::from(fps.max(1)),
@@ -1027,6 +1037,20 @@ mod tests {
         w.tx.send(Command::SaveClip { out: clip.clone(), seconds: 2.0, done: clip_tx }).unwrap();
         feed(&w, 371..=420);
         assert_eq!(clip_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(), clip);
+        // The same looked back at: in memory, and just as long.
+        #[cfg(windows)]
+        {
+            let (clip_tx, clip_rx) = mpsc::channel();
+            w.tx.send(Command::SaveClip { out: clip.clone(), seconds: 2.0, done: clip_tx }).unwrap();
+            let look = request_look(&w.tx, 2.0).unwrap();
+            feed(&w, 421..=470);
+            clip_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let held = look.finish().unwrap();
+            assert!(crate::held::is_held(&held) && !held.exists());
+            let (theirs, ours) = (crate::mp4read::Index::read(&clip).unwrap(), crate::mp4read::Index::read(&held).unwrap());
+            assert_eq!((ours.samples.len(), ours.width), (theirs.samples.len(), theirs.width));
+            assert!(crate::held::release(&held).unwrap()[..] == std::fs::read(&clip).unwrap()[..], "byte for byte");
+        }
         // Stopped: what's kept is let go, and a clip can't be saved.
         w.tx.send(Command::Replay(None)).unwrap();
         let (none_tx, none_rx) = mpsc::channel();

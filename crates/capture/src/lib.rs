@@ -22,6 +22,7 @@ mod avwriter;
 pub mod av1;
 pub mod colours;
 pub mod h264;
+pub mod held;
 pub mod mixer;
 /// Hearing a microphone live: through PipeWire on Linux (`linux::monitor`).
 #[cfg(not(target_os = "linux"))]
@@ -1874,6 +1875,10 @@ impl PendingClip {
     }
 }
 
+/// Whether [`Recorder::look_back`] can give the last seconds here. (macOS and
+/// Linux have no memory shared by name for one user alone yet.)
+pub const LOOK_BACK: bool = cfg!(target_os = "windows");
+
 /// Whether [`Recorder::screenshot`] can take one here.
 pub const SCREENSHOTS: bool = cfg!(any(target_os = "windows", target_os = "linux", target_os = "macos"));
 
@@ -1915,6 +1920,13 @@ pub trait Recorder {
     /// with a length of its own): all that's kept when that's less, or for
     /// `None`. Cut at the keyframe nearest that far back, as a whole clip is.
     fn save_clip_of(&mut self, dir: &Path, seconds: Option<u32>) -> anyhow::Result<PendingClip>;
+
+    /// As [`Self::save_clip_of`], but in memory: the path is that of a held
+    /// video ([`held`]), and nothing's written to the drive. Where
+    /// [`LOOK_BACK`].
+    fn look_back(&mut self, _seconds: Option<u32>) -> anyhow::Result<PendingClip> {
+        anyhow::bail!("looking back isn't available on this system")
+    }
 
     /// Stop `mode`; the capture stops with the last one. Stopping `Record`
     /// returns the finished file, moved into `dir` if given (it's written in

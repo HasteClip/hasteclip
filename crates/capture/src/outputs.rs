@@ -238,6 +238,13 @@ impl<C: Capture> Outputs<C> {
         writer::request_clip(session.writer(), dir, &self.container_ext, secs)
     }
 
+    /// As [`Self::save_clip`], held in memory instead of written to a file.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn look_back(&mut self, seconds: Option<u32>) -> Result<crate::PendingClip> {
+        let session = self.session.as_ref().filter(|_| self.running.replay).context("clipping isn't running")?;
+        writer::request_look(session.writer(), clip_seconds(self.replay_seconds, seconds))
+    }
+
     /// How far back clipping reaches (and Save clip saves), from now on.
     pub(crate) fn set_replay_seconds(&mut self, seconds: u32) {
         self.replay_seconds = seconds;

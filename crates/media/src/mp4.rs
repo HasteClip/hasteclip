@@ -3,11 +3,11 @@
 //! starting ffprobe took ~60 ms a clip (more on Windows). Anything else (MKV,
 //! WebM, AVI, a fragmented or unfinished file) is ffprobe's still.
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use capture::held::Source;
 
 /// A track's kind, from its handler.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,8 +54,8 @@ pub(crate) struct Movie {
 
 /// Read `path`'s index. Errs on anything that isn't a plain MP4 or MOV.
 pub(crate) fn read(path: &Path) -> Result<Movie> {
-    let mut f = File::open(path)?;
-    let len = f.metadata()?.len();
+    let mut f = Source::open(path)?;
+    let len = f.size()?;
     let moov = find_top(&mut f, len, b"moov")?.context("no moov box")?;
     // Fragmented (a recording cut off by a crash, as ours are written): the
     // index is in the fragments, not here.
@@ -212,7 +212,7 @@ fn avcc_matrix(avcc: &[u8]) -> Option<u8> {
 }
 
 /// A top-level box's body, read from the file (`mdat` is skipped over).
-fn find_top(f: &mut File, len: u64, kind: &[u8; 4]) -> Result<Option<Vec<u8>>> {
+fn find_top(f: &mut Source, len: u64, kind: &[u8; 4]) -> Result<Option<Vec<u8>>> {
     let mut at = 0u64;
     while at + 8 <= len {
         let mut head = [0u8; 16];

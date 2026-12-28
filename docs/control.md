@@ -103,6 +103,7 @@ see it.
 | Request | What it does |
 |---|---|
 | `{"do":"save_clip"}` | Saves a clip while clipping. While recording, it also marks the moment (and only marks it when clipping is off), as the Save clip shortcut does. Add `"secs":30` to save only the last 30 seconds; more than `clip_secs` (or right after clipping started, more than it has yet) saves everything there is, as left out or `0` does. A HasteClip whose hello says 1 (0.8) ignores `secs` and saves everything. |
+| `{"do":"look_back","secs":15}` | Hands over the last 15 seconds of what the replay buffer keeps, to look back at: nothing is saved, marked or heard, and nothing is written to the drive. Without `secs`, all of it. See [Looking back](#looking-back). Windows only. |
 | `{"do":"screenshot"}` | Takes a screenshot. |
 | `{"do":"mark"}` | Marks the moment in the recording. |
 | `{"do":"clipping"}` | Starts or stops clipping. Add `"on":true` or `"on":false` to only start or only stop. |
@@ -119,6 +120,25 @@ Saving a clip, taking a screenshot, marking the moment, muting and changing
 the volume happen the moment the request arrives, the same way a shortcut is
 handled. The rest happens in HasteClip's next frame, which can be later while
 a game covers its window.
+
+## Looking back
+
+`look_back` answers with where the seconds are: an MP4 in shared memory.
+
+```json
+{"reply":9,"ok":true,"memory":"Local\\hasteclip-held-4242-7","bytes":94371840,"folder":"Counter-Strike 2","kills":[[4.2,"Headshot"]]}
+```
+
+Open it by that name within 10 seconds (`OpenFileMapping`, then
+`MapViewOfFile` for `bytes` bytes, read only). It stays there for as long as
+you have it open. Only apps of the same Windows user can open it. It begins
+at the keyframe nearest to that far back, as a saved clip does. `folder` is
+where in the library a clip of it would go, and `kills` are the kills the
+game reported: how many seconds before the end each was, and what it was
+(some may be from before it begins).
+
+A HasteClip that doesn't know `look_back` answers "Not understood", and one
+on macOS or Linux "Not on this system": save a clip instead.
 
 ## Versions
 

@@ -13,6 +13,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::held::Source;
+
 /// One video frame in the file.
 #[derive(Debug, Clone, Copy)]
 pub struct Sample {
@@ -61,8 +63,8 @@ pub struct Index {
 impl Index {
     /// The video track of `path`.
     pub fn read(path: &Path) -> Result<Self> {
-        let mut f = File::open(path)?;
-        let len = f.metadata()?.len();
+        let mut f = Source::open(path)?;
+        let len = f.size()?;
         let moov = find_top(&mut f, len, b"moov")?.context("no moov box (a fragmented or unfinished file?)")?;
         for trak in children(&moov, b"trak") {
             let Some(mdia) = child(trak, b"mdia") else { continue };
@@ -211,7 +213,7 @@ const BLOCK: usize = 4 << 20;
 /// frame from elsewhere (a jump) reads there at once, as ever.
 pub(crate) struct Blocks {
     path: std::path::PathBuf,
-    file: File,
+    file: Source,
     len: u64,
     /// The bytes read last, from `at` in the file.
     block: Vec<u8>,
@@ -222,13 +224,13 @@ pub(crate) struct Blocks {
     next: Option<(u64, std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>)>,
     /// The file as the reads ahead have it open (their own handle: on
     /// Windows, reads through one handle wait for each other).
-    other: Option<std::sync::Arc<File>>,
+    other: Option<std::sync::Arc<Source>>,
 }
 
 impl Blocks {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
+        let file = Source::open(path)?;
+        let len = file.size()?;
         Ok(Self { path: path.to_path_buf(), file, len, block: Vec::new(), at: 0, ahead: false, next: None, other: None })
     }
 
@@ -295,13 +297,13 @@ impl Blocks {
             return;
         }
         if self.other.is_none() {
-            self.other = File::open(&self.path).ok().map(std::sync::Arc::new);
+            self.other = Source::open(&self.path).ok().map(std::sync::Arc::new);
         }
         let Some(file) = self.other.clone() else { return };
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("read ahead".into()).spawn(move || {
             let mut bytes = vec![0u8; len];
-            let _ = tx.send(read_at(&file, &mut bytes, from).map(|()| bytes));
+            let _ = tx.send(file.read_at(&mut bytes, from).map(|()| bytes));
         });
         if spawned.is_ok() {
             self.next = Some((from, rx));
@@ -310,7 +312,7 @@ impl Blocks {
 }
 
 /// Fill `buf` from `offset` in `file`, wherever the file's cursor is.
-fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -331,7 +333,7 @@ fn read_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
 }
 
 /// A top-level box's body, read into memory.
-fn find_top(f: &mut File, len: u64, kind: &[u8; 4]) -> Result<Option<Vec<u8>>> {
+fn find_top(f: &mut Source, len: u64, kind: &[u8; 4]) -> Result<Option<Vec<u8>>> {
     let mut at = 0u64;
     while at + 8 <= len {
         f.seek(SeekFrom::Start(at))?;

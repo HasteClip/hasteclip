@@ -111,6 +111,10 @@ impl Recorder for WinRecorder {
         self.outputs.save_clip(dir, seconds)
     }
 
+    fn look_back(&mut self, seconds: Option<u32>) -> Result<crate::PendingClip> {
+        self.outputs.look_back(seconds)
+    }
+
     fn stop(&mut self, mode: Mode, dir: Option<&Path>) -> Result<Option<PathBuf>> {
         self.outputs.stop(mode, dir)
     }
