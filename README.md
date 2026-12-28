@@ -78,6 +78,45 @@ Unpack the tarball into a folder that's yours to write to, so updates can replac
 The first time you record or open **Sources**, your desktop asks which screen to share. HasteClip remembers your choice, and *Sources → Choose another…* asks again. On Wayland, global shortcuts go through your desktop: it may ask once to allow them, and you change their keys in its keyboard settings.
 </details>
 
+<details>
+<summary><b>Nix / NixOS</b></summary>
+
+**Run without installing**
+
+```sh
+# Precompiled release (default)
+nix run github:HasteClip/hasteclip
+
+# Precompiled release (explicit)
+nix run github:HasteClip/hasteclip#hasteclip-bin
+
+# Build and run from source
+nix run github:HasteClip/hasteclip#hasteclip
+```
+
+**Declarative installation**
+
+Add HasteClip to your flake inputs:
+
+```nix
+inputs.hasteclip = {
+  url = "github:HasteClip/hasteclip";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+Then add it to your system packages, assuming `inputs` is passed through `specialArgs`:
+
+```nix
+environment.systemPackages = [
+  inputs.hasteclip.packages.${pkgs.stdenv.hostPlatform.system}.default
+];
+```
+
+For Home Manager, use `home.packages` instead. To build from source, replace `.default` with `.hasteclip`.
+
+</details>
+
 ## Getting started
 
 1. **Open HasteClip.** Clipping starts right away. It keeps the last minute in memory, and nothing is written to your drive until you save. From then on it starts with your computer, in the tray or menu bar, ready before you play (on Linux, if your desktop has a tray). *Settings → App* turns that off.
