@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::service::Look;
 use crate::settings::{CaptureTarget, LayerKey, RecordSettings, SourceKind, Visual};
 
 /// The protocol's version, in each side's hello. What's new is only ever
@@ -45,6 +46,9 @@ const MAX_LINE: usize = 64 * 1024;
 /// waited for (see `spawn_writer`).
 const BACKLOG: usize = 256;
 
+/// How long a client has to open what it asked to look back at.
+const LOOK_OPEN: Duration = Duration::from_secs(10);
+
 /// What a client asks for: `{"do":"save_clip"}`, with an `"id"` of its own
 /// choosing when it wants to hear how it went.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -54,6 +58,10 @@ pub enum Request {
     /// (left out, 0, or more than it keeps). While recording, the moment's
     /// marked too (and only that, without clipping), as the shortcut does.
     SaveClip { secs: Option<u32> },
+    /// The last `secs` of what clipping keeps (all of it: left out, 0, or more
+    /// than it keeps), in memory, to look back at: nothing's saved. The
+    /// answer says where (see [`Hub::look_back`]).
+    LookBack { secs: Option<u32> },
     Screenshot,
     /// Mark the moment in the recording.
     Mark,
@@ -153,6 +161,9 @@ pub trait AtOnce: Send + Sync {
     /// clipping runs (marking the moment while recording, as
     /// `QuickSave::save` does). Whether a clip was asked for.
     fn save(&self, secs: Option<u32>) -> bool;
+    /// The last `secs` (all that's kept: `None`), held in memory; `None`
+    /// when clipping isn't on.
+    fn look_back(&self, secs: Option<u32>) -> Option<Look>;
     /// Take a screenshot, where they can be. Whether it was asked for.
     fn screenshot(&self) -> bool;
     /// Mark the moment in the recording. Whether one runs to mark.
@@ -162,6 +173,9 @@ pub trait AtOnce: Send + Sync {
 impl AtOnce for crate::service::QuickSave {
     fn save(&self, secs: Option<u32>) -> bool {
         self.save_last(secs)
+    }
+    fn look_back(&self, secs: Option<u32>) -> Option<Look> {
+        crate::service::QuickSave::look_back(self, secs)
     }
     fn screenshot(&self) -> bool {
         crate::service::QuickSave::screenshot(self)
@@ -198,6 +212,14 @@ impl Reply {
     pub fn ok(self) {
         if let Some((id, out)) = self.0 {
             let _ = out.try_send(line(&json!({ "reply": id, "ok": true })));
+        }
+    }
+
+    /// Done, and what was asked for.
+    fn with(self, mut answer: Value) {
+        if let Some((id, out)) = self.0 {
+            (answer["reply"], answer["ok"]) = (json!(id), json!(true));
+            let _ = out.try_send(line(&answer));
         }
     }
 
@@ -329,6 +351,7 @@ impl Hub {
                     self.forward(Request::SaveClip { secs }, false, reply);
                 }
             }
+            Request::LookBack { secs } => self.look_back(secs.filter(|s| *s > 0), reply),
             Request::Screenshot => {
                 if self.at_once.screenshot() {
                     reply.ok();
@@ -376,6 +399,25 @@ impl Hub {
             }
             other => self.forward(other, false, reply),
         }
+    }
+
+    /// Hand over the last `secs`, in memory under a name that's in the
+    /// answer. It's kept for [`LOOK_OPEN`]: once the client has opened it,
+    /// it's there for as long as the client keeps it open.
+    fn look_back(&self, secs: Option<u32>, reply: Reply) {
+        if !capture::LOOK_BACK {
+            return reply.no("Not on this system");
+        }
+        let Some(look) = self.at_once.look_back(secs) else { return reply.no("Clipping isn't on") };
+        let _ = std::thread::Builder::new().name("look back".into()).spawn(move || match look.coming.recv() {
+            Ok(Ok(memory)) => {
+                let kills: Vec<_> = look.kills.iter().map(|(ago, what)| (ago.as_secs_f64(), what)).collect();
+                reply.with(json!({ "memory": memory.name(), "bytes": memory.len(), "folder": look.folder, "kills": kills }));
+                std::thread::sleep(LOOK_OPEN);
+            }
+            Ok(Err(why)) => reply.no(&why),
+            Err(_) => reply.no("Clipping stopped"),
+        });
     }
 
     /// Hand `request` to the app's next frame, and wake it.
@@ -560,6 +602,8 @@ impl App {
             // The moment was marked (`QuickSave::save`).
             Request::SaveClip { .. } if self.rec_state.recording => reply.ok(),
             Request::SaveClip { .. } => reply.no("Clipping isn't on"),
+            // Handed over on its connection.
+            Request::LookBack { .. } => reply.ok(),
             Request::Screenshot if done => {}
             Request::Screenshot if capture::SCREENSHOTS => {
                 self.take_screenshot();
@@ -750,6 +794,14 @@ mod tests {
             }
             on
         }
+        fn look_back(&self, secs: Option<u32>) -> Option<Look> {
+            if !self.clipping.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (tx, rx) = mpsc::channel();
+            tx.send(capture::held::Memory::of(format!("{secs:?}").as_bytes()).map_err(|e| e.to_string())).unwrap();
+            Some(Look { coming: rx, folder: "Some game".into(), kills: vec![(Duration::from_millis(2500), "Headshot".into())] })
+        }
         fn screenshot(&self) -> bool {
             false
         }
@@ -912,6 +964,33 @@ mod tests {
         assert!(control.take().is_empty(), "a mark is the connection's alone");
     }
 
+    /// Looking back is answered with memory the client can open by its name,
+    /// and the app's frame has nothing to do with it.
+    #[test]
+    fn looks_back_in_memory() {
+        let at_once = Arc::new(Counted::default());
+        let (port, control) = serving(at_once.clone());
+        let mut client = said_hello_to(port, &control);
+        client.send("{\"id\":1,\"do\":\"look_back\",\"secs\":15}\n");
+        let no = client.next();
+        assert_eq!(no["ok"], false);
+        if !capture::LOOK_BACK {
+            assert_eq!(no["why"], "Not on this system");
+            return;
+        }
+        assert_eq!(no["why"], "Clipping isn't on");
+        at_once.clipping.store(true, Ordering::Relaxed);
+        for (asked, kept) in [("{\"id\":2,\"do\":\"look_back\",\"secs\":15}\n", "Some(15)"), ("{\"id\":3,\"do\":\"look_back\"}\n", "None")] {
+            client.send(asked);
+            let yes = client.next();
+            assert_eq!(yes["ok"], true);
+            let theirs = capture::held::Memory::open(yes["memory"].as_str().unwrap(), yes["bytes"].as_u64().unwrap() as usize).unwrap();
+            assert_eq!(&*theirs, kept.as_bytes());
+            assert_eq!((&yes["folder"], &yes["kills"]), (&json!("Some game"), &json!([[2.5, "Headshot"]])));
+        }
+        assert!(control.take().is_empty() && at_once.saves.load(Ordering::Relaxed) == 0);
+    }
+
     /// A mute is heard at once (the live channel) and handed to the app
     /// as what it is now, not "the other way": two presses before the app's
     /// frame are muted, then not. A volume step is in the fader's range.
@@ -965,6 +1044,7 @@ mod tests {
         let cases = [
             (r#"{"do":"save_clip"}"#, Request::SaveClip { secs: None }),
             (r#"{"id":2,"do":"save_clip","secs":30}"#, Request::SaveClip { secs: Some(30) }),
+            (r#"{"do":"look_back","secs":15}"#, Request::LookBack { secs: Some(15) }),
             (r#"{"do":"clipping","on":false}"#, Request::Clipping { on: Some(false) }),
             (r#"{"do":"recording"}"#, Request::Recording { on: None }),
             (r#"{"do":"stream","on":true}"#, Request::Stream { on: Some(true) }),

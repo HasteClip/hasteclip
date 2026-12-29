@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
+use anyhow::Context;
 use capture::{EncodeSettings, Mode};
 
 use crate::games::Details;
@@ -20,6 +21,9 @@ pub(crate) enum Cmd {
     /// happened in the game, if known: the last so many seconds of it (a
     /// Save clip shortcut with a length), or all of it (`None`).
     SaveClip(PathBuf, Details, Option<u32>),
+    /// Hand over the last so many seconds (all that's kept: `None`), held in
+    /// memory, to look back at: no clip's saved.
+    LookBack(Option<u32>, Sender<Looked>),
     /// Take a screenshot of what's recorded (with a capture of its own if
     /// nothing runs), into this folder.
     Screenshot(PathBuf, capture::VideoSource, crate::screenshot::Options),
@@ -45,6 +49,19 @@ pub(crate) enum Cmd {
     /// recording). Asked for outright, as the shortcut handler keeps a sender
     /// of its own for as long as the process runs.
     Quit,
+}
+
+/// The last seconds, in memory another app can read; or why not.
+pub type Looked = Result<Arc<capture::held::Memory>, String>;
+
+/// The last seconds on their way, and what a clip of them would be saved
+/// with.
+pub struct Look {
+    pub coming: Receiver<Looked>,
+    /// The folder it'd be in, within the library; empty for the library's own.
+    pub folder: PathBuf,
+    /// Each kill: how long ago it was, and what.
+    pub kills: Vec<(Duration, String)>,
 }
 
 /// Results from the capture thread, drained by the UI.
@@ -176,6 +193,17 @@ impl QuickSave {
         true
     }
 
+    /// The last `secs` of what clipping keeps (all of it: `None`), held in
+    /// memory to look back at. Nothing's saved, marked or heard. `None`
+    /// when clipping isn't on.
+    pub fn look_back(&self, secs: Option<u32>) -> Option<Look> {
+        let a = self.armed.lock().ok()?.clone()?;
+        let (to, coming) = std::sync::mpsc::channel();
+        self.tx.send(Cmd::LookBack(secs, to)).ok()?;
+        let folder = crate::games::folder_for(std::path::Path::new(""), a.folder_per_game, &a.game_folders, self.games.clip_game().as_deref());
+        Some(Look { coming, folder, kills: self.games.clip_details().moments })
+    }
+
     /// Mark this moment in the recording, if one runs (`sound`: saying so).
     /// Whether it was marked.
     fn mark(&self, sound: bool) -> bool {
@@ -268,6 +296,21 @@ impl CaptureService {
                         Err(e) => {
                             log::error!("saving a clip failed: {e:#}");
                             send(&evt_tx, Evt::Error(describe(&e)));
+                        }
+                    },
+                    Cmd::LookBack(secs, to) => match recorder.look_back(secs) {
+                        Ok(pending) => {
+                            thread::spawn(move || {
+                                let found = pending.finish().and_then(|path| capture::held::release(&path).context("it's gone"));
+                                let _ = to.send(found.map_err(|e| {
+                                    log::warn!("looking back failed: {e:#}");
+                                    e.to_string()
+                                }));
+                            });
+                        }
+                        Err(e) => {
+                            log::warn!("looking back failed: {e:#}");
+                            let _ = to.send(Err(e.to_string()));
                         }
                     },
                     // The picture's taken now; it's saved on a thread of its own.

@@ -29,6 +29,68 @@ use anyhow::{Context, Result};
 /// Shared sample bytes (a frame in the replay ring and in a clip being saved).
 pub(crate) type Data = Arc<[u8]>;
 
+/// Where it's written: a file, or memory (`crate::held`; a plain MP4 only),
+/// made once its size is known.
+enum Out {
+    File(BufWriter<File>),
+    Held(std::path::PathBuf, Option<crate::held::Writer>),
+}
+
+impl Out {
+    fn create(path: &Path) -> Result<Self> {
+        if crate::held::is_held(path) {
+            return Ok(Self::Held(path.to_owned(), None));
+        }
+        let file = File::create(path).with_context(|| format!("can't create {}", path.display()))?;
+        Ok(Self::File(BufWriter::with_capacity(1 << 20, file)))
+    }
+
+    /// It'll be this many bytes, all told.
+    fn expect(&mut self, bytes: u64) -> Result<()> {
+        if let Self::Held(_, memory) = self {
+            *memory = Some(crate::held::Writer::new(usize::try_from(bytes)?).context("not enough memory to look back that far")?);
+        }
+        Ok(())
+    }
+
+    /// All of it's written: safely on the drive, or there to be read.
+    fn finish(&mut self) -> Result<()> {
+        match self {
+            Self::File(f) => {
+                f.flush()?;
+                f.get_ref().sync_all()?;
+            }
+            Self::Held(path, memory) => crate::held::hold(path, memory.take().context("nothing was written")?.done()),
+        }
+        Ok(())
+    }
+
+    fn sync_data(&mut self) -> std::io::Result<()> {
+        self.flush()?;
+        match self {
+            Self::File(f) => f.get_ref().sync_data(),
+            Self::Held(..) => Ok(()),
+        }
+    }
+}
+
+impl Write for Out {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(f) => f.write(bytes),
+            Self::Held(_, Some(m)) => m.write(bytes),
+            Self::Held(_, None) => Err(std::io::ErrorKind::Unsupported.into()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::File(f) => f.flush(),
+            Self::Held(..) => Ok(()),
+        }
+    }
+}
+
 /// Movie timescale (mvhd, tkhd, elst).
 const MOVIE_TS: u32 = 1000;
 /// Audio is always 48 kHz; one AAC packet is 1024 frames.
@@ -145,7 +207,7 @@ enum Mode {
 }
 
 pub(crate) struct Muxer {
-    file: BufWriter<File>,
+    file: Out,
     /// Bytes written so far (the file offset of the next write).
     pos: u64,
     spec: Spec,
@@ -162,7 +224,7 @@ pub(crate) struct Muxer {
 
 impl Muxer {
     pub(crate) fn create(path: &Path, spec: &Spec, video: VideoConfig, fragmented: bool) -> Result<Self> {
-        let file = File::create(path).with_context(|| format!("can't create {}", path.display()))?;
+        let file = Out::create(path)?;
         let video_ts = video_timescale(spec.fps);
         let mut tracks = vec![Track::new(1, true, video_ts, "Video".into())];
         for (i, title) in spec.audio_titles.iter().enumerate() {
@@ -174,7 +236,7 @@ impl Muxer {
             Mode::Plain { samples: Vec::new() }
         };
         let mut mux = Self {
-            file: BufWriter::with_capacity(1 << 20, file),
+            file,
             pos: 0,
             spec: spec.clone(),
             video,
@@ -336,8 +398,7 @@ impl Muxer {
                 // boxes hidden, so the file is playable at every step.
                 let moov = self.moov(false);
                 self.write(&moov)?;
-                self.file.flush()?;
-                self.file.get_ref().sync_data()?;
+                self.file.sync_data()?;
                 for at in std::iter::once(moov_at).chain(moofs) {
                     self.relabel(at, b"free")?;
                 }
@@ -374,17 +435,16 @@ impl Muxer {
                 let moov_len = self.moov(false).len() as u64;
                 place(&mut self.tracks, ftyp.len() as u64 + moov_len + header);
                 let moov = self.moov(false);
+                self.file.expect(ftyp.len() as u64 + moov_len + header + data_len)?;
                 self.write(&ftyp)?;
                 self.write(&moov)?;
                 self.write_mdat_header(data_len)?;
                 for (_, data) in &samples {
                     self.file.write_all(data)?;
                 }
-                self.file.flush()?;
             }
         }
-        self.file.get_ref().sync_all()?;
-        Ok(())
+        self.file.finish()
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
@@ -406,7 +466,8 @@ impl Muxer {
 
     /// Change the type of the box at `at` (keeping its size).
     fn relabel(&mut self, at: u64, kind: &[u8; 4]) -> Result<()> {
-        let f = self.file.get_mut();
+        let Out::File(f) = &mut self.file else { return Ok(()) };
+        let f = f.get_mut();
         f.seek(SeekFrom::Start(at + 4))?;
         f.write_all(kind)?;
         f.seek(SeekFrom::End(0))?;

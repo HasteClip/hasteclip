@@ -32,6 +32,7 @@ pub mod decode;
 pub(crate) mod direct;
 pub mod gpu;
 mod encode;
+mod held_stream;
 pub mod hook;
 mod layers;
 mod loopback;
@@ -109,6 +110,10 @@ impl Recorder for WinRecorder {
 
     fn save_clip_of(&mut self, dir: &Path, seconds: Option<u32>) -> Result<crate::PendingClip> {
         self.outputs.save_clip(dir, seconds)
+    }
+
+    fn look_back(&mut self, seconds: Option<u32>) -> Result<crate::PendingClip> {
+        self.outputs.look_back(seconds)
     }
 
     fn stop(&mut self, mode: Mode, dir: Option<&Path>) -> Result<Option<PathBuf>> {

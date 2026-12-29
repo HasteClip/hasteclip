@@ -463,7 +463,8 @@ impl Run {
             }
             let mut child = cmd
                 .arg("-i")
-                .arg(source)
+                // One held in memory is served to it.
+                .arg(capture::held::address(source).map_or_else(|| source.as_os_str().to_owned(), Into::into))
                 // Frame `i` is the sound `i` / PREVIEW_RATE seconds from where
                 // ffmpeg counts (the file's start, or where `-ss` sought to),
                 // silence before the track's own start (up to 21 ms in our

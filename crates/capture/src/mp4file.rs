@@ -62,7 +62,9 @@ pub(crate) struct FileWriter {
 
 impl FileWriter {
     pub(crate) fn create(path: &Path, layout: &Layout, start: f64, _fps: u32, live: bool) -> Result<Self> {
-        let _ = std::fs::remove_file(path);
+        if !crate::held::is_held(path) {
+            let _ = std::fs::remove_file(path);
+        }
         Ok(Self { path: path.to_path_buf(), spec: layout.spec.clone(), start, live, mux: None })
     }
 

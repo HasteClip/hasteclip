@@ -372,7 +372,11 @@ impl Decoder {
                     let attrs = attrs.context("no attributes")?;
                     attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
                     attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-                    let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs).context("couldn't open the video")?;
+                    let reader = match crate::held::get(path) {
+                        Some(video) => MFCreateSourceReaderFromByteStream(&super::held_stream::open(video)?, &attrs),
+                        None => MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs),
+                    }
+                    .context("couldn't open the video")?;
                     reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
                     reader.SetStreamSelection(STREAM, true)?;
 

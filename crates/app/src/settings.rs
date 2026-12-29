@@ -1751,6 +1751,9 @@ pub struct RecordSettings {
     /// ([`crate::setup::SETUP_ROUND`]): it's shown again, once, when a
     /// release needs everyone to allow them again.
     pub setup_shown: u32,
+    /// The overlay over the game, to look back at what just happened
+    /// (`overlay::OFFERED`: Windows only so far).
+    pub overlay: bool,
     /// Windows: start as administrator, through a task made for it (see
     /// `elevate`), so shortcuts and game capture work in games that run as
     /// administrator.
@@ -1887,6 +1890,7 @@ impl Default for RecordSettings {
             game_folders: Default::default(),
             game_details: true,
             delete_permanently: false,
+            overlay: false,
             run_as_admin: false,
             library_limit_gb: None,
             cloud_backup: true,
