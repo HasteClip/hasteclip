@@ -32,6 +32,7 @@ pub mod decode;
 pub(crate) mod direct;
 pub mod gpu;
 mod encode;
+mod held_stream;
 pub mod hook;
 mod layers;
 mod loopback;

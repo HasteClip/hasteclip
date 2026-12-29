@@ -412,7 +412,6 @@ fn start_sound(pcm: Arc<Pcm>, clock: Arc<Mutex<Clock>>) -> anyhow::Result<(Arc<S
     Ok((sound, stream))
 }
 
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -437,6 +436,18 @@ pub(crate) mod tests {
         p
     }
 
+    /// Whether this computer can decode at all (GitHub's have no graphics
+    /// card that does).
+    fn decodes(path: &Path) -> bool {
+        match Decoder::open(path, 320, None) {
+            Err(e) if format!("{e:#}").contains("no video processor") => {
+                println!("no graphics card that decodes: skipped");
+                false
+            }
+            opened => opened.map(|_| true).unwrap(),
+        }
+    }
+
     fn next(p: &Player) -> Picture {
         let t = Instant::now();
         loop {
@@ -451,6 +462,9 @@ pub(crate) mod tests {
     #[test]
     fn seeks_plays_and_stops_at_the_end() {
         let path = clip("plays");
+        if !decodes(&path) {
+            return;
+        }
         let p = Player::open(&path, 320, || {}).unwrap();
         p.set_volume(0.0);
         let first = next(&p);
@@ -489,6 +503,9 @@ pub(crate) mod tests {
     fn plays_from_memory() {
         use capture::held::{self, Memory};
         let file = clip("memory");
+        if !decodes(&file) {
+            return;
+        }
         let path = held::new_path();
         held::hold(&path, Memory::of(&std::fs::read(&file).unwrap()).unwrap());
         std::fs::remove_file(&file).unwrap();
@@ -511,6 +528,28 @@ pub(crate) mod tests {
         assert!(held::release(&path).is_some());
         drop(p);
         assert!(Player::open(&path, 320, || {}).is_err());
+    }
+
+    /// What isn't decoded directly, but through the file reader, comes from
+    /// memory too, the same as from its file.
+    #[test]
+    fn the_file_reader_reads_memory() {
+        use capture::held::{self, Memory};
+        let file = clip("reader");
+        if !decodes(&file) {
+            return;
+        }
+        let path = held::new_path();
+        held::hold(&path, Memory::of(&std::fs::read(&file).unwrap()).unwrap());
+        let [mut a, mut b] = [&file, &path].map(|p| Decoder::open_file_reader(p, 320, None).unwrap());
+        for i in [0, 150, 30, 200] {
+            let get = |d: &mut Decoder, from: &str| d.frame(i).unwrap_or_else(|e| panic!("frame {i} from {from}: {e:#}")).unwrap();
+            let (a, b) = (get(&mut a, "the file"), get(&mut b, "memory"));
+            assert!(a.index == b.index && a.rgba == b.rgba, "frame {i}");
+        }
+        held::release(&path);
+        drop((a, b));
+        std::fs::remove_file(file).unwrap();
     }
 
     /// `HASTECLIP_OVERLAY_CLIP`: how long till its last picture's there.
