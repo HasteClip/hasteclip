@@ -1,24 +1,24 @@
 {
- "time": "2026-12-29T04:56:55Z",
+ "time": "2026-12-30T03:43:38Z",
  "releases": {
   "v0.10.0": {
    "published": "2026-12-04T07:33:22Z",
    "files": {
     "assets.win.json": 3,
-    "HasteClip-0.10.0-delta.nupkg": 547,
+    "HasteClip-0.10.0-delta.nupkg": 548,
     "HasteClip-0.10.0-full.nupkg": 11,
     "HasteClip-0.9.0-full.nupkg": 0,
-    "HasteClip-linux-x64.tar.gz": 144,
-    "HasteClip-linux-x64.tar.gz.sha256": 30,
-    "HasteClip-mac-arm64.dmg": 119,
+    "HasteClip-linux-x64.tar.gz": 151,
+    "HasteClip-linux-x64.tar.gz.sha256": 31,
+    "HasteClip-mac-arm64.dmg": 123,
     "HasteClip-mac-arm64.zip": 25,
     "HasteClip-mac-arm64.zip.sha256": 23,
     "HasteClip-web-engine-linux-x64-156.0.26.tar.xz": 7,
     "HasteClip-web-engine-linux-x64-156.0.26.tar.xz.sha256": 7,
     "HasteClip-win-Portable.zip": 16,
-    "HasteClip-win-Setup.exe": 870,
+    "HasteClip-win-Setup.exe": 900,
     "RELEASES": 2,
-    "releases.win.json": 203576
+    "releases.win.json": 213416
    },
    "ids": {
     "assets.win.json": 831015666,
@@ -43,7 +43,7 @@
    "files": {
     "assets.win.json": 1,
     "HasteClip-0.8.0-full.nupkg": 0,
-    "HasteClip-0.9.0-delta.nupkg": 540,
+    "HasteClip-0.9.0-delta.nupkg": 541,
     "HasteClip-0.9.0-full.nupkg": 10,
     "HasteClip-linux-x64.tar.gz": 23,
     "HasteClip-linux-x64.tar.gz.sha256": 18,
@@ -55,7 +55,7 @@
     "HasteClip-win-Portable.zip": 1,
     "HasteClip-win-Setup.exe": 47,
     "RELEASES": 1,
-    "releases.win.json": 210201
+    "releases.win.json": 220036
    },
    "ids": {
     "assets.win.json": 822545696,
@@ -92,7 +92,7 @@
     "HasteClip-win-Portable.zip": 11,
     "HasteClip-win-Setup.exe": 620,
     "RELEASES": 2,
-    "releases.win.json": 320620
+    "releases.win.json": 330457
    },
    "ids": {
     "assets.win.json": 729548582,
@@ -127,7 +127,7 @@
     "HasteClip-win-Portable.zip": 15,
     "HasteClip-win-Setup.exe": 305,
     "RELEASES": 2,
-    "releases.win.json": 342363
+    "releases.win.json": 352191
    },
    "ids": {
     "assets.win.json": 706980360,
@@ -160,7 +160,7 @@
     "HasteClip-win-Portable.zip": 3,
     "HasteClip-win-Setup.exe": 86,
     "RELEASES": 1,
-    "releases.win.json": 351087
+    "releases.win.json": 360917
    },
    "ids": {
     "assets.win.json": 692930288,
@@ -193,7 +193,7 @@
     "HasteClip-win-Portable.zip": 2,
     "HasteClip-win-Setup.exe": 15,
     "RELEASES": 2,
-    "releases.win.json": 352229
+    "releases.win.json": 362047
    },
    "ids": {
     "assets.win.json": 689746532,
@@ -224,7 +224,7 @@
     "HasteClip-win-Portable.zip": 6,
     "HasteClip-win-Setup.exe": 361,
     "RELEASES": 1,
-    "releases.win.json": 374304
+    "releases.win.json": 384122
    },
    "ids": {
     "assets.win.json": 660792356,
@@ -253,7 +253,7 @@
     "HasteClip-win-Portable.zip": 4,
     "HasteClip-win-Setup.exe": 90,
     "RELEASES": 1,
-    "releases.win.json": 375540
+    "releases.win.json": 385356
    },
    "ids": {
     "assets.win.json": 657679296,
@@ -282,7 +282,7 @@
     "HasteClip-win-Portable.zip": 3,
     "HasteClip-win-Setup.exe": 202,
     "RELEASES": 1,
-    "releases.win.json": 377232
+    "releases.win.json": 387047
    },
    "ids": {
     "assets.win.json": 651583381,
@@ -309,7 +309,7 @@
     "HasteClip-win-Portable.zip": 1,
     "HasteClip-win-Setup.exe": 12,
     "RELEASES": 1,
-    "releases.win.json": 377213
+    "releases.win.json": 387030
    },
    "ids": {
     "assets.win.json": 648665540,
